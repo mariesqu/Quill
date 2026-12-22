@@ -17,7 +17,7 @@ use quill::core::modes::{ChainConfig, ModeConfig};
 use quill::engine::Engine;
 use quill::platform::traits::{ContextProbe, TextCapture, TextReplace};
 use quill::providers::Provider;
-use quill::state::{AppState, FocusSnapshot, ToastKind, UiCommand, UiEvent};
+use quill::state::{AppState, FocusSnapshot, Source, ToastKind, UiCommand, UiEvent};
 
 /// Process-wide async mutex that serialises all `handle_hotkey` calls across
 /// parallel integration tests. `HOTKEY_BUSY` is a process-level static, so
@@ -212,7 +212,7 @@ async fn execute_mode_streams_and_emits_stream_done() {
     let _ = drain_events(&mut h.rx).await;
 
     h.engine
-        .execute_mode("rewrite".into(), "auto".into(), None)
+        .execute_mode("rewrite".into(), "auto".into(), Source::Card)
         .await;
 
     let events = drain_events(&mut h.rx).await;
@@ -247,7 +247,7 @@ async fn execute_mode_reports_provider_error() {
     let _ = drain_events(&mut h.rx).await;
 
     h.engine
-        .execute_mode("rewrite".into(), "auto".into(), None)
+        .execute_mode("rewrite".into(), "auto".into(), Source::Card)
         .await;
 
     let events = drain_events(&mut h.rx).await;
@@ -271,7 +271,7 @@ async fn execute_chain_emits_progress_per_step() {
     let _ = drain_events(&mut h.rx).await;
 
     h.engine
-        .execute_chain("polish".into(), "auto".into(), None)
+        .execute_chain("polish".into(), "auto".into(), Source::Card)
         .await;
 
     let events = drain_events(&mut h.rx).await;
@@ -310,7 +310,7 @@ async fn compare_modes_emits_comparison_result() {
             mode_a: "rewrite".into(),
             mode_b: "translate".into(),
             language: "auto".into(),
-            extra: None,
+            source: Source::Card,
         })
         .await;
 
@@ -350,7 +350,7 @@ async fn confirm_replace_pastes_last_result() {
     let _ = drain_events(&mut h.rx).await;
 
     h.engine
-        .execute_mode("rewrite".into(), "auto".into(), None)
+        .execute_mode("rewrite".into(), "auto".into(), Source::Card)
         .await;
     let _ = drain_events(&mut h.rx).await;
 
@@ -379,7 +379,7 @@ async fn harness_with_failing_replace() -> Harness {
     );
     call_handle_hotkey(h.engine.clone()).await;
     h.engine
-        .execute_mode("rewrite".into(), "auto".into(), None)
+        .execute_mode("rewrite".into(), "auto".into(), Source::Card)
         .await;
     let _ = drain_events(&mut h.rx).await;
     h.replace.fail_with("the app you were using has quit");
@@ -580,6 +580,14 @@ impl Live {
         out
     }
 
+    /// Finish the next provider call, if there is one.
+    async fn call_or_end(&mut self) {
+        settle().await;
+        if let Ok(call) = self.calls.try_recv() {
+            call.complete("two");
+        }
+    }
+
     async fn no_provider_call(&mut self) {
         settle().await;
         if let Ok(call) = self.calls.try_recv() {
@@ -592,7 +600,7 @@ fn mode(id: &str) -> UiCommand {
     UiCommand::ExecuteMode {
         mode: id.into(),
         language: "auto".into(),
-        extra: None,
+        source: Source::Card,
     }
 }
 
@@ -600,7 +608,7 @@ fn chain() -> UiCommand {
     UiCommand::ExecuteChain {
         chain_id: "polish".into(),
         language: "auto".into(),
-        extra: None,
+        source: Source::Card,
     }
 }
 
@@ -609,7 +617,7 @@ fn compare(a: &str, b: &str) -> UiCommand {
         mode_a: a.into(),
         mode_b: b.into(),
         language: "auto".into(),
-        extra: None,
+        source: Source::Card,
     }
 }
 
@@ -1102,6 +1110,63 @@ async fn dismiss_stops_a_stream_that_is_still_connecting() {
     let events = t.events().await;
     assert_eq!(trace(&events), ["start rewrite", "dismiss"]);
     assert!(!t.state().is_streaming && !t.state().is_done);
+}
+
+#[tokio::test]
+async fn a_run_in_the_workspace_uses_its_own_text_and_says_where_it_is() {
+    let text = "typed in the workspace".to_string();
+    for command in [
+        UiCommand::ExecuteMode {
+            mode: "rewrite".into(),
+            language: "auto".into(),
+            source: Source::Workspace { text: text.clone() },
+        },
+        UiCommand::ExecuteChain {
+            chain_id: "polish".into(),
+            language: "auto".into(),
+            source: Source::Workspace { text: text.clone() },
+        },
+        UiCommand::CompareModes {
+            mode_a: "rewrite".into(),
+            mode_b: "translate".into(),
+            language: "auto".into(),
+            source: Source::Workspace { text: text.clone() },
+        },
+    ] {
+        let mut t = Live::new();
+        t.state().focus_target = Some(FocusSnapshot { window: 7 });
+        t.spawn(command);
+        let first = t.call().await;
+        assert!(first.user.ends_with(&text), "{}", first.user);
+        first.complete("one");
+        t.call_or_end().await;
+        let events = t.events().await;
+        let places: Vec<bool> = events
+            .iter()
+            .filter_map(|e| match e {
+                UiEvent::StreamStart { in_workspace, .. } => Some(*in_workspace),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !places.is_empty() && places.iter().all(|p| *p),
+            "{events:?}"
+        );
+        assert!(
+            t.state().focus_target.is_none(),
+            "the result must not replace what was captured elsewhere"
+        );
+    }
+    let mut t = Live::new();
+    t.spawn(mode("rewrite"));
+    assert!(t.call().await.user.ends_with("Hello"));
+    assert!(matches!(
+        t.events().await[0],
+        UiEvent::StreamStart {
+            in_workspace: false,
+            ..
+        }
+    ));
 }
 
 // Tutor contract

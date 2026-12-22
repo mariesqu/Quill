@@ -1,7 +1,8 @@
-// The controls of the floating card. All of them can be reached with Tab and
+// Controls of the card and of the workspace. All of them can be reached with Tab and
 // used with Enter or Space, and show a ring while they have the keyboard.
 
 import { Theme } from "../theme.slint";
+import { ToastKind } from "../app_bridge.slint";
 
 export enum ButtonKind { quiet, outline, primary }
 
@@ -35,6 +36,8 @@ export component CardButton inherits Rectangle {
     in property <bool> is-name;
     in property <bool> expandable;
     in property <bool> expanded;
+    // The width at which nothing is cut off.
+    out property <length> natural-width: content.preferred-width;
     // What a screen reader says.
     in property <string> description: root.label;
     // A disabled FocusScope does not notice that it lost the keyboard.
@@ -42,7 +45,7 @@ export component CardButton inherits Rectangle {
     callback clicked();
 
     height: 34px;
-    width: content.preferred-width;
+    width: root.natural-width;
     border-radius: Theme.radius-control;
     border-width: root.kind == ButtonKind.quiet ? 0px : Theme.hairline;
     border-color: root.kind == ButtonKind.primary ? Theme.mark : Theme.edge;
@@ -86,6 +89,8 @@ export component CardButton inherits Rectangle {
             font-size: root.is-name ? Theme.size-name : Theme.size-control;
             font-weight: root.is-name || root.kind == ButtonKind.primary ? Theme.semibold : 400;
             vertical-alignment: center;
+            overflow: elide;
+            horizontal-stretch: root.expandable ? 1 : 0;
             accessible-role: none;
         }
         if root.hint != "": Text {
@@ -111,4 +116,114 @@ export component CardButton inherits Rectangle {
     }
 
     if root.focused: FocusRing { }
+}
+
+// Shows where a scrolled text is, and can be dragged. Fills the height of the
+// text it belongs to.
+export component ScrollBar inherits Rectangle {
+    in property <length> range;     // how far the text can scroll
+    in property <length> position;  // how far it is scrolled
+    callback scrolled(distance: length);
+
+    property <length> thumb: max(24px, self.height * (self.height / max(1px, self.height + self.range)));
+    property <length> room: max(1px, self.height - self.thumb);
+
+    visible: root.range > 0px;
+    width: 10px;
+    Rectangle {
+        x: 3px;
+        y: root.room * (root.position / max(1px, root.range));
+        width: 4px;
+        height: root.thumb;
+        border-radius: 2px;
+        background: Theme.edge;
+    }
+    TouchArea {
+        property <length> start;
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.down) {
+                self.start = root.position;
+            }
+        }
+        moved => {
+            root.scrolled(self.start - root.position + (self.mouse-y - self.pressed-y) * (root.range / root.room));
+        }
+    }
+}
+
+// A problem or a note, with an edge in its colour.
+export component Message inherits Rectangle {
+    in property <ToastKind> kind;
+    in property <string> title;
+    in property <string> detail;
+    in property <bool> closable: true;
+    callback closed();
+
+    property <bool> is-error: root.kind == ToastKind.error;
+    property <bool> is-problem: root.is-error || root.kind == ToastKind.warning;
+    property <color> accent: root.is-error ? Theme.error : root.is-problem ? Theme.mark : Theme.edge;
+
+    background: root.is-error ? Theme.error-tint : Theme.inset;
+    border-radius: 4px;
+    clip: true;
+    vertical-stretch: 0;
+
+    accessible-role: text;
+    accessible-label: root.title + ". " + root.detail;
+
+    Rectangle {
+        x: 0;
+        width: 3px;
+        background: root.accent;
+    }
+
+    HorizontalLayout {
+        padding: 10px;
+        padding-left: 15px;
+        padding-right: 6px;
+        spacing: 7px;
+        if root.is-problem: VerticalLayout {
+            alignment: start;
+            padding-top: 2px;
+            Icon {
+                source: @image-url("../icons/warning.svg");
+                colorize: root.accent;
+            }
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            Text {
+                text: root.title;
+                color: root.is-error ? Theme.error : Theme.text;
+                font-size: Theme.size-control;
+                font-weight: Theme.semibold;
+                wrap: word-wrap;
+                line-height-factor: Theme.line-height;
+                accessible-role: none;
+            }
+            if root.detail != "": Text {
+                text: root.detail;
+                color: Theme.text;
+                font-size: Theme.size-control;
+                wrap: word-wrap;
+                line-height-factor: Theme.line-height;
+                accessible-role: none;
+            }
+        }
+        if root.closable: VerticalLayout {
+            alignment: start;
+            Rectangle {
+                width: 28px;
+                height: 22px;
+                CardButton {
+                    width: 28px;
+                    height: 28px;
+                    y: -3px;
+                    icon: @image-url("../icons/close.svg");
+                    description: "Dismiss message";
+                    clicked => { root.closed(); }
+                }
+            }
+        }
+    }
 }

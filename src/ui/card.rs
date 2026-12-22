@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use crate::core::config::PinnedTranslate;
 use crate::core::modes::{chains_list, modes_list, ChainConfig, ModeConfig};
 use crate::platform::traits::ScreenRect;
-use crate::state::{ToastKind, UiCommand, UiEvent};
+use crate::state::{Source, ToastKind, UiCommand, UiEvent};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
@@ -60,19 +60,19 @@ impl Action {
         }
     }
 
-    fn command(&self, picked_language: &str) -> UiCommand {
+    fn command(&self, picked_language: &str, source: Source) -> UiCommand {
         let language = self.language.as_deref().unwrap_or(picked_language).into();
         if self.is_chain {
             UiCommand::ExecuteChain {
                 chain_id: self.id.clone(),
                 language,
-                extra: None,
+                source,
             }
         } else {
             UiCommand::ExecuteMode {
                 mode: self.id.clone(),
                 language,
-                extra: None,
+                source,
             }
         }
     }
@@ -115,6 +115,8 @@ pub struct Card {
     pub app: String,
     /// A Replace is on its way, so a second click must not paste again.
     replacing: bool,
+    /// The run belongs to the workspace, and so do its events.
+    in_workspace: bool,
     pub place: Placement,
 }
 
@@ -146,6 +148,7 @@ impl Card {
             settling: false,
             app: String::new(),
             replacing: false,
+            in_workspace: false,
             place: Placement::default(),
         };
         card.list_actions();
@@ -219,7 +222,7 @@ impl Card {
         }
     }
 
-    /// Row of the current action, or `None` for a comparison.
+    /// Row of the current action.
     pub fn action_row(&self) -> Option<usize> {
         self.actions.iter().position(|a| a.key == self.action.0)
     }
@@ -232,14 +235,14 @@ impl Card {
     }
 
     /// The command that runs the action with `key`, which becomes the
-    /// current one. Says so if there is no such action, as after a comparison.
+    /// current one. Says so if there is no such action.
     pub fn run(&mut self, key: &str) -> Option<UiCommand> {
         let Some(action) = self.actions.iter().find(|a| a.key == key).cloned() else {
             self.notify(ToastKind::Warning, "Choose an action from the list first.");
             return None;
         };
         self.set_action(&action);
-        Some(action.command(&self.language))
+        Some(action.command(&self.language, Source::Card))
     }
 
     /// Whether to send a Replace now. True once per result.
@@ -255,6 +258,25 @@ impl Card {
     /// Follow what the engine reports. Returns whether the card changed.
     pub fn apply(&mut self, event: &UiEvent) -> bool {
         match event {
+            UiEvent::StreamStart { in_workspace, .. } => self.in_workspace = *in_workspace,
+            UiEvent::ShowOverlay { .. } => self.in_workspace = false,
+            _ => {}
+        }
+        match event {
+            // Quill does one thing at a time, so the card is closed for it.
+            UiEvent::StreamStart { .. } if self.in_workspace => {
+                self.phase = Phase::Ready;
+                self.status.clear();
+                self.notice = None;
+            }
+            UiEvent::ChainProgress { .. }
+            | UiEvent::StreamDone { .. }
+            | UiEvent::StreamError { .. }
+            | UiEvent::StreamCancelled
+                if self.in_workspace =>
+            {
+                return false;
+            }
             UiEvent::ShowOverlay {
                 context,
                 suggestion,
@@ -276,7 +298,7 @@ impl Card {
                     self.phase = Phase::Ready;
                 }
             }
-            UiEvent::StreamStart { mode, language } => {
+            UiEvent::StreamStart { mode, language, .. } => {
                 let current = |a: &&Action| a.key == self.action.0;
                 let is_run = |a: &&Action| a.is_run_of(mode, language);
                 let mut candidates = self.actions.iter().filter(current);
@@ -284,10 +306,8 @@ impl Card {
                     .find(is_run)
                     .or_else(|| self.actions.iter().find(is_run))
                     .cloned();
-                match action {
-                    Some(action) => self.set_action(&action),
-                    // Started in the workspace: a comparison.
-                    None => self.action = (String::new(), capitalised(mode)),
+                if let Some(action) = action {
+                    self.set_action(&action);
                 }
                 self.phase = Phase::Streaming;
                 self.settling = false;
@@ -357,14 +377,10 @@ impl Card {
                 ToastKind::Warning => "Please check",
                 ToastKind::Info | ToastKind::Success => "Note",
             };
-            let mut detail: String = message.chars().take(DETAIL_CHARS).collect();
-            if detail.len() < message.len() {
-                detail.push('…');
-            }
             Notice {
                 kind,
                 title: title.into(),
-                detail,
+                detail: shorten(message),
             }
         };
         // Something that fades must not hide something that has to stay.
@@ -380,8 +396,16 @@ impl Card {
     }
 }
 
+pub(super) fn shorten(message: &str) -> String {
+    let mut short: String = message.chars().take(DETAIL_CHARS).collect();
+    if short.len() < message.len() {
+        short.push('…');
+    }
+    short
+}
+
 /// What a running mode is doing.
-fn activity(mode: &str) -> &'static str {
+pub(super) fn activity(mode: &str) -> &'static str {
     match mode {
         "rewrite" | "formal" => "Rewriting",
         "translate" => "Translating",
@@ -408,7 +432,7 @@ fn app_name(app: &str) -> String {
     words.join(" ")
 }
 
-fn language_name(code: &str) -> String {
+pub(super) fn language_name(code: &str) -> String {
     let name = match code.to_ascii_lowercase().as_str() {
         "ar" => "Arabic",
         "de" => "German",
@@ -616,6 +640,7 @@ mod tests {
         UiEvent::StreamStart {
             mode: mode.into(),
             language: language.into(),
+            in_workspace: false,
         }
     }
     fn done(text: &str) -> UiEvent {
@@ -736,13 +761,28 @@ mod tests {
     }
 
     #[test]
-    fn a_run_started_in_the_workspace_names_its_action() {
-        let mut c = card();
+    fn a_run_in_the_workspace_is_none_of_the_cards_business() {
+        let mut c = finished();
+        c.apply(&UiEvent::StreamStart {
+            mode: "formal".into(),
+            language: "auto".into(),
+            in_workspace: true,
+        });
+        assert!(!c.start_replace(), "that result is not for the other app");
+        for event in [
+            done("elsewhere"),
+            UiEvent::StreamCancelled,
+            UiEvent::StreamError {
+                message: "lost".into(),
+            },
+        ] {
+            assert!(!c.apply(&event));
+            assert_eq!((c.phase, &c.notice), (Phase::Ready, &None));
+        }
+        assert_eq!(c.action.1, "Rewrite");
+        c.apply(&show(None));
         c.apply(&start("formal", "auto"));
-        assert_eq!(c.action.1, "Formal");
-        c.apply(&start("compare", "auto"));
-        assert_eq!(c.action.1, "Compare");
-        assert_eq!(c.status, "Comparing…");
+        assert_eq!((c.phase, c.action.1.as_str()), (Phase::Streaming, "Formal"));
     }
 
     #[test]

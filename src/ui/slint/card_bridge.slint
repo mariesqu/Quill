@@ -2,16 +2,10 @@
 // are in AppBridge. Rust owns the state (src/ui/card.rs) and copies it here;
 // the card only reads it and reports what the user did.
 
-import { ToastKind } from "./app_bridge.slint";
+import { Choice, ToastKind } from "./app_bridge.slint";
 
 export enum CardPhase { ready, streaming, finished, error }
 
-export struct CardAction {
-    id: string,
-    label: string,
-    // The first chain: a line separates it from the modes.
-    starts-group: bool,
-}
 
 export struct CardNotice {
     visible: bool,
@@ -33,8 +27,8 @@ export struct KeyHints {
 
 export global CardBridge {
     in property <CardPhase> phase;
-    in property <[CardAction]> actions;
-    // The action to run, or the one that ran. No row for a comparison.
+    in property <[Choice]> actions;
+    // The action to run, or the one that ran.
     in property <string> action-id;
     in property <string> action-label;
     in property <int> action-row: -1;

@@ -29,7 +29,7 @@ use crate::platform::context::AppContext;
 use crate::platform::traits::{ContextProbe, TextCapture, TextReplace};
 use crate::providers::Provider;
 use crate::state::app_state::{Operation, ToastKind};
-use crate::state::{AppState, UiEvent};
+use crate::state::{AppState, Source, UiEvent};
 
 /// How many entries the History tab asks for at once.
 pub const HISTORY_PAGE: usize = 100;
@@ -121,13 +121,20 @@ impl Engine {
     // UI receives them in the order the state changed.
 
     /// Start a mode, chain or compare. Silently ends whatever was running.
-    fn start_primary(&self, mode: &str, language: &str) -> Operation {
+    fn start_primary(&self, mode: &str, language: &str, source: &Source) -> Operation {
         let mut s = self.state().lock().unwrap();
         s.tutor.stop();
         let op = s.begin_stream(mode, language);
+        if let Source::Workspace { text } = source {
+            s.selected_text = text.clone();
+            // The text did not come from another app and must not go there.
+            s.last_app_hint.clear();
+            s.focus_target = None;
+        }
         self.emit(UiEvent::StreamStart {
             mode: mode.to_string(),
             language: language.to_string(),
+            in_workspace: *source != Source::Card,
         });
         op
     }
@@ -210,13 +217,8 @@ impl Engine {
             .unwrap_or_default()
     }
 
-    pub async fn execute_mode(
-        &self,
-        mode: String,
-        language: String,
-        extra_instruction: Option<String>,
-    ) {
-        let op = self.start_primary(&mode, &language);
+    pub async fn execute_mode(&self, mode: String, language: String, source: Source) {
+        let op = self.start_primary(&mode, &language, &source);
         self.run_primary(&op, async {
             let ctx = self.resolve_context().await;
             let original = self.if_current(&op, |s| s.selected_text.clone())?;
@@ -227,7 +229,7 @@ impl Engine {
                 &ctx,
                 &language,
                 &self.config().persona,
-                extra_instruction.as_deref(),
+                None,
             )?;
             let text = streaming::run_single_stream(self, &op, &system, &user).await?;
             streaming::finalize_result(self, &op, &original, &text, &mode, &language).await
@@ -235,12 +237,7 @@ impl Engine {
         .await;
     }
 
-    pub async fn execute_chain(
-        &self,
-        chain_id: String,
-        language: String,
-        extra_instruction: Option<String>,
-    ) {
+    pub async fn execute_chain(&self, chain_id: String, language: String, source: Source) {
         let steps = match self.chains().get(&chain_id).map(|c| c.steps.clone()) {
             Some(s) if !s.is_empty() => s,
             _ => {
@@ -255,7 +252,7 @@ impl Engine {
 
         let total = steps.len();
         let chain_mode = format!("chain:{chain_id}");
-        let op = self.start_primary(&chain_mode, &language);
+        let op = self.start_primary(&chain_mode, &language, &source);
         self.run_primary(&op, async {
             // Resolve context once — the active app doesn't change mid-chain.
             let ctx = self.resolve_context().await;
@@ -273,6 +270,7 @@ impl Engine {
                         self.emit(UiEvent::StreamStart {
                             mode: chain_mode.clone(),
                             language: language.clone(),
+                            in_workspace: source != Source::Card,
                         });
                     }
                     s.chain_progress = Some(crate::state::ChainProgress {
@@ -294,7 +292,7 @@ impl Engine {
                     &ctx,
                     &language,
                     &self.config().persona,
-                    extra_instruction.as_deref().filter(|_| idx == 0),
+                    None,
                 )?;
                 text = streaming::run_single_stream(self, &op, &system, &user).await?;
             }
@@ -310,24 +308,24 @@ impl Engine {
             ExecuteMode {
                 mode,
                 language,
-                extra,
+                source,
             } => {
-                self.execute_mode(mode, language, extra).await;
+                self.execute_mode(mode, language, source).await;
             }
             ExecuteChain {
                 chain_id,
                 language,
-                extra,
+                source,
             } => {
-                self.execute_chain(chain_id, language, extra).await;
+                self.execute_chain(chain_id, language, source).await;
             }
             CompareModes {
                 mode_a,
                 mode_b,
                 language,
-                extra,
+                source,
             } => {
-                compare::compare_modes(self.clone(), mode_a, mode_b, language, extra).await;
+                compare::compare_modes(self.clone(), mode_a, mode_b, language, source).await;
             }
             RequestTutorExplain { entry_id } => {
                 // id == 0 is a sentinel meaning "the UI didn't have an id,

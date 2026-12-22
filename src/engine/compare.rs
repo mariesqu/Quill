@@ -5,7 +5,7 @@
 //! `StreamError`, or `ComparisonResult` followed by `StreamDone` for the text
 //! that Replace will paste.
 
-use crate::state::UiEvent;
+use crate::state::{Source, UiEvent};
 
 use super::{streaming, Engine};
 
@@ -14,9 +14,9 @@ pub async fn compare_modes(
     mode_a: String,
     mode_b: String,
     language: String,
-    extra_instruction: Option<String>,
+    source: Source,
 ) {
-    let op = engine.start_primary("compare", &language);
+    let op = engine.start_primary("compare", &language, &source);
     let work = async {
         let ctx = engine.resolve_context().await;
         let selected = engine.if_current(&op, |s| s.selected_text.clone())?;
@@ -28,7 +28,7 @@ pub async fn compare_modes(
                 &ctx,
                 &language,
                 &engine.config().persona,
-                extra_instruction.as_deref(),
+                None,
             )
         };
 

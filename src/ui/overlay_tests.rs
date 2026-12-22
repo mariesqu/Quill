@@ -83,6 +83,7 @@ impl Ui {
         self.apply(UiEvent::StreamStart {
             mode: "rewrite".into(),
             language: "auto".into(),
+            in_workspace: false,
         });
     }
 
@@ -338,6 +339,7 @@ fn a_language_change_leaves_a_working_action() {
     ui.apply(UiEvent::StreamStart {
         mode: "translate".into(),
         language: "ja".into(),
+        in_workspace: false,
     });
     ui.done("result");
     language(&ui, "auto");
@@ -476,6 +478,7 @@ fn advice_is_copied_and_never_replaces_the_text() {
     ui.apply(UiEvent::StreamStart {
         mode: "coach".into(),
         language: "auto".into(),
+        in_workspace: false,
     });
     ui.done("Lead with the request.");
     assert_eq!(ui.overlay.get_main_label(), "Copy");

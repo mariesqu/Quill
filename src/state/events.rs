@@ -13,6 +13,15 @@ pub struct Suggestion {
     pub mode_id: String,
 }
 
+/// Where a run was started, and with it the text it works on.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Source {
+    /// The floating card, with the captured text that `AppState` has.
+    Card,
+    /// The workspace, with a text of its own.
+    Workspace { text: String },
+}
+
 #[derive(Debug, Clone)]
 pub enum UiEvent {
     ShowOverlay {
@@ -32,9 +41,13 @@ pub enum UiEvent {
     /// the tabbed window; does NOT affect the overlay.
     DismissWorkspace,
 
+    /// A run, or the next step of a chain, has started. The events of a run
+    /// that follow, up to the next `StreamStart` or `ShowOverlay`, belong to
+    /// the same window.
     StreamStart {
         mode: String,
         language: String,
+        in_workspace: bool,
     },
     StreamChunk {
         text: String,
@@ -123,18 +136,18 @@ pub enum UiCommand {
     ExecuteMode {
         mode: String,
         language: String,
-        extra: Option<String>,
+        source: Source,
     },
     ExecuteChain {
         chain_id: String,
         language: String,
-        extra: Option<String>,
+        source: Source,
     },
     CompareModes {
         mode_a: String,
         mode_b: String,
         language: String,
-        extra: Option<String>,
+        source: Source,
     },
     RequestTutorExplain {
         entry_id: i64,
@@ -224,7 +237,7 @@ mod tests {
         let c = UiCommand::ExecuteMode {
             mode: "rewrite".into(),
             language: "auto".into(),
-            extra: None,
+            source: Source::Card,
         };
         let _ = format!("{c:?}");
         let _ = c.clone();

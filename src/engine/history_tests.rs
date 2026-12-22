@@ -11,7 +11,7 @@ use crate::core::history::{self, test_store};
 use crate::platform::context::AppContext;
 use crate::platform::traits::{CaptureResult, ContextProbe, TextCapture, TextReplace};
 use crate::providers::{ChunkStream, Provider};
-use crate::state::{AppState, FocusSnapshot, ToastKind, UiCommand, UiEvent};
+use crate::state::{AppState, FocusSnapshot, Source, ToastKind, UiCommand, UiEvent};
 
 /// Answers every prompt with "answer".
 struct Fake;
@@ -244,7 +244,7 @@ async fn a_result_is_explained_by_itself_when_the_user_wants_that() {
     config.tutor.auto_explain = true;
     let (engine, mut rx) = engine(config);
     engine
-        .execute_mode("rewrite".into(), "auto".into(), None)
+        .execute_mode("rewrite".into(), "auto".into(), Source::Card)
         .await;
     let explained = async {
         loop {

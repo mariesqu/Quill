@@ -22,7 +22,7 @@ use tokio::sync::mpsc;
 
 use crate::platform::traits::ScreenRect;
 use crate::platform::{screen, window as native_window};
-use crate::state::{AppState, UiCommand, UiEvent};
+use crate::state::{AppState, Source, UiCommand, UiEvent};
 use crate::ui::card::{self, Card, Phase, Placement};
 use crate::ui::event_pump::{self, Work};
 use crate::ui::{AppBridge, CardBridge, OverlayWindow, WorkspaceWindow};
@@ -114,11 +114,11 @@ pub type SharedCard = Arc<Mutex<Card>>;
 
 fn show_actions(overlay: &OverlayWindow, card: &Card) {
     let first_chain = card.actions.iter().position(|a| a.is_chain);
-    let actions: Vec<crate::ui::CardAction> = card
+    let actions: Vec<crate::ui::Choice> = card
         .actions
         .iter()
         .enumerate()
-        .map(|(row, action)| crate::ui::CardAction {
+        .map(|(row, action)| crate::ui::Choice {
             id: action.key.as_str().into(),
             label: action.label.as_str().into(),
             starts_group: Some(row) == first_chain,
@@ -562,7 +562,7 @@ fn install_on_workspace(
         let _ = tx_em.send(UiCommand::ExecuteMode {
             mode: mode.to_string(),
             language: lang.to_string(),
-            extra: None,
+            source: Source::Card,
         });
     });
 
@@ -571,7 +571,7 @@ fn install_on_workspace(
         let _ = tx_ec.send(UiCommand::ExecuteChain {
             chain_id: chain_id.to_string(),
             language: lang.to_string(),
-            extra: None,
+            source: Source::Card,
         });
     });
 
@@ -670,7 +670,7 @@ fn install_on_workspace(
             mode_a: a.to_string(),
             mode_b: b.to_string(),
             language,
-            extra: None,
+            source: Source::Card,
         });
     });
 

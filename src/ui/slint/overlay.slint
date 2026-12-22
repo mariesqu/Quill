@@ -5,23 +5,17 @@
 // What the card shows is decided in src/ui/card.rs; see card_bridge.slint.
 
 import { Theme } from "./theme.slint";
-import { AppBridge, ToastKind } from "./app_bridge.slint";
+import { AppBridge } from "./app_bridge.slint";
 import { CardBridge, CardPhase } from "./card_bridge.slint";
-import { ButtonKind, CardButton, FocusRing, Icon } from "./components/card_controls.slint";
-import { ActionMenu } from "./components/action_menu.slint";
+import { ButtonKind, CardButton, FocusRing, Message, ScrollBar } from "./components/card_controls.slint";
+import { ChoiceMenu } from "./components/action_menu.slint";
 import { Plume } from "./components/plume.slint";
 
-component Notice inherits Rectangle {
-    property <bool> is-error: CardBridge.notice.kind == ToastKind.error;
-    property <bool> is-problem: root.is-error || CardBridge.notice.kind == ToastKind.warning;
-    property <color> accent: root.is-error ? Theme.error : root.is-problem ? Theme.mark : Theme.edge;
-
-    background: root.is-error ? Theme.error-tint : Theme.inset;
-    border-radius: 4px;
-    clip: true;
-
-    accessible-role: text;
-    accessible-label: CardBridge.notice.title + ". " + CardBridge.notice.detail;
+component Notice inherits Message {
+    kind: CardBridge.notice.kind;
+    title: CardBridge.notice.title;
+    detail: CardBridge.notice.detail;
+    closed => { CardBridge.dismiss-notice(); }
 
     // Only messages that need no action go away by themselves. Each new one
     // starts the time again.
@@ -35,62 +29,6 @@ component Notice inherits Rectangle {
         running: CardBridge.notice.visible && CardBridge.notice.fades;
         interval: 6s;
         triggered => { CardBridge.dismiss-notice(); }
-    }
-
-    Rectangle {
-        x: 0;
-        width: 3px;
-        background: root.accent;
-    }
-
-    HorizontalLayout {
-        padding: 10px;
-        padding-left: 15px;
-        padding-right: 6px;
-        spacing: 7px;
-        if root.is-problem: VerticalLayout {
-            alignment: start;
-            padding-top: 2px;
-            Icon {
-                source: @image-url("icons/warning.svg");
-                colorize: root.accent;
-            }
-        }
-        VerticalLayout {
-            horizontal-stretch: 1;
-            Text {
-                text: CardBridge.notice.title;
-                color: root.is-error ? Theme.error : Theme.text;
-                font-size: Theme.size-control;
-                font-weight: Theme.semibold;
-                wrap: word-wrap;
-                line-height-factor: Theme.line-height;
-                accessible-role: none;
-            }
-            if CardBridge.notice.detail != "": Text {
-                text: CardBridge.notice.detail;
-                color: Theme.text;
-                font-size: Theme.size-control;
-                wrap: word-wrap;
-                line-height-factor: Theme.line-height;
-                accessible-role: none;
-            }
-        }
-        VerticalLayout {
-            alignment: start;
-            Rectangle {
-                width: 28px;
-                height: 22px;
-                CardButton {
-                    width: 28px;
-                    height: 28px;
-                    y: -3px;
-                    icon: @image-url("icons/close.svg");
-                    description: "Dismiss message";
-                    clicked => { CardBridge.dismiss-notice(); }
-                }
-            }
-        }
     }
 }
 
@@ -530,33 +468,13 @@ export component OverlayWindow inherits Window {
                 accessible-role: none;
             }
 
-            if root.scroll-range > 0px: Rectangle {
-                property <length> thumb-height: max(24px, reading.height * (reading.height / reading.content-height));
-                property <length> room: reading.height - self.thumb-height;
+            ScrollBar {
                 x: parent.width - 12px;
                 y: reading.y;
-                width: 10px;
                 height: reading.height;
-                Rectangle {
-                    x: 3px;
-                    y: parent.room * (root.scroll-position / max(1px, root.scroll-range));
-                    width: 4px;
-                    height: parent.thumb-height;
-                    border-radius: 2px;
-                    background: Theme.edge;
-                }
-                TouchArea {
-                    property <length> start;
-                    pointer-event(event) => {
-                        if (event.kind == PointerEventKind.down) {
-                            self.start = root.scroll-position;
-                        }
-                    }
-                    moved => {
-                        root.scroll-by(self.start - root.scroll-position
-                            + (self.mouse-y - self.pressed-y) * (root.scroll-range / max(1px, parent.room)));
-                    }
-                }
+                range: root.scroll-range;
+                position: root.scroll-position;
+                scrolled(distance) => { root.scroll-by(distance); }
             }
 
             // ── The bottom row ───────────────────────────────────────────
@@ -618,13 +536,17 @@ export component OverlayWindow inherits Window {
             enabled: root.menu-open;
             clicked => { root.close-menu(); }
         }
-        menu := ActionMenu {
+        menu := ChoiceMenu {
+            choices: CardBridge.actions;
+            chosen-row: CardBridge.action-row;
+            command: "Open workspace";
+            accessible-label: "Actions";
             visible: root.menu-open;
             x: 34px;
             y: root.menu-top;
             width: 250px;
             height: root.menu-height;
-            chosen(id) => {
+            chosen(id, row) => {
                 if (root.can-run) {
                     root.run(id);
                 } else {
@@ -633,7 +555,7 @@ export component OverlayWindow inherits Window {
                     root.close-menu();
                 }
             }
-            workspace => {
+            command-chosen => {
                 root.close-menu();
                 CardBridge.open-workspace("write");
             }

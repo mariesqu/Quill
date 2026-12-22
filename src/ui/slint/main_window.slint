@@ -12,13 +12,13 @@
 // theme.slint are registered with the renderer before any component
 // references them.
 import { Theme } from "./theme.slint";
-import { AppBridge, ModeInfo, ChainInfo, LanguageOpt, Toast, ToastKind } from "./app_bridge.slint";
+import { AppBridge, Choice, ModeInfo, ChainInfo, LanguageOpt, Toast, ToastKind } from "./app_bridge.slint";
 import { PencilWindow } from "./pencil.slint";
 import { OverlayWindow } from "./overlay.slint";
-import { CardBridge, CardPhase, CardAction, CardNotice, KeyHints } from "./card_bridge.slint";
+import { CardBridge, CardPhase, CardNotice, KeyHints } from "./card_bridge.slint";
 import { WorkspaceWindow } from "./workspace.slint";
 
 // Re-export every type / global / component used from Rust.
-export { Theme, AppBridge, ModeInfo, ChainInfo, LanguageOpt, Toast, ToastKind }
-export { CardBridge, CardPhase, CardAction, CardNotice, KeyHints }
+export { Theme, AppBridge, Choice, ModeInfo, ChainInfo, LanguageOpt, Toast, ToastKind }
+export { CardBridge, CardPhase, CardNotice, KeyHints }
 export { PencilWindow, OverlayWindow, WorkspaceWindow }

@@ -10,6 +10,14 @@ export struct Toast {
     visible: bool,
 }
 
+// An entry of a menu.
+export struct Choice {
+    id: string,
+    label: string,
+    // A line separates it from the ones before.
+    starts-group: bool,
+}
+
 export struct ModeInfo {
     id: string,
     label: string,

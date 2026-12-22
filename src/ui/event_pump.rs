@@ -191,6 +191,7 @@ mod tests {
         UiEvent::StreamStart {
             mode: "rewrite".into(),
             language: "auto".into(),
+            in_workspace: false,
         }
     }
     fn chunk(text: &str) -> UiEvent {

@@ -1,8 +1,7 @@
-// The list behind the name of the action: every mode, translation and chain,
-// then the workspace.
+// A list to choose one entry from.
 
 import { Theme } from "../theme.slint";
-import { CardBridge } from "../card_bridge.slint";
+import { Choice } from "../app_bridge.slint";
 import { FocusRing, Icon } from "./card_controls.slint";
 
 component MenuRow inherits Rectangle {
@@ -62,31 +61,34 @@ component Separator inherits Rectangle {
     }
 }
 
-export component ActionMenu inherits Rectangle {
+export component ChoiceMenu inherits Rectangle {
+    in property <[Choice]> choices;
+    in property <int> chosen-row: -1;
+    // A last row that is a command and not a choice, or none.
+    in property <string> command;
     // Height of the whole list. The menu scrolls when it gets less.
     out property <length> full-height: list.preferred-height;
-    callback chosen(id: string);
-    callback workspace();
+    callback chosen(id: string, row: int);
+    callback command-chosen();
     callback closed();
 
-    // The row after the last action opens the workspace.
-    property <int> last: CardBridge.actions.length;
+    property <int> last: root.command == "" ? root.choices.length - 1 : root.choices.length;
     property <int> current;
     // The ring is for the keyboard; the mouse shows where it is by itself.
     property <bool> with-keys;
 
-    // Start at the current action.
+    // Start at the chosen entry.
     public function open() {
         root.with-keys = true;
-        root.go-to(max(0, CardBridge.action-row));
+        root.go-to(max(0, root.chosen-row));
         scope.focus();
     }
 
     function choose(row: int) {
-        if (row == root.last) {
-            root.workspace();
+        if (row == root.choices.length) {
+            root.command-chosen();
         } else {
-            root.chosen(CardBridge.actions[row].id);
+            root.chosen(root.choices[row].id, row);
         }
     }
 
@@ -104,7 +106,6 @@ export component ActionMenu inherits Rectangle {
     border-radius: 8px;
     clip: true;
     accessible-role: AccessibleRole.list;
-    accessible-label: "Actions";
 
     scope := FocusScope {
         focus-on-tab-navigation: false;
@@ -133,20 +134,20 @@ export component ActionMenu inherits Rectangle {
         content-height: root.full-height;
         list := VerticalLayout {
             padding: 5px;
-            for action[row] in CardBridge.actions: VerticalLayout {
-                if action.starts-group: Separator { }
+            for choice[row] in root.choices: VerticalLayout {
+                if choice.starts-group: Separator { }
                 MenuRow {
-                    label: action.label;
-                    checked: row == CardBridge.action-row;
+                    label: choice.label;
+                    checked: row == root.chosen-row;
                     current: row == root.current;
                     ring: self.current && root.with-keys;
                     clicked => { root.choose(row); }
                     hovered => { root.current = row; root.with-keys = false; }
                 }
             }
-            Separator { }
-            MenuRow {
-                label: "Open workspace";
+            if root.command != "": Separator { }
+            if root.command != "": MenuRow {
+                label: root.command;
                 is-choice: false;
                 current: root.current == root.last;
                 ring: self.current && root.with-keys;
