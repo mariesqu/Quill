@@ -138,6 +138,13 @@ smoke   = []
 # "weird but rare" lock-poisoned crashes that don't reproduce in release.
 panic = "abort"
 
+# Keep target/ small: backtraces still show files and lines. Remove both for a
+# session with a debugger.
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 [profile.release]
 panic         = "abort"
 codegen-units = 1
