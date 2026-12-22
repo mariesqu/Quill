@@ -176,7 +176,7 @@ impl Platform for Fake {
         work: impl FnOnce(&dyn Board) -> R + Send + 'static,
     ) -> Result<R> {
         if self.world().main_thread_busy {
-            bail!("the main thread is not responding");
+            bail!("Quill was busy; try again");
         }
         let result = {
             let _busy = self.main_thread.lock().unwrap();
@@ -1271,15 +1271,46 @@ fn when_macos_asks_about_access_the_message_says_so() {
     let mut outline = private.outline();
     outline.asks = true;
     let place = "System Settings > Privacy & Security > Paste from Other Apps";
-    // Waiting for the answer, and refused.
-    for _ in 0..2 {
+    let ask = |outline: &Outline| {
         let started = Instant::now();
-        let error = private.read_all(&outline).unwrap_err().to_string();
+        let error = private.read_all(outline).unwrap_err().to_string();
         assert!(error.starts_with(place), "{error}");
         assert!(started.elapsed() < ms(600));
-        app.quit();
-        std::thread::sleep(ms(100));
+    };
+    // macOS waits for the user's answer.
+    ask(&outline);
+    // Refused: nothing at all can be read.
+    app.quit();
+    std::thread::sleep(ms(100));
+    for item in &mut outline.items {
+        item.retain(|kind| kind != TEXT);
     }
+    ask(&outline);
+}
+
+/// "Might ask" is what macOS reports for an app that never caused an alert.
+/// AppKit lists UTF-8 for text that is only there as UTF-16, so one type has
+/// no data here.
+#[test]
+fn readable_content_is_saved_although_macos_might_ask() {
+    let private = Private::new();
+    let utf16 = "héy".encode_utf16().flat_map(u16::to_le_bytes).collect();
+    private.write(&vec![vec![("public.utf16-plain-text".to_owned(), utf16)]]);
+    let mut outline = private.outline();
+    outline.asks = true;
+    assert!(!private.read_all(&outline).unwrap().is_empty());
+}
+
+/// Nothing else was copied: a key went down before our own copy arrived.
+#[test]
+fn a_key_press_is_not_reported_as_another_copy() {
+    let (board, custody) = (Fake::holding(text("older")), Custody::default());
+    let board = board
+        .at(5, |w| w.user_actions += 1)
+        .writes_at(15, text("selection"));
+    let error = board.capture(&custody).unwrap_err().to_string();
+    assert!(error.contains("Quill left it alone"), "{error}");
+    assert!(!error.contains("copied"), "{error}");
 }
 
 #[test]

@@ -29,7 +29,7 @@ pub fn run<R: Send + 'static>(
         return Ok(work(mtm));
     }
     if !HAS_EVENT_LOOP.load(Ordering::Acquire) {
-        bail!("the main thread is not running an event loop");
+        bail!("Quill is still starting or already quitting");
     }
 
     // Whoever sets this first decides: the main thread runs the closure, or
@@ -51,7 +51,7 @@ pub fn run<R: Send + 'static>(
         Err(_) if claimed.swap(true, Ordering::AcqRel) => rx
             .recv()
             .map_err(|_| anyhow!("the main thread dropped the request")),
-        Err(_) => bail!("the main thread is not responding"),
+        Err(_) => bail!("Quill was busy; try again"),
     }
 }
 

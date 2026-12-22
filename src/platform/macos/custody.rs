@@ -420,7 +420,8 @@ impl Custody {
                     }
                     return text.map(|text| text.filter(|text| !text.is_empty()));
                 }
-                Next::Save => bail!("something else was copied at the same time; try again"),
+                Next::Save => bail!("the clipboard changed while a key or button was pressed or another app used it, \
+                     so Quill left it alone; try again"),
                 Next::Ready if waited >= COPY_TIMEOUT => return Ok(None),
                 _ if waited >= BUSY_TIMEOUT => bail!("another app keeps using the clipboard"),
                 Next::Ready | Next::Wait => platform.sleep(POLL_INTERVAL),

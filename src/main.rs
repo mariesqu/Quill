@@ -321,11 +321,9 @@ fn main() -> Result<()> {
     // Then tray, then the Slint windows (releasing every `slint::Weak` held by tokio
     // tasks), then the tokio runtime.
     //
-    // Note: `tokio::runtime::Runtime::drop` calls `shutdown_background()`
-    // under the hood, which is non-blocking — it does NOT wait for tasks
-    // to finish. So the drop order here is about releasing Slint Weak
-    // handles cleanly and unblocking the caret→pencil channel, not about
-    // tokio blocking on workers.
+    // Dropping the runtime stops async tasks at their next await, but waits
+    // for blocking ones, such as a history save or a paste. A paste can take a
+    // second or two; the clipboard is already back by then, see above.
     tracing::info!("Quill exit — explicit drop order to avoid caret/pencil join hang");
     drop(_hotkey);
     drop(_pencil_proximity_timer);

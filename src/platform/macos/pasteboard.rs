@@ -236,7 +236,7 @@ fn build_item(
     for (kind, data) in types {
         ensure!(
             item.setData_forType(&NSData::with_bytes(data), &NSString::from_str(kind)),
-            "the system does not accept clipboard data of type {kind}"
+            "macOS would not take a part of the clipboard back ({kind})"
         );
     }
     Ok(ProtocolObject::from_retained(item))
@@ -262,7 +262,12 @@ pub fn read_all(name: &str, outline: &Outline) -> Result<Items> {
     let mut wanted: Vec<Wanted> = outline.items.iter().enumerate().flat_map(kinds).collect();
     let mut found = read(name, outline, &wanted)?;
     if found.contains(&None) {
-        ensure!(!outline.asks, no_access());
+        // Something could be read, so macOS did not refuse. It reports "asks"
+        // for every app that never caused an alert.
+        ensure!(
+            !outline.asks || found.iter().any(Option::is_some),
+            no_access()
+        );
         std::thread::sleep(DECLARED_DATA_TIMEOUT);
         found = read(name, outline, &wanted)?;
     }
@@ -452,7 +457,10 @@ impl Reader {
         // data follows the create rule.
         let (status, data) = unsafe {
             let status = PasteboardGetItemIdentifier(&self.0, item as isize + 1, &mut id);
-            ensure!(status == 0, "the clipboard cannot be read ({status})");
+            ensure!(
+                status == 0,
+                "macOS did not let Quill read the clipboard (error {status})"
+            );
             let status =
                 PasteboardCopyItemFlavorData(&self.0, id, &CFString::from_str(kind), &mut data);
             let data = NonNull::new(data.cast_mut()).map(|new| CFRetained::from_raw(new));
@@ -461,7 +469,7 @@ impl Reader {
         match (status, data) {
             (0, Some(data)) => Ok(Some(data.to_vec())),
             (NO_SUCH_DATA, _) => Ok(None),
-            _ => bail!("the data of type {kind} cannot be read ({status})"),
+            _ => bail!("a part of the clipboard could not be read ({kind}, error {status})"),
         }
     }
 }

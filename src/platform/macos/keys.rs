@@ -136,8 +136,10 @@ pub fn user_actions() -> u32 {
         CGEventType::LeftMouseDown,
         CGEventType::RightMouseDown,
         CGEventType::OtherMouseDown,
-        // Ends a menu that was opened by holding the button.
+        // These end a menu that was opened by holding the button.
         CGEventType::LeftMouseUp,
+        CGEventType::RightMouseUp,
+        CGEventType::OtherMouseUp,
     ]
     .into_iter()
     .map(|kind| CGEventSource::counter_for_event_type(HARDWARE, kind))
@@ -155,7 +157,7 @@ pub fn post(shortcut: Shortcut, target: apps::Pid) -> Result<()> {
     let source = CGEventSource::new(CGEventSourceStateID::Private);
     let event = |down| {
         let event = CGEvent::new_keyboard_event(source.as_deref(), key, down)
-            .ok_or_else(|| anyhow!("could not create a keyboard event"))?;
+            .ok_or_else(|| anyhow!("macOS could not send the keystroke; try again"))?;
         CGEvent::set_flags(Some(&event), CGEventFlags::MaskCommand);
         Ok::<_, anyhow::Error>(event)
     };
