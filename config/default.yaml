@@ -4,7 +4,10 @@
 provider: openrouter
 model: google/gemma-3-27b-it        # Free tier on OpenRouter
 api_key: null                        # Set via env QUILL_API_KEY or settings UI
-base_url: https://openrouter.ai/api/v1
+# null = the address of the chosen provider. Set it for the "generic" provider,
+# for a proxy, or for Ollama on another computer. It applies to every provider,
+# so remove it when you change the provider.
+base_url: null
 
 # Hotkey spec uses Windows modifier names (Ctrl / Shift / Alt / Win) —
 # Quill is Windows-only; macOS Cmd and Linux Super are not recognised.

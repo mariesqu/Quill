@@ -423,7 +423,7 @@ Copy from `config/default.yaml` and override only what you need.
 provider: openrouter          # openrouter | ollama | openai | claude-cli | generic
 model: google/gemma-3-27b-it  # for claude-cli: haiku | sonnet | opus (or full ID)
 api_key: sk-or-xxxx           # or set env var QUILL_API_KEY; ignored for ollama/claude-cli
-base_url: https://openrouter.ai/api/v1
+base_url: null                # null = the address of the chosen provider; applies to every provider
 
 # ── Behaviour ─────────────────────────────────────────────────────────────────
 hotkey: null                  # null = Ctrl+Shift+Space; override with e.g. "Ctrl+Alt+Q"

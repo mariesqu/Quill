@@ -632,6 +632,27 @@ mod tests {
         let _cfg: Config = serde_yaml::from_value(v).expect("DEFAULT_YAML deserialises");
     }
 
+    /// A default address applies to every provider. One for OpenRouter sent
+    /// "local" Ollama texts and OpenAI keys to OpenRouter.
+    #[test]
+    fn choosing_a_provider_never_keeps_the_address_of_another() {
+        for provider in ["ollama", "openai", "openrouter", "generic"] {
+            let defaults: Value = serde_yaml::from_str(DEFAULT_YAML).unwrap();
+            let user = yaml(&format!("provider: {provider}"));
+            let config: Config = serde_yaml::from_value(merge_yaml(defaults, user)).unwrap();
+            assert_eq!(config.provider, provider);
+            assert_eq!(config.base_url, None, "{provider}");
+        }
+    }
+
+    #[test]
+    fn an_address_of_the_user_is_kept() {
+        let defaults: Value = serde_yaml::from_str(DEFAULT_YAML).unwrap();
+        let user = yaml("provider: generic\nbase_url: http://localhost:1234/v1");
+        let config: Config = serde_yaml::from_value(merge_yaml(defaults, user)).unwrap();
+        assert_eq!(config.base_url.as_deref(), Some("http://localhost:1234/v1"));
+    }
+
     #[test]
     fn default_yaml_matches_rust_defaults() {
         // Guardrail: DEFAULT_YAML and Config::default() must agree on every
@@ -647,11 +668,7 @@ mod tests {
         assert_eq!(from_yaml.provider, from_rust.provider);
         assert_eq!(from_yaml.model, from_rust.model);
         assert_eq!(from_yaml.api_key, from_rust.api_key);
-        // base_url differs intentionally — the Rust default is None (let
-        // each provider fall through to its built-in URL), but the YAML
-        // ships with openrouter's URL explicitly so users can edit it.
-        // Assert the YAML field is *some* string to catch accidental nulls.
-        assert!(from_yaml.base_url.is_some());
+        assert_eq!(from_yaml.base_url, from_rust.base_url);
         assert_eq!(from_yaml.hotkey, from_rust.hotkey);
         assert_eq!(from_yaml.hotkey_palette, from_rust.hotkey_palette);
         assert_eq!(from_yaml.language, from_rust.language);
