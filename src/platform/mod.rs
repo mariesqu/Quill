@@ -11,7 +11,7 @@ pub mod context;
 pub mod dwm_shadow;
 pub mod focus;
 pub mod hotkey;
-#[cfg(not(target_os = "macos"))]
+#[cfg(any(not(target_os = "macos"), test))]
 mod input;
 #[cfg(target_os = "macos")]
 mod macos;

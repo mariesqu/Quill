@@ -17,10 +17,15 @@ pub fn snapshot() -> Option<FocusSnapshot> {
 /// `Err` means the original window may not have the foreground, so the paste
 /// may land elsewhere. On macOS the next paste then refuses to run.
 ///
-/// May block for up to a second on macOS.
+/// May block for up to a second on macOS, so call it from a blocking thread;
+/// `replace::restore_and_paste` does this and the paste in one call.
+#[allow(dead_code)] // on macOS only the smoke tests, once `restore_and_paste` is used
 pub fn restore(snapshot: FocusSnapshot) -> Result<()> {
     imp::restore(snapshot)
 }
+
+#[cfg(target_os = "macos")]
+pub(super) use imp::target_pid;
 
 #[cfg(windows)]
 mod imp {
@@ -53,10 +58,7 @@ mod imp {
         let hwnd = HWND(snapshot.window as *mut _);
         unsafe {
             if !IsWindow(hwnd).as_bool() {
-                bail!(
-                    "restore_foreground_window: stale HWND {:p} — window no longer exists",
-                    hwnd.0
-                );
+                bail!("the original window (HWND {:p}) no longer exists", hwnd.0);
             }
             // Unminimize in case the user minimized the target after the
             // hotkey fired but before clicking Replace.
@@ -92,11 +94,13 @@ mod imp {
         })
     }
 
+    /// The app `snapshot` stands for.
+    pub fn target_pid(snapshot: FocusSnapshot) -> Option<apps::Pid> {
+        i32::try_from(snapshot.window).ok().filter(|pid| *pid > 0)
+    }
+
     pub fn restore(snapshot: FocusSnapshot) -> Result<()> {
-        let pid = i32::try_from(snapshot.window)
-            .ok()
-            .filter(|pid| *pid > 0)
-            .ok_or_else(|| anyhow!("no app to return to"))?;
+        let pid = target_pid(snapshot).ok_or_else(|| anyhow!("no app to return to"))?;
         apps::restore(pid)
     }
 }

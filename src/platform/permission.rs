@@ -4,6 +4,7 @@ use anyhow::Result;
 
 /// `Err` tells the user what to do when the permission is missing.
 /// Never shows a prompt.
+#[allow(dead_code)] // only the macOS backend has to ask
 pub fn check() -> Result<()> {
     imp::check()
 }

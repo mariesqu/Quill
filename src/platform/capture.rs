@@ -1,3 +1,4 @@
+use std::sync::Mutex;
 #[cfg(not(target_os = "macos"))]
 use std::time::Duration;
 
@@ -31,9 +32,14 @@ const MODIFIER_POLL_INTERVAL: Duration = Duration::from_millis(5);
 ///   3. Fall back to the clipboard hack (save → Ctrl+C → read → restore) when
 ///      UIA returns nothing (element doesn't support Text pattern, or focus is
 ///      in a non-UIA control).
+///
+/// A result without text can mean that nothing was selected or that capture
+/// failed; [`take_failure`] tells which.
 pub fn capture_selection_blocking() -> CaptureResult {
+    set_failure(None);
     if let Err(e) = super::permission::request() {
         tracing::warn!("selection not captured: {e}");
+        set_failure(Some(e.to_string()));
         return CaptureResult::default();
     }
 
@@ -62,6 +68,19 @@ pub fn capture_selection_blocking() -> CaptureResult {
     }
 
     CaptureResult::default()
+}
+
+static FAILURE: Mutex<Option<String>> = Mutex::new(None);
+
+fn set_failure(message: Option<String>) {
+    *FAILURE.lock().unwrap() = message;
+}
+
+/// Why the last capture could not read the selection, once, in words for the
+/// user. `None` if it worked or nothing was selected. Only macOS reports.
+#[allow(dead_code)] // the hotkey handler in main.rs is going to call it
+pub fn take_failure() -> Option<String> {
+    FAILURE.lock().unwrap().take()
 }
 
 /// Clipboard-hack fallback.
@@ -183,6 +202,7 @@ fn clipboard_capture_fallback() -> Option<String> {
 fn clipboard_capture_fallback() -> Option<String> {
     super::macos::clipboard::capture_selection().unwrap_or_else(|e| {
         tracing::warn!("clipboard_capture_fallback: {e:#}");
+        set_failure(Some(format!("Could not read the selection: {e:#}")));
         None
     })
 }

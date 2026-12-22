@@ -9,9 +9,9 @@ use anyhow::Result;
 
 use super::traits::ScreenRect;
 
-/// `(rect, editable, is_caret)` for the focused control, or `None` if nothing
-/// is focused. `is_caret` is `true` when `rect` is the caret/selection rect
-/// and `false` when it is the whole element's bounding rect.
+/// `(rect, editable, has_selection)` for the focused control, or `None` if
+/// nothing is focused. With a non-empty selection `rect` surrounds it;
+/// otherwise, also at a plain caret, it is the whole element.
 pub type CaretQuery = Result<Option<(ScreenRect, bool, bool)>>;
 
 /// Read the selected text and its bounding rect.
@@ -29,7 +29,7 @@ pub fn focused_element_bounds() -> Option<ScreenRect> {
 }
 
 /// Combined lookup for the pencil: is the focused control editable, and
-/// where is its caret? `None` means the accessibility service itself is
+/// where is its selection? `None` means the accessibility service itself is
 /// unavailable, so nothing is known about the focused control.
 pub fn editable_caret_or_element_bounds() -> Option<CaretQuery> {
     imp::editable_caret_or_element_bounds()

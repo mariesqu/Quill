@@ -482,7 +482,7 @@ mod macos {
         std::thread::sleep(Duration::from_millis(200));
     }
 
-    fn check_capture(_overlay: slint::Weak<OverlayWindow>) {
+    fn check_capture(overlay: slint::Weak<OverlayWindow>) {
         let dir = TempDir::new("capture");
         let document = dir.0.join("capture.txt");
         std::fs::write(&document, "Hello smoke").unwrap();
@@ -511,5 +511,26 @@ mod macos {
         command_a();
         let after = capture::capture_selection_blocking();
         assert!(after.text == "Pasted by Quill", "pasted something else");
+
+        // The target of the paste above does not count for another one.
+        let error = replace::paste_text("Nowhere").unwrap_err();
+        assert!(error.contains("does not know which app"), "{error}");
+        let error = replace::restore_and_paste("Nowhere", None).unwrap_err();
+        assert!(error.contains("does not know which app"), "{error}");
+
+        // Two pastes and a capture while the clipboard is still borrowed.
+        let target = Some(text_edit.target());
+        replace::restore_and_paste("One ", target).expect("first paste");
+        std::thread::sleep(Duration::from_millis(100));
+        replace::restore_and_paste("two", target).expect("second paste");
+        command_a();
+        let both = capture::capture_selection_blocking();
+        assert!(both.text == "One two", "pasted something else");
+
+        // Quitting right after a paste. Nothing can be pasted afterwards.
+        replace::restore_and_paste("Last", target).expect("last paste");
+        std::thread::sleep(Duration::from_millis(100));
+        with_overlay(&overlay, |_| replace::flush_clipboard());
+        assert!(clipboard() == before, "the clipboard was not put back");
     }
 }

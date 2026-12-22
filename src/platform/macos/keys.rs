@@ -8,7 +8,7 @@ use anyhow::{anyhow, Result};
 use objc2::MainThreadMarker;
 use objc2_core_foundation::{CFData, CFRetained, CFString, CFType};
 use objc2_core_graphics::{
-    CGEvent, CGEventFlags, CGEventSource, CGEventSourceStateID, CGEventTapLocation,
+    CGEvent, CGEventFlags, CGEventSource, CGEventSourceStateID, CGEventType,
 };
 
 use super::{apps, main_thread};
@@ -41,6 +41,12 @@ fn resolve_keycode(letter: char, ansi: u16, typed_by: impl Fn(u16) -> Option<cha
         return ansi;
     }
     (0..128).find(types_letter).unwrap_or(ansi)
+}
+
+#[link(name = "ApplicationServices", kind = "framework")]
+extern "C" {
+    // Declared here because the binding needs another crate feature.
+    fn CGEventPostToPid(pid: apps::Pid, event: Option<&CGEvent>);
 }
 
 #[link(name = "Carbon", kind = "framework")]
@@ -116,8 +122,45 @@ fn current_keycode(_mtm: MainThreadMarker, letter: char, ansi: u16) -> u16 {
     })
 }
 
+/// Notices when the user copies something, by keyboard or mouse. Reads the
+/// hardware state, which Quill's own events are not part of.
+pub struct CopyWatch {
+    /// Keys that copy or cut together with Command.
+    keys: [u16; 2],
+    clicks: u32,
+}
+
+const HARDWARE: CGEventSourceStateID = CGEventSourceStateID::HIDSystemState;
+
+impl CopyWatch {
+    fn start(mtm: MainThreadMarker) -> Self {
+        Self {
+            keys: [current_keycode(mtm, 'c', 8), current_keycode(mtm, 'x', 7)],
+            clicks: Self::clicks(),
+        }
+    }
+
+    fn clicks() -> u32 {
+        [CGEventType::LeftMouseDown, CGEventType::RightMouseDown]
+            .into_iter()
+            .map(|kind| CGEventSource::counter_for_event_type(HARDWARE, kind))
+            .fold(0, u32::wrapping_add)
+    }
+
+    /// Whether the user is pressing Cmd+C or Cmd+X, or has clicked anywhere
+    /// since the start: any click may be on a "Copy" button.
+    pub fn user_copied(&mut self) -> bool {
+        Self::clicks() != self.clicks
+            || (CGEventSource::flags_state(HARDWARE).contains(CGEventFlags::MaskCommand)
+                && self
+                    .keys
+                    .iter()
+                    .any(|key| CGEventSource::key_state(HARDWARE, *key)))
+    }
+}
+
 /// Send the shortcut to `target`, or fail if it is no longer in front.
-pub fn post(shortcut: Shortcut, target: apps::Pid) -> Result<()> {
+pub fn post(shortcut: Shortcut, target: apps::Pid) -> Result<CopyWatch> {
     main_thread::run(move |mtm| {
         let (letter, ansi) = shortcut.key();
         let key = current_keycode(mtm, letter, ansi);
@@ -131,10 +174,13 @@ pub fn post(shortcut: Shortcut, target: apps::Pid) -> Result<()> {
             Ok::<_, anyhow::Error>(event)
         };
         let (down, up) = (event(true)?, event(false)?);
+        let watch = CopyWatch::start(mtm);
         apps::ensure_still_front(mtm, target)?;
-        CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&down));
-        CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&up));
-        Ok(())
+        for event in [&down, &up] {
+            // SAFETY: `event` is a valid event, and any pid is accepted.
+            unsafe { CGEventPostToPid(target, Some(event)) };
+        }
+        Ok(watch)
     })?
 }
 
@@ -145,9 +191,7 @@ pub fn wait_for_modifiers_released() {
         | CGEventFlags::MaskControl
         | CGEventFlags::MaskAlternate;
     let deadline = Instant::now() + MODIFIER_WAIT_TIMEOUT;
-    while CGEventSource::flags_state(CGEventSourceStateID::HIDSystemState).intersects(modifiers)
-        && Instant::now() < deadline
-    {
+    while CGEventSource::flags_state(HARDWARE).intersects(modifiers) && Instant::now() < deadline {
         std::thread::sleep(MODIFIER_POLL_INTERVAL);
     }
 }

@@ -143,10 +143,11 @@ impl Uia {
     /// is unavailable (control doesn't support the Text pattern, or
     /// `GetBoundingRectangles` returned empty for a collapsed caret).
     ///
-    /// Returns `Ok(Some((rect, editable, is_caret)))`:
+    /// Returns `Ok(Some((rect, editable, has_selection)))`:
     /// - `editable` — whether the focused control is a text edit/doc control
-    /// - `is_caret` — `true` when `rect` is the caret/selection rect,
-    ///   `false` when it's the full element bounding rect
+    /// - `has_selection` — `true` when `rect` is that of a non-empty
+    ///   selection, `false` when it's the full element bounding rect, which
+    ///   includes a plain caret
     ///
     /// Returns `Ok(None)` if no element is focused.
     pub fn editable_caret_or_element_bounds(&self) -> Result<Option<(ScreenRect, bool, bool)>> {
