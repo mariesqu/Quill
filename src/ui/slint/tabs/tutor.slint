@@ -1,110 +1,100 @@
-import { Theme }     from "../theme.slint";
-import { AppBridge } from "../app_bridge.slint";
+// Explains what an answer changed, and writes short lessons from the history.
 
-component SectionHeader inherits Text {
-    color: Theme.mark;
-    font-family: Theme.font;
-    font-size: Theme.size-hint;
-    font-weight: Theme.semibold;
-    letter-spacing: 1.5px;
-}
-
-component AmberButton inherits Rectangle {
-    in property <string> label;
-    in property <length> w: 96px;
-    callback clicked();
-    width: w;
-    height: 26px;
-    border-radius: Theme.radius-control;
-    background: touch.has-hover ? Theme.amber-hover : Theme.amber;
-    animate background { duration: 120ms; }
-    Text {
-        text: label;
-        color: Theme.on-amber;
-        font-family: Theme.font;
-        font-size: Theme.size-hint;
-        font-weight: Theme.semibold;
-        letter-spacing: 1.5px;
-        horizontal-alignment: center;
-        vertical-alignment: center;
-    }
-    touch := TouchArea {
-        clicked => { root.clicked(); }
-    }
-}
+import { ToastKind } from "../app_bridge.slint";
+import { Theme } from "../theme.slint";
+import { WorkspaceBridge } from "../workspace_bridge.slint";
+import { ButtonKind, CardButton, Message } from "../components/card_controls.slint";
+import { Heading, Hint, SectionTitle, TextBox } from "../components/workspace_controls.slint";
 
 export component TutorTab inherits Rectangle {
-    VerticalLayout {
-        spacing: Theme.sp-3;
+    property <bool> busy: WorkspaceBridge.explaining || WorkspaceBridge.teaching;
 
-        // Explanation pane
-        Rectangle {
-            background: Theme.inset;
-            border-radius: Theme.radius-control;
-            border-width: Theme.hairline;
-            border-color: Theme.line;
-            min-height: 160px;
-            VerticalLayout {
-                padding: Theme.sp-3;
-                spacing: Theme.sp-2;
-                SectionHeader { text: "LAST EDIT EXPLANATION"; }
-                Text {
-                    text: AppBridge.last-tutor-explanation == ""
-                        ? "No explanation yet. Trigger one with the button below after a recent edit."
-                        : AppBridge.last-tutor-explanation;
-                    color: AppBridge.last-tutor-explanation == "" ? Theme.text-secondary : Theme.text;
-                    font-family: Theme.font;
-                    font-size: Theme.size-reading;
-                    wrap: word-wrap;
-                }
-                AmberButton {
-                    label: "EXPLAIN";
-                    w: 120px;
-                    // Pass the id of the most recent history entry so the
-                    // engine can look it up and re-run the tutor explain.
-                    // The engine tolerates 0 too (falls back to
-                    // AppState.last_entry_id) so a race where the button
-                    // is clicked before Rust has seeded this property
-                    // doesn't fire against a nonexistent row.
-                    clicked => { AppBridge.request-tutor-explain(AppBridge.last-entry-id); }
-                }
+    VerticalLayout {
+        padding: root.width < 640px ? 20px : 32px;
+        padding-top: 16px;
+        padding-bottom: 20px;
+        spacing: 6px;
+
+        Heading { text: "Tutor"; }
+        if !WorkspaceBridge.tutor-on: Message {
+            kind: ToastKind.info;
+            title: "The tutor is off";
+            detail: WorkspaceBridge.tutor-note != "" ? WorkspaceBridge.tutor-note
+                : "It explains what an answer changed and writes short lessons. For that it sends texts from your history to your writing model.";
+            closable: false;
+        }
+        if !WorkspaceBridge.tutor-on && WorkspaceBridge.tutor-note == "": HorizontalLayout {
+            alignment: start;
+            CardButton {
+                kind: ButtonKind.primary;
+                label: "Turn on";
+                clicked => { WorkspaceBridge.turn-tutor-on(); }
             }
         }
-
-        // Lesson pane
-        Rectangle {
-            background: Theme.inset;
-            border-radius: Theme.radius-control;
-            border-width: Theme.hairline;
-            border-color: Theme.line;
-            min-height: 160px;
-            VerticalLayout {
-                padding: Theme.sp-3;
-                spacing: Theme.sp-2;
-                SectionHeader { text: "LESSON"; }
-                Text {
-                    text: AppBridge.last-tutor-lesson == ""
-                        ? "Generate a daily or weekly lesson from your recent edits."
-                        : AppBridge.last-tutor-lesson;
-                    color: AppBridge.last-tutor-lesson == "" ? Theme.text-secondary : Theme.text;
-                    font-family: Theme.font;
-                    font-size: Theme.size-reading;
-                    wrap: word-wrap;
-                }
-                HorizontalLayout {
-                    spacing: Theme.sp-1;
-                    AmberButton {
-                        label: "DAILY";
-                        w: 88px;
-                        clicked => { AppBridge.generate-lesson("daily"); }
-                    }
-                    AmberButton {
-                        label: "WEEKLY";
-                        w: 88px;
-                        clicked => { AppBridge.generate-lesson("weekly"); }
-                    }
-                }
+        HorizontalLayout {
+            height: 36px;
+            spacing: 8px;
+            SectionTitle { text: "Explanation"; }
+            Hint {
+                horizontal-stretch: 1;
+                text: WorkspaceBridge.explaining ? "Explaining…" : WorkspaceBridge.explained;
             }
+            if WorkspaceBridge.explaining: CardButton {
+                kind: ButtonKind.outline;
+                label: "Stop";
+                clicked => { WorkspaceBridge.stop(); }
+            }
+            if !WorkspaceBridge.explaining: CardButton {
+                kind: ButtonKind.outline;
+                label: "Explain the last answer";
+                enabled: WorkspaceBridge.tutor-on && WorkspaceBridge.last-entry != 0 && !root.busy;
+                clicked => { WorkspaceBridge.explain-last(); }
+            }
+        }
+        TextBox {
+            text: WorkspaceBridge.explanation;
+            label: "Explanation";
+            read-only: true;
+            placeholder: WorkspaceBridge.explaining ? ""
+                : "See what changed in a text and why. You can also choose an entry in History.";
+        }
+        Rectangle {
+            height: Theme.hairline;
+            background: Theme.line;
+        }
+        HorizontalLayout {
+            height: 36px;
+            spacing: 8px;
+            SectionTitle { text: "Lesson"; }
+            Hint {
+                horizontal-stretch: 1;
+                text: WorkspaceBridge.teaching ? "Writing a lesson…" : "";
+            }
+            if WorkspaceBridge.teaching: CardButton {
+                kind: ButtonKind.outline;
+                label: "Stop";
+                clicked => { WorkspaceBridge.stop(); }
+            }
+            if !WorkspaceBridge.teaching: CardButton {
+                kind: ButtonKind.outline;
+                label: "From today";
+                description: "Lesson from today";
+                enabled: WorkspaceBridge.tutor-on && !root.busy;
+                clicked => { WorkspaceBridge.teach("daily"); }
+            }
+            if !WorkspaceBridge.teaching: CardButton {
+                kind: ButtonKind.outline;
+                label: "From this week";
+                description: "Lesson from this week";
+                enabled: WorkspaceBridge.tutor-on && !root.busy;
+                clicked => { WorkspaceBridge.teach("weekly"); }
+            }
+        }
+        TextBox {
+            text: WorkspaceBridge.lesson;
+            label: "Lesson";
+            read-only: true;
+            placeholder: WorkspaceBridge.teaching ? "" : "A short lesson from what you wrote with Quill.";
         }
     }
 }

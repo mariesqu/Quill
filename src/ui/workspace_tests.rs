@@ -168,6 +168,16 @@ fn the_keyboard_reaches_every_control_with_a_visible_ring() {
         ui.opened(2);
         assert_eq!(count_stops(&ui, size), NAV + 8);
 
+        // Both texts and the three buttons that ask for one.
+        let ui = Workspace::with_config("tutor", config());
+        ui.done("answer");
+        ui.bridge().set_last_entry(1);
+        assert_eq!(count_stops(&ui, size), NAV + 5);
+
+        // The box, the tone, both texts and Save.
+        let ui = Workspace::on("voice");
+        assert_eq!(count_stops(&ui, size), NAV + 5);
+
         // Provider, model, key, shortcut, both languages and Save.
         let ui = Workspace::with_config("settings", config());
         assert_eq!(count_stops(&ui, size), NAV + 7);
@@ -753,10 +763,12 @@ fn hiding_the_window_ends_its_cursor_and_its_notes() {
 
 /// As it is loaded for a user who has set up OpenRouter.
 fn config() -> Config {
-    Config {
+    let mut config = Config {
         api_key: Some("sk-secret-1234".into()),
         ..Config::default()
-    }
+    };
+    config.tutor.enabled = true;
+    config
 }
 
 impl Workspace {
@@ -895,6 +907,122 @@ fn the_key_is_hidden_where_it_is_not_needed_and_never_shown() {
     ui.answered(Form::Settings, None);
     assert_eq!(ui.bridge().get_api_key(), "", "forgotten once it is saved");
     assert!(ui.bridge().get_has_key());
+}
+
+// ── Voice ───────────────────────────────────────────────────────────────────
+
+#[test]
+fn the_voice_is_edited_and_saved() {
+    let mut ui = Workspace::on("voice");
+    ui.tab(NAV + 1);
+    ui.press(Key::Space);
+    assert!(ui.bridge().get_voice_on());
+    ui.tab(2);
+    ui.press("S");
+    ui.press(Key::Return);
+    ui.press("T");
+    ui.bridge()
+        .set_tone_row(row(&ui.bridge().get_tones(), "warm"));
+    ui.bridge().invoke_save_voice();
+    let persona = serde_json::json!({
+        "enabled": true, "tone": "warm", "style": "S\nT", "avoid": "",
+    });
+    assert_eq!(ui.saving(Form::Voice)["persona"], persona);
+    ui.answered(Form::Voice, None);
+    let result = ui.bridge().get_voice_saved();
+    assert_eq!(result.text, "Saved. Restart Quill to use it.");
+    ui.press("U");
+    ui.look();
+    assert_eq!(ui.bridge().get_voice_saved().text, "", "changed since");
+
+    let before = ui.look();
+    ui.bridge().set_voice_style("set later".into());
+    assert!(ui.look() != before, "the field still follows its value");
+    ui.answered(Form::Voice, Some("disk full"));
+    let result = ui.bridge().get_voice_saved();
+    assert_eq!(
+        (&*result.text, result.failed),
+        ("Not saved: disk full", true)
+    );
+}
+
+// ── Tutor ───────────────────────────────────────────────────────────────────
+
+#[test]
+fn the_tutor_says_that_it_works_and_can_be_stopped() {
+    let mut ui = Workspace::with_config("history", config());
+    ui.found(rows([7]), false, false);
+    ui.opened(7);
+    ui.sent();
+    ui.bridge().invoke_explain();
+    assert_eq!(ui.sent(), ["RequestTutorExplain { entry_id: 7 }"]);
+    assert!(ui.bridge().get_explaining());
+    ui.apply(UiEvent::TutorExplanation {
+        entry_id: 7,
+        text: "Because.".into(),
+    });
+    assert!(!ui.bridge().get_explaining());
+    assert_eq!(ui.bridge().get_explanation(), "Because.");
+    let about = "Translate to French. Today, 14:32";
+    assert_eq!(ui.bridge().get_explained(), about);
+
+    ui.bridge().invoke_teach("weekly".into());
+    assert_eq!(ui.sent(), [r#"GenerateLesson { period: "weekly" }"#]);
+    assert!(ui.bridge().get_teaching());
+    ui.bridge().invoke_stop();
+    assert_eq!(ui.sent(), ["CancelStream"]);
+    assert!(!ui.bridge().get_teaching());
+
+    ui.bridge().invoke_teach("daily".into());
+    ui.apply(UiEvent::Error {
+        message: "network down".into(),
+    });
+    assert!(!ui.bridge().get_teaching());
+    assert_eq!(ui.bridge().get_toast().message, "network down");
+
+    // Without anyone asking, after an answer.
+    ui.done("answer");
+    ui.apply(UiEvent::TutorExplanation {
+        entry_id: 8,
+        text: "By itself.".into(),
+    });
+    assert_eq!(ui.bridge().get_explained(), "The last answer");
+}
+
+#[test]
+fn a_tutor_that_is_off_can_be_turned_on() {
+    let mut ui = Workspace::on("history");
+    ui.found(rows([7]), false, false);
+    ui.opened(7);
+    ui.sent();
+    ui.bridge().invoke_explain();
+    let tab = ui.workspace.global::<AppBridge>().get_current_tab();
+    assert_eq!(tab, "tutor", "it says there that it is off");
+    assert!(ui.sent().is_empty() && !ui.bridge().get_explaining());
+    ui.bridge().invoke_turn_tutor_on();
+    let updates = ui.saving(Form::Tutor);
+    assert_eq!(updates, serde_json::json!({ "tutor": { "enabled": true } }));
+    ui.answered(Form::Tutor, None);
+    assert!(ui.bridge().get_tutor_note().contains("Restart Quill"));
+}
+
+#[test]
+fn long_explanations_and_lessons_scroll() {
+    let ui = Workspace::with_config("tutor", config());
+    let long = (1..200).map(|i| format!("Line {i}\n")).collect::<String>();
+    ui.apply(UiEvent::TutorExplanation {
+        entry_id: 1,
+        text: long.clone(),
+    });
+    ui.apply(UiEvent::TutorLesson {
+        period: "daily".into(),
+        text: long,
+    });
+    for y in [160.0, 420.0] {
+        let before = ui.look_at(720, 480);
+        scroll(&ui.workspace, 400.0, y, -200.0);
+        assert!(ui.look_at(720, 480) != before, "{y}");
+    }
 }
 
 /// Everything on these tabs is within the window, or can be scrolled to.
@@ -1052,6 +1180,36 @@ fn pictures() {
             message: "Exported to /Users/dana/Documents/quill-history.md".into(),
         });
         save(&ui, "history-toast");
+
+        let ui = Workspace::on("tutor");
+        save(&ui, "tutor-off");
+        let ui = Workspace::with_config("tutor", config());
+        ui.bridge().set_last_entry(1);
+        save(&ui, "tutor-empty");
+        ui.bridge().invoke_explain_last();
+        save(&ui, "tutor-running");
+        let why = "“We was” became “we were”, because the verb follows a plural subject.\n\n今日のヒント:短い文は読みやすいです。";
+        ui.apply(UiEvent::TutorExplanation {
+            entry_id: 1,
+            text: why.into(),
+        });
+        ui.apply(UiEvent::TutorLesson {
+            period: "daily".into(),
+            text: format!("{why}\n\n").repeat(4),
+        });
+        save(&ui, "tutor");
+
+        let ui = Workspace::on("voice");
+        save(&ui, "voice-empty");
+        ui.bridge().set_voice_on(true);
+        ui.bridge().set_voice_style(
+            "Short, direct sentences. British spelling.\n短い文が好きです。".into(),
+        );
+        ui.bridge().set_voice_avoid("leverage, circle back".into());
+        ui.look();
+        ui.bridge().invoke_save_voice();
+        ui.answered(Form::Voice, None);
+        save(&ui, "voice");
 
         let ui = Workspace::with_config("settings", config());
         save(&ui, "settings");

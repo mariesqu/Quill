@@ -409,6 +409,70 @@ export component LineField inherits Rectangle {
     if input.has-focus: FocusRing { offset: 1px; }
 }
 
+export component CheckBox inherits Rectangle {
+    in property <string> label;
+    in-out property <bool> checked;
+    out property <bool> has-focus: scope.has-focus;
+    callback toggled();
+
+    function toggle() {
+        root.checked = !root.checked;
+        root.toggled();
+    }
+
+    height: 34px;
+    forward-focus: scope;
+    accessible-role: checkbox;
+    accessible-label: root.label;
+    accessible-checkable: true;
+    accessible-checked: root.checked;
+    accessible-action-default => { root.toggle(); }
+
+    scope := FocusScope {
+        focus-on-click: false;
+        key-pressed(event) => {
+            if (event.text == Key.Space || event.text == Key.Return) {
+                if (!event.repeat) {
+                    root.toggle();
+                }
+                return accept;
+            }
+            return reject;
+        }
+    }
+    HorizontalLayout {
+        spacing: 10px;
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 18px;
+                height: 18px;
+                border-radius: 4px;
+                border-width: Theme.hairline;
+                border-color: root.checked ? Theme.mark : Theme.edge;
+                background: root.checked ? Theme.amber : Theme.window;
+                if root.checked: Icon {
+                    source: @image-url("../icons/check.svg");
+                    colorize: Theme.on-amber;
+                }
+                if scope.has-focus: FocusRing { offset: 3px; }
+            }
+        }
+        Text {
+            text: root.label;
+            color: Theme.text;
+            font-size: Theme.size-name;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            overflow: elide;
+            accessible-role: none;
+        }
+    }
+    TouchArea {
+        clicked => { root.toggle(); }
+    }
+}
+
 // Contents that scroll when they do not fit.
 export component ScrollArea inherits Rectangle {
     property <length> range: max(0px, view.content-height - view.height);

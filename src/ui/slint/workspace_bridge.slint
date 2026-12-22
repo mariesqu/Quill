@@ -107,6 +107,30 @@ export global WorkspaceBridge {
     callback export(what: string);
     callback explain();
 
+    // ── Tutor ────────────────────────────────────────────────────────────
+    in property <bool> tutor-on;
+    // Turned on, but not before the next start.
+    in property <string> tutor-note;
+    in property <bool> explaining;
+    in property <bool> teaching;
+    in property <string> explained;     // what the explanation is about
+    in property <string> explanation;
+    in property <string> lesson;
+    in property <int> last-entry;       // what “the last answer” is, or 0
+
+    callback explain-last();
+    callback teach(period: string);     // "daily" or "weekly"
+    callback turn-tutor-on();
+
+    // ── Voice ────────────────────────────────────────────────────────────
+    in-out property <bool> voice-on;
+    in property <[Choice]> tones;
+    in-out property <int> tone-row;
+    in-out property <string> voice-style;
+    in-out property <string> voice-avoid;
+    in-out property <SaveResult> voice-saved;
+    callback save-voice();
+
     // ── Settings ─────────────────────────────────────────────────────────
     in property <[Choice]> providers;
     in property <int> provider-row;
@@ -129,6 +153,7 @@ export global WorkspaceBridge {
 
     // The engine has answered: nothing, or why it failed.
     callback settings-answered(error: string);
+    callback voice-answered(error: string);
 
     // Something was put on the clipboard.
     callback copied();

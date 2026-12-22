@@ -9,10 +9,11 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
+use serde_json::json;
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::core::config::Config;
+use crate::core::config::{Config, PersonaConfig};
 use crate::core::modes::{modes_list, ModeConfig};
 use crate::engine::HISTORY_PAGE;
 use crate::state::{Form, Source, ToastKind, UiCommand, UiEvent};
@@ -80,6 +81,11 @@ pub(super) fn seed(
     b.set_mode_b_row(row_of(&modes, "formal").unwrap_or(1));
     b.set_modes(modes);
     show_language(&b, &config.language);
+    b.set_tutor_on(config.tutor.enabled && config.history.enabled);
+    if !config.history.enabled {
+        b.set_tutor_note("It needs the history, which is turned off in user.yaml.".into());
+    }
+    show_voice(&b, &config.persona);
     b.set_history(ModelRc::new(VecModel::default()));
 }
 
@@ -147,6 +153,18 @@ pub(super) fn toast(window: &WorkspaceWindow, kind: ToastKind, message: &str) {
 
 pub(super) fn apply(window: &WorkspaceWindow, card: &Card, event: &UiEvent) {
     let b = window.global::<WorkspaceBridge>();
+    // The engine ends a tutor request with one of these, or because of them.
+    if let UiEvent::StreamStart { .. }
+    | UiEvent::DismissOverlay
+    | UiEvent::Error { .. }
+    | UiEvent::Toast {
+        kind: ToastKind::Warning,
+        ..
+    } = event
+    {
+        b.set_explaining(false);
+        b.set_teaching(false);
+    }
     match event {
         UiEvent::StreamStart {
             mode,
@@ -173,15 +191,29 @@ pub(super) fn apply(window: &WorkspaceWindow, card: &Card, event: &UiEvent) {
             b.set_write_result("".into());
         }
         UiEvent::ConfigSaved { form, error } => {
-            let error = card::shorten(error.as_deref().unwrap_or_default());
+            let error = card::shorten(error.as_deref().unwrap_or_default()).into();
             match form {
-                Form::Settings => b.invoke_settings_answered(error.into()),
-                Form::Voice if error.is_empty() => {
-                    let message = "Voice saved. Restart Quill to use it.";
-                    toast(window, ToastKind::Success, message);
+                Form::Settings => b.invoke_settings_answered(error),
+                Form::Voice => b.invoke_voice_answered(error),
+                Form::Tutor if error.is_empty() => b.set_tutor_note(
+                    "It is on from the next start. Restart Quill to use it.".into(),
+                ),
+                Form::Tutor => {
+                    let message = format!("The tutor could not be turned on: {error}");
+                    toast(window, ToastKind::Error, &message);
                 }
-                Form::Voice => toast(window, ToastKind::Error, &format!("Not saved: {error}")),
             }
+        }
+        UiEvent::TutorExplanation { text, .. } => {
+            if !b.get_explaining() {
+                b.set_explained("The last answer".into()); // nobody asked for it
+            }
+            b.set_explaining(false);
+            b.set_explanation(text.trim().into());
+        }
+        UiEvent::TutorLesson { text, .. } => {
+            b.set_teaching(false);
+            b.set_lesson(text.trim().into());
         }
         UiEvent::ShowOverlay { text, .. } => {
             end_run(&b, CardPhase::Ready, "Stopped", "");
@@ -221,8 +253,11 @@ pub(super) fn apply(window: &WorkspaceWindow, card: &Card, event: &UiEvent) {
         } => {
             // The tab reads the history when it is opened. If it is open, the
             // new entry goes on top of what it shows.
-            if entry_id.is_some() && window.global::<AppBridge>().get_current_tab() == "history" {
-                b.invoke_search();
+            if let Some(id) = entry_id {
+                b.set_last_entry(*id as i32);
+                if window.global::<AppBridge>().get_current_tab() == "history" {
+                    b.invoke_search();
+                }
             }
             if b.get_write_phase() == CardPhase::Streaming {
                 b.set_write_result(full_text.into());
@@ -364,6 +399,48 @@ fn export(what: &str, entry: i32) -> Option<UiCommand> {
         format: format.into(),
         path,
     })
+}
+
+// ── Tutor and Voice ───────────────────────────────────────────────────────────
+
+fn explain(b: &WorkspaceBridge<'_>, entry: i32, about: &str) -> Option<UiCommand> {
+    if !b.get_tutor_on() {
+        return None; // the tab says so, and how to change it
+    }
+    b.set_explaining(true);
+    b.set_explained(about.into());
+    b.set_explanation("".into());
+    let entry_id = entry.into();
+    Some(UiCommand::RequestTutorExplain { entry_id })
+}
+
+fn show_voice(b: &WorkspaceBridge<'_>, persona: &PersonaConfig) {
+    let mut tones = vec![
+        choice("natural", "Natural"),
+        choice("casual", "Casual"),
+        choice("professional", "Professional"),
+        choice("witty", "Witty"),
+        choice("direct", "Direct"),
+        choice("warm", "Warm"),
+    ];
+    if !tones.iter().any(|t| t.id == persona.tone.as_str()) {
+        tones.push(choice(&persona.tone, &persona.tone));
+    }
+    let tones = ModelRc::new(VecModel::from(tones));
+    b.set_tone_row(row_of(&tones, &persona.tone).unwrap_or(0));
+    b.set_tones(tones);
+    b.set_voice_on(persona.enabled);
+    b.set_voice_style(persona.style.as_str().into());
+    b.set_voice_avoid(persona.avoid.as_str().into());
+}
+
+fn voice(b: &WorkspaceBridge<'_>) -> PersonaConfig {
+    PersonaConfig {
+        enabled: b.get_voice_on(),
+        tone: id_at(&b.get_tones(), b.get_tone_row()).into(),
+        style: b.get_voice_style().into(),
+        avoid: b.get_voice_avoid().into(),
+    }
 }
 
 // ── Settings ──────────────────────────────────────────────────────────────────
@@ -527,10 +604,48 @@ pub(super) fn install(
     on!(on_export, |b, what| export(&what, b.get_entry().id));
     on!(on_explain, |b| {
         b.invoke_open_tab("tutor".into());
-        let entry_id = b.get_entry().id.into();
-        Some(UiCommand::RequestTutorExplain { entry_id })
+        let entry = b.get_entry();
+        explain(&b, entry.id, &format!("{}. {}", entry.name, entry.when))
     });
-    on!(on_stop, |_b| Some(UiCommand::CancelStream));
+    on!(on_explain_last, |b| explain(
+        &b,
+        b.get_last_entry(),
+        "The last answer"
+    ));
+    on!(on_teach, |b, period| {
+        b.set_teaching(true);
+        b.set_lesson("".into());
+        let period = period.into();
+        Some(UiCommand::GenerateLesson { period })
+    });
+    on!(on_turn_tutor_on, |_b| Some(UiCommand::SaveConfig {
+        form: Form::Tutor,
+        updates: json!({ "tutor": { "enabled": true } }),
+    }));
+    on!(on_stop, |b| {
+        b.set_explaining(false);
+        b.set_teaching(false);
+        Some(UiCommand::CancelStream)
+    });
+
+    // ── Voice ──
+    let running = config.persona.clone();
+    on!(on_save_voice, |b| {
+        let voice = voice(&b);
+        Some(UiCommand::SaveConfig {
+            form: Form::Voice,
+            updates: json!({ "persona": voice }),
+        })
+    });
+    on!(on_voice_answered, |b, error| {
+        let is_running = json!(voice(&b)) == json!(running);
+        b.set_voice_saved(match error.as_str() {
+            "" if is_running => saved("Saved."),
+            "" => saved("Saved. Restart Quill to use it."),
+            _ => not_saved(&error),
+        });
+        None
+    });
 
     // ── Settings ──
     let settings = Rc::new(RefCell::new(Settings::new(config)));

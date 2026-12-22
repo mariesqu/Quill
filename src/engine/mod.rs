@@ -330,7 +330,7 @@ impl Engine {
             RequestTutorExplain { entry_id } => {
                 // id == 0 is a sentinel meaning "the UI didn't have an id,
                 // use whatever was last finalised". This matches the
-                // default-zero property on AppBridge.last-entry-id so a
+                // default-zero property of the Tutor tab, so a
                 // click fired before StreamDone has propagated still hits
                 // the right entry.
                 let resolved_id = if entry_id == 0 {
@@ -457,11 +457,7 @@ impl Engine {
                 self.emit(crate::state::UiEvent::ConfigSaved { form, error });
             }
             SetLanguage { code } => {
-                // Broadcast to every window's AppBridge — the picker on
-                // one window must mirror to the other two. No AppState
-                // write needed: ExecuteMode carries the language as an arg
-                // (sourced from AppBridge.active-language); AppState no
-                // longer tracks an authoritative language of its own.
+                // Every run carries its language, so AppState has none to change.
                 self.emit(crate::state::UiEvent::LanguageChanged { code: code.clone() });
                 // Persist to user.yaml under the config write lock.
                 let _w = self.inner.config_write_lock.lock().await;

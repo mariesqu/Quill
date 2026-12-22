@@ -1,19 +1,18 @@
 //! Rust ↔ Slint bridge — event pump and command forwarder.
 //!
 //! ## Per-window globals
-//! Slint globals (`AppBridge`, `CardBridge`) are allocated PER WINDOW, not
-//! shared across the app: every window constructs its own independent
-//! `SharedGlobals` instance — see `i-slint-compiler/generator/rust.rs:1645`.
-//! So every state write must hit EVERY `AppBridge` instance (the event pump
-//! does this via `apply_to_all`), and every callback must be registered on
-//! the windows that can fire it (`install_on_*`).
+//! Slint globals (`AppBridge`, `CardBridge`, `WorkspaceBridge`) are allocated
+//! PER WINDOW, not shared across the app: every window constructs its own
+//! independent `SharedGlobals` instance — see
+//! `i-slint-compiler/generator/rust.rs:1645`. So values must be written to, and
+//! callbacks registered on, the window that uses them.
 //!
 //! ## Windows
 //! - **Overlay**: the floating card, summoned by the hotkey next to the
 //!   selected text. What it shows is decided in `card`; `Overlay` copies that
 //!   to the `CardBridge` after every change.
-//! - **Workspace**: persistent tabbed window — Write, History, Tutor,
-//!   Compare, Settings.
+//! - **Workspace**: a normal window for everything that needs more room. What
+//!   it shows is decided in `workspace`.
 
 use std::sync::{Arc, Mutex};
 
@@ -39,14 +38,6 @@ pub fn seed_bridge(
     modes: &std::collections::HashMap<String, crate::core::modes::ModeConfig>,
     chains: &std::collections::HashMap<String, crate::core::modes::ChainConfig>,
 ) -> SharedCard {
-    let seed_one = |bridge: &AppBridge<'_>| {
-        bridge.set_persona_enabled(config.persona.enabled);
-        bridge.set_persona_tone(config.persona.tone.clone().into());
-        bridge.set_persona_style(config.persona.style.clone().into());
-        bridge.set_persona_avoid(config.persona.avoid.clone().into());
-    };
-
-    seed_one(&workspace.global::<AppBridge>());
     workspace::seed(workspace, config, modes);
 
     let hints = card::key_hints(cfg!(target_os = "macos"));
@@ -311,31 +302,12 @@ pub(super) fn apply_event_on_ui_thread(
                 let _ = overlay.hide();
             }
         }
-        UiEvent::StreamDone {
-            full_text,
-            entry_id,
-        } => {
+        UiEvent::StreamDone { full_text, .. } => {
             if card.phase == Phase::Finished {
                 app.set_last_result(full_text.into());
             }
-            // Clamp to i32 (Slint int) — history ids are i64 in Rust but
-            // never exceed i32::MAX in practice. Zero means "no entry"
-            // (history disabled or save failed); the Tutor EXPLAIN handler
-            // falls back to AppState.last_entry_id in that case.
-            let id = entry_id.unwrap_or(0).min(i32::MAX as i64) as i32;
-            workspace.global::<AppBridge>().set_last_entry_id(id);
         }
         UiEvent::StreamCancelled => app.set_stream_buffer("".into()),
-        UiEvent::TutorExplanation { entry_id: _, text } => {
-            workspace
-                .global::<AppBridge>()
-                .set_last_tutor_explanation(text.into());
-        }
-        UiEvent::TutorLesson { period: _, text } => {
-            workspace
-                .global::<AppBridge>()
-                .set_last_tutor_lesson(text.into());
-        }
         UiEvent::ReplaceFailed { result, .. } => {
             // Undo what DismissOverlay cleared: the result is still there.
             app.set_last_result(result.into());
@@ -354,6 +326,8 @@ pub(super) fn apply_event_on_ui_thread(
         | UiEvent::ChainProgress { .. }
         | UiEvent::ComparisonResult { .. }
         | UiEvent::LanguageChanged { .. }
+        | UiEvent::TutorExplanation { .. }
+        | UiEvent::TutorLesson { .. }
         | UiEvent::ConfigSaved { .. }
         | UiEvent::HistoryPage { .. }
         | UiEvent::HistoryFailed { .. }
@@ -367,9 +341,8 @@ pub(super) fn apply_event_on_ui_thread(
 
 // ── Command forwarder ─────────────────────────────────────────────────────────
 
-/// Register Slint callbacks on the overlay and workspace `AppBridge`
-/// instances so that user clicks dispatch `UiCommand`s to the engine.
-/// `state` is used to sync overlay TextInput edits into
+/// Register the callbacks of both windows, so that user clicks dispatch
+/// `UiCommand`s to the engine. `state` is used to sync overlay TextInput edits into
 /// `AppState.selected_text` before dispatching text-dependent commands.
 pub fn install_command_forwarder(
     workspace: &WorkspaceWindow,
@@ -380,53 +353,7 @@ pub fn install_command_forwarder(
     config: &crate::core::config::Config,
 ) {
     workspace::install(workspace, Arc::clone(&card), tx.clone(), config);
-    install_on_workspace(workspace, tx.clone());
     install_on_overlay(overlay, card, state, tx);
-}
-
-fn install_on_workspace(window: &WorkspaceWindow, tx: mpsc::UnboundedSender<UiCommand>) {
-    let bridge = window.global::<AppBridge>();
-
-    let tx_rte = tx.clone();
-    bridge.on_request_tutor_explain(move |eid| {
-        let _ = tx_rte.send(UiCommand::RequestTutorExplain {
-            entry_id: eid as i64,
-        });
-    });
-
-    let tx_gl = tx.clone();
-    bridge.on_generate_lesson(move |period| {
-        let _ = tx_gl.send(UiCommand::GenerateLesson {
-            period: period.to_string(),
-        });
-    });
-
-    // ── Voice / Persona save handler ────────────────────────────────────
-    // Mirrors the settings save flow: read AppBridge.persona-* properties,
-    // pack them into a JSON merge patch, route through UiCommand::SaveConfig
-    // so save_user_config can merge into user.yaml under the config write
-    // lock. Engine::inner.config is cached at boot, so changes take effect
-    // on next launch — same as provider/model/hotkey.
-    let window_weak_vs = window.as_weak();
-    let tx_vs = tx.clone();
-    bridge.on_save_persona(move || {
-        let Some(w) = window_weak_vs.upgrade() else {
-            return;
-        };
-        let b = w.global::<AppBridge>();
-        let updates = serde_json::json!({
-            "persona": {
-                "enabled": b.get_persona_enabled(),
-                "tone":    b.get_persona_tone().as_str(),
-                "style":   b.get_persona_style().as_str(),
-                "avoid":   b.get_persona_avoid().as_str(),
-            }
-        });
-        let _ = tx_vs.send(UiCommand::SaveConfig {
-            form: crate::state::Form::Voice,
-            updates,
-        });
-    });
 }
 
 fn install_on_overlay(

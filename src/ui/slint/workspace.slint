@@ -100,15 +100,9 @@ export component WorkspaceWindow inherits Window {
                     horizontal-stretch: 1;
                     if AppBridge.current-tab == "write": WriteTab { }
                     if AppBridge.current-tab == "history": HistoryTab { }
-                    if AppBridge.current-tab == "tutor": VerticalLayout {
-                        padding: 24px;
-                        TutorTab { }
-                    }
+                    if AppBridge.current-tab == "tutor": TutorTab { }
                     if AppBridge.current-tab == "compare": CompareTab { }
-                    if AppBridge.current-tab == "voice": VerticalLayout {
-                        padding: 24px;
-                        VoiceTab { }
-                    }
+                    if AppBridge.current-tab == "voice": VoiceTab { }
                     if AppBridge.current-tab == "settings": SettingsTab { }
                 }
                 if WorkspaceBridge.toast.visible: VerticalLayout {

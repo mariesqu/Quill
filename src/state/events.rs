@@ -18,6 +18,7 @@ pub struct Suggestion {
 pub enum Form {
     Settings,
     Voice,
+    Tutor,
 }
 
 /// Where a run was started, and with it the text it works on.
@@ -118,9 +119,7 @@ pub enum UiEvent {
         /// Why it failed.
         error: Option<String>,
     },
-    /// Active language picker was changed (on any window). The bridge
-    /// mirrors this across every AppBridge so the pickers stay in
-    /// sync. Persisted to user.yaml by the engine handler.
+    /// The answers are written in another language from now on.
     LanguageChanged {
         code: String,
     },
@@ -134,9 +133,7 @@ pub enum UiEvent {
         result: String,
         message: String,
     },
-    /// User-initiated cancel of a stream (single, compare). The bridge
-    /// clears `is_streaming` / `is_done` / `stream_buffer` on every
-    /// AppBridge and surfaces a neutral Info toast. Tutor cancels do NOT
+    /// User-initiated cancel of a stream (single, compare). Tutor cancels do NOT
     /// use this — a tutor flow runs AFTER `finalize_result` has latched
     /// `is_done = true` on the primary stream, and we don't want a tutor
     /// cancel to wipe the replaceable primary result.
@@ -207,9 +204,8 @@ pub enum UiCommand {
         form: Form,
         updates: serde_json::Value,
     },
-    /// User changed the active language (via any window's LangRow). Engine
-    /// persists to user.yaml and emits `UiEvent::LanguageChanged` so the
-    /// bridge mirrors the new code across every window's AppBridge.
+    /// The user chose another language for the answers. It is saved to
+    /// user.yaml, and `UiEvent::LanguageChanged` tells both windows.
     SetLanguage {
         code: String,
     },

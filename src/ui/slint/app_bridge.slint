@@ -1,6 +1,5 @@
-// Shared types and the AppBridge global. This file is IMPORTED by
-// main_window.slint and by every component that needs to read properties
-// or fire callbacks. The floating card has a second one: card_bridge.slint.
+// Types and texts that both windows use. Each window has its own copy of every
+// global. The rest is in card_bridge.slint and workspace_bridge.slint.
 
 export enum ToastKind { info, success, warning, error }
 
@@ -13,31 +12,13 @@ export struct Choice {
 }
 
 export global AppBridge {
-    // Session
+    // The captured text, and in the card what the user made of it.
     in-out property <string> selected-text;
+
+    // The card only.
     in-out property <string> stream-buffer;
     in-out property <string> last-result;
-    // Id of the most recent history row written by `finalize_result`. Used
-    // by the Tutor tab's EXPLAIN button so a click re-runs explain against
-    // the real entry (not id 0, which never exists). Defaults to 0; the
-    // engine handler treats id == 0 as "fall back to AppState.last_entry_id".
-    in-out property <int>    last-entry-id: 0;
 
-    // Workspace tab state (history / compare / tutor)
+    // The workspace only: write, history, tutor, compare, voice or settings.
     in-out property <string> current-tab: "write";
-    in-out property <string> last-tutor-explanation;
-    in-out property <string> last-tutor-lesson;
-
-    // Persona mirror (My Voice tab) — seeded at startup, edited in-place,
-    // flushed via save-persona. `persona-tone` is one of:
-    //   natural | casual | professional | witty | direct | warm
-    in-out property <bool>   persona-enabled;
-    in-out property <string> persona-tone: "natural";
-    in-out property <string> persona-style;
-    in-out property <string> persona-avoid;
-
-    // Callbacks — Rust registers handlers in ui/bridge.rs.
-    callback request-tutor-explain(int);
-    callback generate-lesson(string /*daily|weekly*/);
-    callback save-persona();
 }
