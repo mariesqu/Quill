@@ -484,11 +484,13 @@ fn name_key_owner(user: &mut serde_yaml::Value) -> bool {
     if text_in(user, "api_key").is_empty() || !text_in(user, KEY_OWNER).is_empty() {
         return false;
     }
-    let saved = with_defaults(user.clone());
-    let owner = key_owner(
-        &saved.provider,
-        saved.base_url.as_deref().unwrap_or_default(),
-    );
+    // Read directly: one wrong value anywhere in the file would make all of
+    // `with_defaults` fall back to the built-in provider.
+    let provider = match text_in(user, "provider") {
+        "" => default_provider(),
+        provider => provider.into(),
+    };
+    let owner = key_owner(&provider, text_in(user, "base_url"));
     if let Some(map) = user.as_mapping_mut() {
         map.insert(KEY_OWNER.into(), owner.into());
     }
@@ -588,8 +590,9 @@ fn save_user_config_in(
     } else if text_in(&updates_yaml, KEY_OWNER).is_empty() {
         let saved = with_defaults(existing.clone());
         let chosen = |name: &str, variable: &str, saved: String| {
-            Some(text_in(&updates_yaml, name).to_owned())
-                .filter(|new| !new.is_empty())
+            // An empty text clears the setting; it is not a missing one.
+            let new = updates_yaml.get(name).and_then(|new| new.as_str());
+            new.map(|new| new.trim().to_owned())
                 .or_else(|| env(variable))
                 .unwrap_or(saved)
         };
@@ -1259,6 +1262,24 @@ mod tests {
         std::fs::write(dir.0.join("user.yaml"), text).unwrap();
         let config = load_config_in(&dir.0, &no_env);
         (dir, config)
+    }
+
+    #[test]
+    fn a_mistake_elsewhere_in_the_file_does_not_change_the_owner() {
+        // `stream` is not a bool, so the built-in settings are used for now.
+        let (dir, _) = start("provider: openai\napi_key: sk-openai\nstream: [oops]\n");
+        let file = std::fs::read_to_string(dir.0.join("user.yaml")).unwrap();
+        assert!(file.contains("api_key_for: openai\n"), "{file}");
+    }
+
+    #[test]
+    fn a_key_entered_while_the_address_is_cleared_is_used() {
+        let (dir, _) = start("provider: generic\nbase_url: https://old.example\napi_key: sk-old\n");
+        let updates = json!({"provider": "openai", "base_url": "", "api_key": "sk-new"});
+        save_in(&dir.0, updates).unwrap();
+        let config = load_config_in(&dir.0, &no_env);
+        assert_eq!(config.api_key.as_deref(), Some("sk-new"));
+        assert_eq!(config.api_key_for.as_deref(), Some("openai"));
     }
 
     #[test]
