@@ -294,7 +294,11 @@ fn main() -> Result<()> {
     // message window and the hotkey listener thread's tokio dispatches, so
     // every background subsystem stays alive.
     tracing::info!("Quill ready — entering Slint event loop (hidden, waiting for summon)");
-    slint::run_event_loop_until_quit().context("Slint event loop returned an error")?;
+    let ended = slint::run_event_loop_until_quit();
+    // Before anything else is torn down: a paste may still have the user's
+    // clipboard, and only this thread can put it back.
+    crate::platform::replace::flush_clipboard();
+    ended.context("Slint event loop returned an error")?;
     if let Some(e) = tray_error.take() {
         return Err(e);
     }
@@ -419,12 +423,10 @@ fn register_hotkey(
         let engine = engine.clone();
         rt.spawn(async move {
             crate::engine::hotkey_flow::handle_hotkey(engine.clone()).await;
-            // Without the permission nothing was captured, which looks like
-            // an empty selection. Say so on the card.
-            if let Err(e) = crate::platform::permission::check() {
-                engine.emit(UiEvent::Error {
-                    message: e.to_string(),
-                });
+            // A failed capture looks like an empty selection. Say why on the
+            // card, for example that the permission is missing.
+            if let Some(message) = crate::platform::capture::take_failure() {
+                engine.emit(UiEvent::Error { message });
             }
         });
     }));

@@ -1,6 +1,5 @@
 //! Which app is in front, and giving the front back to another app.
 
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Result};
@@ -20,11 +19,6 @@ const ACTIVATION_TIMEOUT: Duration = Duration::from_millis(1000);
 /// Ask a second way when the first request had no effect by then.
 const ACTIVATION_RETRY: Duration = Duration::from_millis(200);
 const ACTIVATION_POLL: Duration = Duration::from_millis(10);
-
-/// App the next paste is meant for, set by [`restore`], for callers that do
-/// not carry the target with the paste. They may paste even though the restore
-/// failed; the paste then finds another app in front and refuses.
-static PASTE_TARGET: Mutex<Option<Pid>> = Mutex::new(None);
 
 fn frontmost(_mtm: MainThreadMarker) -> Option<Retained<NSRunningApplication>> {
     NSWorkspace::sharedWorkspace().frontmostApplication()
@@ -51,12 +45,6 @@ pub fn frontmost_name() -> Result<String> {
             .map(|name| name.to_string())
             .unwrap_or_default()
     })
-}
-
-/// Bring `pid` to the front for the coming [`take_paste_target`].
-pub fn restore(pid: Pid) -> Result<()> {
-    *PASTE_TARGET.lock().unwrap() = Some(pid);
-    bring_to_front(pid)
 }
 
 /// Bring `pid` to the front and return once it is there.
@@ -107,16 +95,6 @@ fn request_activation(mtm: MainThreadMarker, pid: Pid) -> Result<String> {
     Ok(name.to_string())
 }
 
-/// Take the app the coming paste is meant for. It serves one paste only: a
-/// later one without a new [`restore`] is refused, never guessed.
-pub fn take_paste_target() -> Result<Pid> {
-    PASTE_TARGET
-        .lock()
-        .unwrap()
-        .take()
-        .ok_or_else(unknown_target)
-}
-
 pub fn unknown_target() -> anyhow::Error {
     anyhow!("Quill does not know which app this text belongs to, so nothing was pasted")
 }
@@ -153,12 +131,7 @@ pub fn ensure_still_front(mtm: MainThreadMarker, target: Pid) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
-
-    use super::{check_paste_target, take_paste_target, PASTE_TARGET};
-
-    /// The remembered target is global.
-    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    use super::check_paste_target;
 
     const QUILL: i32 = 1;
 
@@ -169,23 +142,5 @@ mod tests {
             assert!(check_paste_target(7, front, QUILL).is_err());
         }
         assert!(check_paste_target(QUILL, Some(QUILL), QUILL).is_err());
-    }
-
-    #[test]
-    fn a_target_serves_one_paste_and_is_never_guessed() {
-        let _guard = ONE_AT_A_TIME.lock().unwrap();
-        *PASTE_TARGET.lock().unwrap() = Some(7);
-        assert_eq!(take_paste_target().unwrap(), 7);
-        let error = take_paste_target().unwrap_err().to_string();
-        assert!(error.contains("does not know which app"), "{error}");
-    }
-
-    /// A failed restore still names the app, so the paste after it checks
-    /// for that app instead of refusing with a wrong reason.
-    #[test]
-    fn a_failed_restore_leaves_its_target_to_the_paste() {
-        let _guard = ONE_AT_A_TIME.lock().unwrap();
-        assert!(super::restore(7).is_err(), "no event loop in tests");
-        assert_eq!(take_paste_target().unwrap(), 7);
     }
 }

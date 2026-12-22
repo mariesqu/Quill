@@ -26,7 +26,7 @@ use std::time::Duration;
 use slint::ComponentHandle;
 
 use crate::platform::caret::FocusEvent;
-use crate::platform::selection::{self, CaretQuery};
+use crate::platform::selection::{self, CaretQuery, FocusedControl};
 use crate::platform::window as native_window;
 use crate::ui::{pencil_window, PencilWindow};
 
@@ -148,15 +148,18 @@ impl Drop for PencilController {
 ///
 /// Option B semantics: the pencil is visible ONLY when the focused control
 /// is an editable text control AND the user has a non-empty selection
-/// (`is_caret` is `true`, meaning `editable_caret_or_element_bounds`
-/// returned a real caret/selection rect — not the fallback element rect).
+/// (`has_selection`, so `rect` is that of the selection).
 ///
 /// `triggered_by_event` is purely for logging — the logic is identical
 /// regardless of whether this call was woken by a focus event or by the
 /// periodic poll.
 fn query_pencil_state(query: CaretQuery, triggered_by_event: bool) -> Option<PencilCmd> {
     match query {
-        Ok(Some((rect, true, true))) => {
+        Ok(Some(FocusedControl {
+            rect,
+            editable: true,
+            has_selection: true,
+        })) => {
             // Editable + non-empty selection → anchor next to the caret.
             let caret_height = (rect.bottom - rect.top).max(1);
             let vertical_offset = (PENCIL_HEIGHT_PX - caret_height) / 2;
@@ -174,13 +177,9 @@ fn query_pencil_state(query: CaretQuery, triggered_by_event: bool) -> Option<Pen
             );
             Some(PencilCmd::ShowAt { x, y })
         }
-        Ok(Some((_, true, false))) => {
-            // Editable but no selection (caret rect unavailable) — hide.
-            // This is the "user deselected text" case.
-            Some(PencilCmd::Hide)
-        }
-        Ok(Some((_, false, _))) => {
-            // Focus moved to a non-editable control.
+        Ok(Some(_)) => {
+            // The user deselected the text, or the focus moved to a control
+            // that takes no text.
             Some(PencilCmd::Hide)
         }
         Ok(None) => {
@@ -231,5 +230,43 @@ fn apply_cmd(window: &PencilWindow, cmd: PencilCmd) {
             // stays alive and continues to participate in the click-through
             // logic installed by `pencil_window::install_proximity_toggle`.
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::platform::traits::ScreenRect;
+
+    fn state(editable: bool, has_selection: bool) -> Option<PencilCmd> {
+        let rect = ScreenRect {
+            left: 100,
+            top: 200,
+            right: 300,
+            bottom: 220,
+        };
+        query_pencil_state(
+            Ok(Some(FocusedControl {
+                rect,
+                editable,
+                has_selection,
+            })),
+            false,
+        )
+    }
+
+    #[test]
+    fn the_pencil_shows_only_next_to_selected_text_that_can_be_edited() {
+        // 8 px right of the selection, centred on its line.
+        assert_eq!(
+            state(true, true),
+            Some(PencilCmd::ShowAt { x: 308, y: 194 })
+        );
+        assert_eq!(state(true, false), Some(PencilCmd::Hide));
+        assert_eq!(state(false, true), Some(PencilCmd::Hide));
+        assert_eq!(state(false, false), Some(PencilCmd::Hide));
+        assert_eq!(query_pencil_state(Ok(None), false), Some(PencilCmd::Hide));
+        let failed = Err(anyhow::anyhow!("no answer"));
+        assert_eq!(query_pencil_state(failed, false), Some(PencilCmd::Hide));
     }
 }

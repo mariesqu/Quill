@@ -20,6 +20,7 @@ use windows::Win32::UI::Accessibility::{
     IUIAutomationTextRange, UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_TextPatternId,
 };
 
+use super::selection::{CaretQuery, FocusedControl};
 use super::traits::ScreenRect;
 
 pub struct Uia {
@@ -143,14 +144,8 @@ impl Uia {
     /// is unavailable (control doesn't support the Text pattern, or
     /// `GetBoundingRectangles` returned empty for a collapsed caret).
     ///
-    /// Returns `Ok(Some((rect, editable, has_selection)))`:
-    /// - `editable` — whether the focused control is a text edit/doc control
-    /// - `has_selection` — `true` when `rect` is that of a non-empty
-    ///   selection, `false` when it's the full element bounding rect, which
-    ///   includes a plain caret
-    ///
     /// Returns `Ok(None)` if no element is focused.
-    pub fn editable_caret_or_element_bounds(&self) -> Result<Option<(ScreenRect, bool, bool)>> {
+    pub fn editable_caret_or_element_bounds(&self) -> CaretQuery {
         let element = match self.focused_element() {
             Ok(e) => e,
             Err(_) => return Ok(None),
@@ -162,7 +157,11 @@ impl Uia {
         // anyway — no point paying the extra COM cost.
         if editable {
             if let Ok(Some(caret)) = selection_bounds_for(&element) {
-                return Ok(Some((caret, true, true)));
+                return Ok(Some(FocusedControl {
+                    rect: caret,
+                    editable: true,
+                    has_selection: true,
+                }));
             }
         }
 
@@ -171,16 +170,16 @@ impl Uia {
                 .CurrentBoundingRectangle()
                 .context("CurrentBoundingRectangle")?
         };
-        Ok(Some((
-            ScreenRect {
+        Ok(Some(FocusedControl {
+            rect: ScreenRect {
                 left: rect.left,
                 top: rect.top,
                 right: rect.right,
                 bottom: rect.bottom,
             },
             editable,
-            false,
-        )))
+            has_selection: false,
+        }))
     }
 
     /// Return `true` if `element` is an editable text control (Edit or

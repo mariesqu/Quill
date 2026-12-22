@@ -11,6 +11,7 @@ use quill::platform::traits::{
     CaptureResult, CaptureSource, ContextProbe, ScreenRect, TextCapture, TextReplace,
 };
 use quill::providers::{ChunkStream, Provider};
+use quill::state::FocusSnapshot;
 
 // ── FakeCapture ───────────────────────────────────────────────────────────
 
@@ -54,6 +55,8 @@ impl TextCapture for FakeCapture {
 #[derive(Default)]
 pub struct FakeReplace {
     pub pasted: Mutex<Vec<String>>,
+    /// The target of every paste, also of failed ones.
+    pub targets: Mutex<Vec<Option<FocusSnapshot>>>,
     /// Makes every paste fail with this message.
     pub failure: Mutex<Option<String>>,
 }
@@ -70,7 +73,8 @@ impl FakeReplace {
 
 #[async_trait]
 impl TextReplace for FakeReplace {
-    async fn paste(&self, text: &str) -> anyhow::Result<()> {
+    async fn paste(&self, text: &str, target: Option<FocusSnapshot>) -> anyhow::Result<()> {
+        self.targets.lock().unwrap().push(target);
         if let Some(message) = &*self.failure.lock().unwrap() {
             anyhow::bail!("{message}");
         }

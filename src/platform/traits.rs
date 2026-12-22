@@ -14,6 +14,7 @@
 use async_trait::async_trait;
 
 use crate::platform::context::AppContext;
+use crate::state::FocusSnapshot;
 
 /// Result of capturing selected text from the currently focused control.
 #[derive(Debug, Clone, Default)]
@@ -59,10 +60,12 @@ pub trait TextCapture: Send + Sync {
     async fn capture(&self) -> CaptureResult;
 }
 
-/// Paste text into the currently focused control (simulated Ctrl+V).
+/// Give the focus back to `target` and paste text there (simulated Ctrl+V).
 #[async_trait]
 pub trait TextReplace: Send + Sync {
-    async fn paste(&self, text: &str) -> anyhow::Result<()>;
+    /// `target` is where the text came from. Without one, macOS refuses; the
+    /// other systems paste into whatever has the focus.
+    async fn paste(&self, text: &str, target: Option<FocusSnapshot>) -> anyhow::Result<()>;
 }
 
 /// Read metadata about the currently foregrounded application.

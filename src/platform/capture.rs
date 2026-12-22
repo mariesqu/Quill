@@ -78,7 +78,6 @@ fn set_failure(message: Option<String>) {
 
 /// Why the last capture could not read the selection, once, in words for the
 /// user. `None` if it worked or nothing was selected. Only macOS reports.
-#[allow(dead_code)] // the hotkey handler in main.rs is going to call it
 pub fn take_failure() -> Option<String> {
     FAILURE.lock().unwrap().take()
 }

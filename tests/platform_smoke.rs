@@ -504,8 +504,7 @@ mod macos {
         assert!(captured.text == "Hello smoke", "captured something else");
         assert!(captured.anchor.is_some());
 
-        focus::restore(text_edit.target()).unwrap();
-        replace::paste_text("Pasted by Quill").expect("paste");
+        replace::restore_and_paste("Pasted by Quill", Some(text_edit.target())).expect("paste");
         std::thread::sleep(Duration::from_millis(800));
         assert!(clipboard() == before, "the clipboard was not restored");
         command_a();
@@ -513,8 +512,6 @@ mod macos {
         assert!(after.text == "Pasted by Quill", "pasted something else");
 
         // The target of the paste above does not count for another one.
-        let error = replace::paste_text("Nowhere").unwrap_err();
-        assert!(error.contains("does not know which app"), "{error}");
         let error = replace::restore_and_paste("Nowhere", None).unwrap_err();
         assert!(error.contains("does not know which app"), "{error}");
 

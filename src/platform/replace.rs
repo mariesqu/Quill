@@ -13,7 +13,7 @@
 /// state intact. Before this, both threads would race to set the
 /// clipboard and one might win with stale data.
 #[cfg(not(target_os = "macos"))]
-pub fn paste_text(text: &str) -> Result<(), String> {
+fn paste_text(text: &str) -> Result<(), String> {
     use std::sync::atomic::Ordering;
     use std::time::Duration;
 
@@ -66,26 +66,6 @@ pub fn paste_text(text: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Paste `text` with Cmd+V into the app that `platform::focus::restore`
-/// brought back, then restore the clipboard with everything it held.
-///
-/// Fails without touching anything when the Accessibility permission is
-/// missing, no app was restored since the last paste, that app is not in
-/// front, or the clipboard holds something that cannot be saved.
-///
-/// Prefer [`restore_and_paste`]: here two requests at the same time can take
-/// each other's target.
-#[cfg(target_os = "macos")]
-pub fn paste_text(text: &str) -> Result<(), String> {
-    use crate::platform::macos::{apps, clipboard};
-
-    // Taken first, so that a refused paste cannot leave it to the next one.
-    let target = apps::take_paste_target();
-    crate::platform::permission::request()
-        .and_then(|()| clipboard::paste_text(text, target?))
-        .map_err(|e| format!("{e:#}"))
-}
-
 /// Time for the target to give the keyboard back to its text field.
 const FOCUS_SETTLE_DELAY: std::time::Duration = std::time::Duration::from_millis(60);
 
@@ -95,7 +75,6 @@ const FOCUS_SETTLE_DELAY: std::time::Duration = std::time::Duration::from_millis
 /// On macOS this fails without a target, or when the target does not come to
 /// the front. Elsewhere it is [`crate::platform::focus::restore`], a short
 /// wait and [`paste_text`], and a failed restore is only logged.
-#[allow(dead_code)] // the engine is going to call it instead of the two steps
 pub fn restore_and_paste(text: &str, target: Option<FocusSnapshot>) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
@@ -127,7 +106,6 @@ pub fn restore_and_paste(text: &str, target: Option<FocusSnapshot>) -> Result<()
 /// Put the user's clipboard back now instead of half a second after a paste,
 /// and refuse later captures and pastes. Call it on the main thread when the
 /// event loop has ended. Does nothing on other systems.
-#[allow(dead_code)] // main.rs is going to call it when Quill quits
 pub fn flush_clipboard() {
     #[cfg(target_os = "macos")]
     if let Err(e) = crate::platform::macos::clipboard::close() {
@@ -144,16 +122,16 @@ use async_trait::async_trait;
 use super::traits::TextReplace;
 use crate::state::FocusSnapshot;
 
-/// Production implementation of `TextReplace`. Wraps the existing `paste_text`
+/// Production implementation of `TextReplace`. Wraps [`restore_and_paste`]
 /// function.
 #[derive(Default)]
 pub struct Replace;
 
 #[async_trait]
 impl TextReplace for Replace {
-    async fn paste(&self, text: &str) -> anyhow::Result<()> {
+    async fn paste(&self, text: &str, target: Option<FocusSnapshot>) -> anyhow::Result<()> {
         let text = text.to_owned();
-        tokio::task::spawn_blocking(move || paste_text(&text))
+        tokio::task::spawn_blocking(move || restore_and_paste(&text, target))
             .await
             .map_err(|e| anyhow::anyhow!("paste task join error: {e}"))?
             .map_err(|e| anyhow::anyhow!("{e}"))

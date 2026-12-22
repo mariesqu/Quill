@@ -17,7 +17,7 @@ use quill::core::modes::{ChainConfig, ModeConfig};
 use quill::engine::Engine;
 use quill::platform::traits::{ContextProbe, TextCapture, TextReplace};
 use quill::providers::Provider;
-use quill::state::{AppState, ToastKind, UiCommand, UiEvent};
+use quill::state::{AppState, FocusSnapshot, ToastKind, UiCommand, UiEvent};
 
 /// Process-wide async mutex that serialises all `handle_hotkey` calls across
 /// parallel integration tests. `HOTKEY_BUSY` is a process-level static, so
@@ -384,6 +384,41 @@ async fn harness_with_failing_replace() -> Harness {
     let _ = drain_events(&mut h.rx).await;
     h.replace.fail_with("the app you were using has quit");
     h
+}
+
+#[tokio::test]
+async fn replace_goes_to_the_window_the_text_came_from() {
+    let h = harness_with_failing_replace().await;
+    let target = FocusSnapshot { window: 7 };
+    h.state.lock().unwrap().focus_target = Some(target);
+
+    // Also after a failure: a second attempt must not guess.
+    h.engine.handle_command(UiCommand::ConfirmReplace).await;
+    h.engine.handle_command(UiCommand::ConfirmReplace).await;
+
+    let targets = h.replace.targets.lock().unwrap();
+    let windows: Vec<_> = targets.iter().map(|t| t.map(|t| t.window)).collect();
+    assert_eq!(windows, [Some(7), Some(7)]);
+}
+
+#[tokio::test]
+async fn an_entry_that_cannot_be_explained_is_reported() {
+    // No history database is open in tests, so the lookup fails.
+    quill::core::history::HISTORY_USABLE.store(false, std::sync::atomic::Ordering::Release);
+    let mut h = harness_with_failing_replace().await;
+
+    h.engine
+        .handle_command(UiCommand::RequestTutorExplain { entry_id: 42 })
+        .await;
+
+    let events = drain_events(&mut h.rx).await;
+    assert!(
+        matches!(
+            &events[..],
+            [UiEvent::Error { message }] if message.contains("could not be read from history")
+        ),
+        "{events:?}"
+    );
 }
 
 #[tokio::test]

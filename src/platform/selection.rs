@@ -9,10 +9,19 @@ use anyhow::Result;
 
 use super::traits::ScreenRect;
 
-/// `(rect, editable, has_selection)` for the focused control, or `None` if
-/// nothing is focused. With a non-empty selection `rect` surrounds it;
-/// otherwise, also at a plain caret, it is the whole element.
-pub type CaretQuery = Result<Option<(ScreenRect, bool, bool)>>;
+/// What the pencil has to know about the focused control.
+#[derive(Debug, Clone, Copy)]
+pub struct FocusedControl {
+    /// The selection if there is one, otherwise the whole control.
+    pub rect: ScreenRect,
+    /// A text field or document that takes input.
+    pub editable: bool,
+    /// Some text is selected. A plain caret does not count.
+    pub has_selection: bool,
+}
+
+/// `None` if nothing is focused.
+pub type CaretQuery = Result<Option<FocusedControl>>;
 
 /// Read the selected text and its bounding rect.
 ///

@@ -101,7 +101,7 @@ mod imp {
 
     pub fn restore(snapshot: FocusSnapshot) -> Result<()> {
         let pid = target_pid(snapshot).ok_or_else(|| anyhow!("no app to return to"))?;
-        apps::restore(pid)
+        apps::bring_to_front(pid)
     }
 }
 

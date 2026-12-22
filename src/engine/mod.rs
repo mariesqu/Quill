@@ -365,6 +365,7 @@ impl Engine {
                     //   2. Let the OS process the visibility change (small
                     //      sleep; winit's hide isn't instantly synchronous
                     //      with DefWindowProc's foreground reassignment).
+                    // `TextReplace::paste` does the rest, off this thread:
                     //   3. NOW restore the user's original window as
                     //      foreground — our process no longer has a visible
                     //      window contending, so SetForegroundWindow
@@ -376,13 +377,7 @@ impl Engine {
                     //   5. Paste.
                     self.emit(crate::state::UiEvent::DismissOverlay);
                     tokio::time::sleep(std::time::Duration::from_millis(60)).await;
-                    if let Some(snapshot) = focus_target {
-                        if let Err(e) = crate::platform::focus::restore(snapshot) {
-                            tracing::warn!("{e:#}");
-                        }
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
-                    if let Err(e) = self.replace().paste(&text).await {
+                    if let Err(e) = self.replace().paste(&text, focus_target).await {
                         // Under the lock, so that a new capture either comes
                         // first and is seen here, or is shown after this.
                         let s = self.state().lock().unwrap();

@@ -60,8 +60,7 @@ pub async fn explain_entry(
     run_tutor(&engine, op, work).await;
 }
 
-/// Explain an entry that is looked up in history first. An entry that cannot
-/// be read is ignored.
+/// Explain an entry that is looked up in history first.
 pub(super) async fn explain_stored_entry(engine: &Engine, entry_id: i64) {
     let op = start_tutor(engine);
     let work = async {
@@ -69,8 +68,16 @@ pub(super) async fn explain_stored_entry(engine: &Engine, entry_id: i64) {
         // blocking pool so we don't stall a tokio worker on disk I/O.
         let entry = tokio::task::spawn_blocking(move || history::get_entry(entry_id))
             .await
-            .ok()?
-            .ok()?;
+            .map_err(anyhow::Error::from)
+            .and_then(|entry| entry);
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                return Some(UiEvent::Error {
+                    message: format!("This entry could not be read from history: {e}"),
+                })
+            }
+        };
         explanation(
             engine,
             entry.id,
