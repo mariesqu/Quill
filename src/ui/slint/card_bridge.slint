@@ -19,6 +19,8 @@ export struct CardNotice {
     title: string,
     detail: string,
     fades: bool,
+    // Different for every message, also when the text is the same.
+    id: int,
 }
 
 export struct KeyHints {
@@ -39,6 +41,8 @@ export global CardBridge {
     // The answer is advice about the text, not a new version of it.
     in property <bool> is-advice;
     in property <string> status;
+    // The run has only just ended: ignore what was meant for it.
+    in property <bool> settling;
     in property <CardNotice> notice;
     // Where the text came from.
     in property <string> app;
@@ -60,6 +64,7 @@ export global CardBridge {
     callback open-workspace(tab: string);
     callback dismiss-notice();
     callback status-shown();
+    callback settled();
     // The window may need another position for its new height.
     callback resized();
 }

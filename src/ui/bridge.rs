@@ -151,9 +151,11 @@ fn show_card(overlay: &OverlayWindow, card: &Card) {
             title: notice.title.as_str().into(),
             detail: notice.detail.as_str().into(),
             fades: notice.fades(),
+            id: card.notice_id,
         },
         None => crate::ui::CardNotice::default(),
     });
+    b.set_settling(card.settling);
     b.set_max_height(card.place.max_height());
 }
 
@@ -287,10 +289,10 @@ pub(super) fn apply_event_on_ui_thread(
     event: UiEvent,
 ) {
     let mut card = card.lock().unwrap();
-    if card.apply(&event) {
-        if let UiEvent::LanguageChanged { .. } = event {
-            show_actions(overlay, &card);
-        }
+    let actions = card.actions.clone();
+    card.apply(&event);
+    if card.actions != actions {
+        show_actions(overlay, &card);
     }
     match event {
         UiEvent::ShowOverlay {
@@ -812,6 +814,9 @@ fn install_on_overlay(
     });
     on!(on_dismiss_notice, |w, card| {
         card.notice = None;
+    });
+    on!(on_settled, |w, card| {
+        card.settling = false;
     });
     on!(on_status_shown, |w, card| {
         card.status.clear();

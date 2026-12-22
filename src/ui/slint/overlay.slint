@@ -23,8 +23,15 @@ component Notice inherits Rectangle {
     accessible-role: text;
     accessible-label: CardBridge.notice.title + ". " + CardBridge.notice.detail;
 
-    // Only messages that need no action go away by themselves.
-    Timer {
+    // Only messages that need no action go away by themselves. Each new one
+    // starts the time again.
+    property <int> id: CardBridge.notice.id;
+    changed id => {
+        if (fade.running) {
+            fade.restart();
+        }
+    }
+    fade := Timer {
         running: CardBridge.notice.visible && CardBridge.notice.fades;
         interval: 6s;
         triggered => { CardBridge.dismiss-notice(); }
@@ -104,9 +111,12 @@ export component OverlayWindow inherits Window {
     out property <length> window-height: self.height;
     out property <length> card-height: root.chrome-height + root.reading-height;
 
+    // The rows above and below the text, and the gap over the lower one.
+    property <length> header-height: 51px;
+    property <length> footer-height: 50px;
     property <length> notice-height: CardBridge.notice.visible ? notice.preferred-height + 10px : 0px;
     // Everything but the text.
-    property <length> chrome-height: 116px + root.notice-height;
+    property <length> chrome-height: root.header-height + root.notice-height + 15px + root.footer-height;
     property <length> max-reading: max(24px, CardBridge.max-height - root.chrome-height);
     property <length> text-height: root.editable ? editor.preferred-height : reader.preferred-height;
     property <length> fitting: clamp(root.text-height, min(96px, root.max-reading), root.max-reading);
@@ -136,8 +146,16 @@ export component OverlayWindow inherits Window {
     property <bool> can-run: CardBridge.describe(AppBridge.selected-text, "") != "";
     property <bool> show-original;
     property <bool> menu-open;
-    // The keyboard was moved with Tab, not with a click.
-    property <bool> with-tab;
+    // Tab was pressed, and the keyboard has not moved yet.
+    property <bool> tabbing;
+    changed tabbing => {
+        if (root.tabbing) {
+            root.reader-ring = reader.has-focus;
+            root.tabbing = false;
+        }
+    }
+    // The text has the keyboard because of Tab, not because of a click.
+    out property <bool> reader-ring;
     // The text on screen. For tests and for scrolling.
     out property <string> shown-text: root.editable ? editor.text : reader.text;
     out property <length> scroll-position: -reading.content-y;
@@ -176,8 +194,19 @@ export component OverlayWindow inherits Window {
             reading.content-y = 0px;
         }
     }
-    changed phase-id => { if (!root.menu-open) { root.focus-main(); } }
-    property <int> phase-id: root.streaming ? 1 : root.finished ? 2 : 3;
+    // Ready and error are one step: both show the captured text, and its field
+    // keeps the keyboard when a run could not start.
+    property <int> step: root.editable ? 1 : root.streaming ? 2 : 3;
+    changed step => { if (!root.menu-open) { root.focus-main(); } }
+
+    // Until the end of a run the main button was Stop, and Escape stopped it.
+    // Nobody reacts to a new label within 200 ms, and pressing takes about as
+    // long again. Reading even a short answer takes longer than both.
+    Timer {
+        running: CardBridge.settling;
+        interval: 400ms;
+        triggered => { CardBridge.settled(); }
+    }
 
     // Rust calls this after showing the window for a new text or a failed
     // Replace.
@@ -207,6 +236,9 @@ export component OverlayWindow inherits Window {
     }
 
     function press-main() {
+        if (CardBridge.settling) {
+            return;
+        }
         if (root.streaming) {
             CardBridge.cancel();
         } else if (root.finished) {
@@ -247,11 +279,11 @@ export component OverlayWindow inherits Window {
                 return reject;
             }
             if (event.text == Key.Tab || event.text == Key.Backtab) {
-                root.with-tab = true;
+                root.tabbing = true;
                 return reject;
             }
             if (event.text == Key.Escape) {
-                if (event.repeat) {
+                if (event.repeat || CardBridge.settling) {
                     return accept;
                 }
                 if (root.streaming) {
@@ -332,7 +364,7 @@ export component OverlayWindow inherits Window {
             // The top row moves the window.
             TouchArea {
                 y: 0;
-                height: 50px;
+                height: root.header-height;
                 pointer-event(event) => {
                     if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
                         CardBridge.drag();
@@ -405,7 +437,7 @@ export component OverlayWindow inherits Window {
             notice := Notice {
                 visible: CardBridge.notice.visible;
                 x: 15px;
-                y: 51px;
+                y: root.header-height;
                 width: parent.width - 30px;
                 height: self.preferred-height;
             }
@@ -413,7 +445,7 @@ export component OverlayWindow inherits Window {
             // ── The text ─────────────────────────────────────────────────
             reading := Flickable {
                 x: 15px;
-                y: 51px + root.notice-height;
+                y: root.header-height + root.notice-height;
                 width: parent.width - 30px;
                 height: root.reading-height;
                 content-width: self.width;
@@ -447,7 +479,7 @@ export component OverlayWindow inherits Window {
                 }
 
                 reader := TextInput {
-                    changed has-focus => { if (!self.has-focus) { root.with-tab = false; } }
+                    changed has-focus => { if (!self.has-focus) { root.reader-ring = false; } }
                     visible: !root.editable;
                     enabled: !root.editable;
                     height: reading.content-height;
@@ -469,7 +501,7 @@ export component OverlayWindow inherits Window {
             }
 
             // The text has no cursor of its own to show.
-            if reader.has-focus && root.with-tab: Rectangle {
+            if root.reader-ring: Rectangle {
                 x: reading.x;
                 y: reading.y;
                 width: reading.width;
@@ -528,7 +560,7 @@ export component OverlayWindow inherits Window {
             }
 
             // ── The bottom row ───────────────────────────────────────────
-            property <length> foot-y: root.card-height - 50px;
+            property <length> foot-y: root.card-height - root.footer-height;
 
             if CardBridge.phase == CardPhase.ready: Text {
                 x: 15px;

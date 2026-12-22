@@ -106,6 +106,11 @@ pub struct Card {
     /// One or two words next to the action name.
     pub status: String,
     pub notice: Option<Notice>,
+    /// Counts the notices, so that one with the same text is still a new one.
+    pub notice_id: i32,
+    /// A run has only just ended. The main button and Escape did something
+    /// else until then, so a press now was probably meant for that.
+    pub settling: bool,
     /// The app the text came from.
     pub app: String,
     /// A Replace is on its way, so a second click must not paste again.
@@ -137,6 +142,8 @@ impl Card {
             phase: Phase::Ready,
             status: String::new(),
             notice: None,
+            notice_id: 0,
+            settling: false,
             app: String::new(),
             replacing: false,
             place: Placement::default(),
@@ -179,7 +186,25 @@ impl Card {
             id: c.id,
             language: None,
         }));
+        // The result on screen came from this action, and Try again must
+        // repeat it, even if it is no longer offered for the next text.
+        if let Some(row) = self.action_row().filter(|_| self.phase != Phase::Ready) {
+            let current = self.actions[row].clone();
+            if !actions.contains(&current) {
+                actions.insert(row.min(actions.len()), current);
+            }
+        }
         self.actions = actions;
+        // Without a run there is nothing to repeat, so choose the closest one.
+        if self.action_row().is_none() && self.phase == Phase::Ready {
+            let translate = format!("translate:{}", self.language);
+            if self.action.0.starts_with("translate:") {
+                self.select_mode("translate");
+                self.select(&translate);
+            } else {
+                self.select_mode(FIRST_ACTION);
+            }
+        }
     }
 
     fn set_action(&mut self, action: &Action) {
@@ -207,9 +232,12 @@ impl Card {
     }
 
     /// The command that runs the action with `key`, which becomes the
-    /// current one.
+    /// current one. Says so if there is no such action, as after a comparison.
     pub fn run(&mut self, key: &str) -> Option<UiCommand> {
-        let action = self.actions.iter().find(|a| a.key == key)?.clone();
+        let Some(action) = self.actions.iter().find(|a| a.key == key).cloned() else {
+            self.notify(ToastKind::Warning, "Choose an action from the list first.");
+            return None;
+        };
         self.set_action(&action);
         Some(action.command(&self.language))
     }
@@ -233,9 +261,11 @@ impl Card {
                 ..
             } => {
                 self.phase = Phase::Ready;
+                self.settling = false;
                 self.status.clear();
                 self.notice = None;
                 self.replacing = false;
+                self.list_actions();
                 self.app = app_name(&context.app);
                 self.select_mode(suggestion.as_ref().map_or(FIRST_ACTION, |s| &s.mode_id));
             }
@@ -260,6 +290,7 @@ impl Card {
                     None => self.action = (String::new(), capitalised(mode)),
                 }
                 self.phase = Phase::Streaming;
+                self.settling = false;
                 self.status = format!("{}…", activity(mode));
                 self.notice = None;
                 self.replacing = false;
@@ -271,6 +302,7 @@ impl Card {
                 self.fail("The model returned an empty answer.");
             }
             UiEvent::StreamDone { .. } => {
+                self.settling = self.phase == Phase::Streaming;
                 self.phase = Phase::Finished;
                 self.status.clear();
             }
@@ -282,7 +314,7 @@ impl Card {
             UiEvent::ReplaceFailed { message, .. } => {
                 self.phase = Phase::Finished;
                 self.replacing = false;
-                self.notice = Some(Notice {
+                self.show_notice(Notice {
                     kind: ToastKind::Error,
                     title: "Your text was not replaced".into(),
                     detail: capitalised(message),
@@ -300,6 +332,7 @@ impl Card {
     }
 
     fn fail(&mut self, message: &str) {
+        self.settling = self.phase == Phase::Streaming;
         self.phase = Phase::Error;
         self.status.clear();
         self.notify(ToastKind::Error, message);
@@ -338,7 +371,12 @@ impl Card {
         if notice.fades() && self.notice.as_ref().is_some_and(|n| !n.fades()) {
             return;
         }
+        self.show_notice(notice);
+    }
+
+    fn show_notice(&mut self, notice: Notice) {
         self.notice = Some(notice);
+        self.notice_id = self.notice_id.wrapping_add(1);
     }
 }
 

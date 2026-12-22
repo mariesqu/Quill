@@ -94,10 +94,29 @@ impl Ui {
         settle();
     }
 
+    /// The answer arrives, and the user has had time to see it.
     fn done(&self, text: &str) {
+        self.done_just_now(text);
+        wait(Duration::from_millis(400));
+    }
+
+    fn done_just_now(&self, text: &str) {
         self.apply(UiEvent::StreamDone {
             full_text: text.into(),
             entry_id: None,
+        });
+    }
+
+    fn fail_just_now(&self) {
+        self.apply(UiEvent::StreamError {
+            message: "lost".into(),
+        });
+    }
+
+    fn info(&self, message: &str) {
+        self.apply(UiEvent::Toast {
+            kind: ToastKind::Info,
+            message: message.into(),
         });
     }
 
@@ -148,6 +167,30 @@ fn a_new_capture_is_shown_after_the_text_was_edited() {
     assert_eq!(ui.shown(), "x");
     ui.capture("the second capture");
     assert_eq!(ui.shown(), "the second capture");
+}
+
+/// The first picture of a window also builds its text field, whose own text is
+/// empty.
+#[test]
+fn the_first_capture_after_the_start_survives_the_first_picture() {
+    let mut ui = Ui::new();
+    ui.apply(UiEvent::ShowOverlay {
+        text: "captured".into(),
+        context: Default::default(),
+        suggestion: None,
+        anchor_rect: None,
+    });
+    let first = picture(460, 212).as_bytes().to_vec();
+    assert_eq!(ui.shown(), "captured");
+    assert_eq!(
+        ui.overlay.global::<AppBridge>().get_selected_text(),
+        "captured"
+    );
+    ui.capture("captured");
+    assert!(picture(460, 212).as_bytes() == first, "it was not drawn");
+    ui.press(Key::Return);
+    assert_eq!(ui.sent(), ["rewrite auto"]);
+    assert_eq!(ui.state.lock().unwrap().selected_text, "captured");
 }
 
 #[test]
@@ -215,6 +258,108 @@ fn escape_stops_a_run_and_closes_otherwise() {
     assert_eq!(ui.sent(), ["Dismiss"]);
 }
 
+/// Stop and Replace are the same button, and Escape cancels or closes. A press
+/// that was meant for the running answer must not act on the finished one.
+#[test]
+fn a_press_meant_as_stop_does_nothing_when_the_answer_was_faster() {
+    let mut ui = Ui::with_capture("text");
+    let press_all = |ui: &Ui| {
+        ui.press(Key::Return);
+        ui.command(Key::Return);
+        ui.press(Key::Escape);
+        let (x, y) = (400.0, ui.overlay.get_card_height() - 30.0);
+        drag(&ui.overlay, (x, y), (x, y));
+    };
+    ui.start();
+    ui.done_just_now("result");
+    press_all(&ui);
+    assert!(ui.sent().is_empty(), "nothing is pasted, nothing closes");
+    assert_eq!(ui.overlay.get_main_label(), "Replace", "it looks as usual");
+    wait(Duration::from_millis(400));
+    ui.press(Key::Return);
+    assert_eq!(ui.sent(), ["ConfirmReplace"]);
+
+    ui.start();
+    ui.fail_just_now();
+    press_all(&ui);
+    assert!(ui.sent().is_empty(), "nothing runs again, nothing closes");
+    wait(Duration::from_millis(400));
+    ui.press(Key::Escape);
+    assert_eq!(ui.sent(), ["Dismiss"]);
+}
+
+#[test]
+fn stopping_a_run_and_closing_the_card_needs_no_pause() {
+    let mut ui = Ui::with_capture("text");
+    ui.start();
+    ui.press(Key::Escape);
+    ui.apply(UiEvent::StreamCancelled);
+    ui.press(Key::Escape);
+    assert_eq!(ui.sent(), ["CancelStream", "Dismiss"]);
+    ui.start();
+    ui.done_just_now("result");
+    ui.capture("the next text");
+    ui.press(Key::Return);
+    assert_eq!(ui.sent(), ["rewrite auto"], "a new capture works at once");
+}
+
+#[test]
+fn the_ring_around_the_text_is_for_the_keyboard_only() {
+    let ui = Ui::with_result("result");
+    let tab_to_text = |ui: &Ui| {
+        (0..8).any(|_| {
+            ui.press(Key::Tab);
+            ui.overlay.get_reader_ring()
+        })
+    };
+    assert!(tab_to_text(&ui), "Tab reaches the text");
+    ui.press(Key::Tab);
+    assert!(!ui.overlay.get_reader_ring());
+    ui.press(Key::Tab);
+    drag(&ui.overlay, (30.0, 60.0), (30.0, 60.0));
+    assert!(!ui.overlay.get_reader_ring(), "clicked, not tabbed to");
+    assert!(tab_to_text(&ui), "and again with Tab");
+}
+
+#[test]
+fn a_language_change_leaves_a_working_action() {
+    let mut ui = Ui::new();
+    let language = |ui: &Ui, code: &str| ui.apply(UiEvent::LanguageChanged { code: code.into() });
+    let choose = |ui: &Ui, id: &str| ui.bridge().invoke_select(id.into());
+    language(&ui, "de");
+    ui.capture("text");
+    choose(&ui, "translate:de");
+    language(&ui, "ja");
+    assert_eq!(ui.overlay.get_main_label(), "Translate to Japanese");
+    ui.press(Key::Return);
+    assert_eq!(ui.sent(), ["translate ja"]);
+
+    // Try again repeats what the user sees, not something else.
+    ui.apply(UiEvent::StreamStart {
+        mode: "translate".into(),
+        language: "ja".into(),
+    });
+    ui.done("result");
+    language(&ui, "auto");
+    assert_eq!(ui.bridge().get_action_label(), "Translate to Japanese");
+    assert!(ui.bridge().get_action_row() >= 0);
+    ui.command("r");
+    assert_eq!(ui.sent(), ["translate ja"]);
+
+    ui.capture("the next text");
+    let rows = slint::Model::row_count(&ui.bridge().get_actions());
+    assert_eq!(rows, 11, "the old language is gone");
+}
+
+#[test]
+fn an_action_that_does_not_exist_is_reported() {
+    let mut ui = Ui::with_capture("text");
+    ui.bridge().invoke_run("translate:xx".into());
+    settle();
+    assert!(ui.sent().is_empty());
+    assert!(ui.bridge().get_notice().title.contains("Choose"));
+}
+
 #[test]
 fn command_r_tries_again_after_a_result_or_an_error() {
     let mut ui = Ui::with_result("result");
@@ -225,9 +370,8 @@ fn command_r_tries_again_after_a_result_or_an_error() {
     ui.command("r");
     assert!(ui.sent().is_empty(), "already running");
 
-    ui.apply(UiEvent::StreamError {
-        message: "lost".into(),
-    });
+    ui.fail_just_now();
+    wait(Duration::from_millis(400));
     assert_eq!(ui.overlay.get_main_label(), "Try again");
     ui.command("r");
     ui.press(Key::Return);
@@ -366,6 +510,21 @@ fn an_error_stays_until_it_is_dismissed_and_an_info_fades() {
     assert!(ui.bridge().get_notice().visible);
     wait(Duration::from_secs(10));
     assert!(!ui.bridge().get_notice().visible);
+}
+
+#[test]
+fn every_fading_message_gets_its_full_time() {
+    let ui = Ui::with_capture("text");
+    for message in ["one", "two", "two"] {
+        ui.info(message);
+        wait(Duration::from_millis(4500));
+        assert!(ui.bridge().get_notice().visible, "{message}");
+    }
+    wait(Duration::from_millis(2000));
+    assert!(!ui.bridge().get_notice().visible);
+    wait(Duration::from_secs(60));
+    ui.info("later");
+    assert!(ui.bridge().get_notice().visible);
 }
 
 #[test]
