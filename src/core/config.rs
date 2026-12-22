@@ -3,7 +3,7 @@ use anyhow::{Context, Result};
 use dirs::home_dir;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Shipped default configuration — embedded at compile time from `config/default.yaml`.
 /// Users override these via `~/.quill/config/user.yaml`.
@@ -318,42 +318,27 @@ pub fn load_config() -> Config {
 }
 
 pub fn save_user_config(updates: serde_json::Value) -> Result<()> {
-    let dir = user_config_dir();
-    std::fs::create_dir_all(&dir)?;
+    save_user_config_in(&user_config_dir(), updates)
+}
+
+/// [`save_user_config`] on an explicit directory, so tests never touch the
+/// real `~/.quill`.
+fn save_user_config_in(dir: &Path, updates: serde_json::Value) -> Result<()> {
+    std::fs::create_dir_all(dir)?;
     let path = dir.join("user.yaml");
 
     // Load existing user.yaml. If it fails to parse we do NOT treat that as
     // "start from scratch" — a silent overwrite would erase a user's hand-
-    // edited config. Instead, back up the broken file to `user.yaml.bak` so
-    // the operator can recover, log loudly, then proceed with an empty base.
+    // edited config. Instead the broken text is backed up before the write
+    // below, and we proceed with an empty base.
+    let mut broken: Option<String> = None;
     let existing = if path.exists() {
         let text = std::fs::read_to_string(&path)?;
         match serde_yaml::from_str::<serde_yaml::Value>(&text) {
             Ok(v) => v,
             Err(e) => {
-                let bak = path.with_extension("yaml.bak");
-                // rename is atomic on Windows NTFS and on POSIX. If it
-                // fails (e.g. because a previous bak exists on some
-                // filesystems), fall back to a timestamped copy so the
-                // data isn't lost before we overwrite.
-                if let Err(re) = std::fs::rename(&path, &bak) {
-                    let ts = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_secs())
-                        .unwrap_or(0);
-                    let ts_path = path.with_extension(format!("yaml.{ts}.bak"));
-                    let _ = std::fs::copy(&path, &ts_path);
-                    tracing::error!(
-                        "user.yaml parse error ({e}); rename to .bak failed ({re}), \
-                         copied to {} before overwrite",
-                        ts_path.display()
-                    );
-                } else {
-                    tracing::error!(
-                        "user.yaml parse error ({e}); moved to {} before overwrite",
-                        bak.display()
-                    );
-                }
+                tracing::error!("user.yaml parse error ({e}); backing it up before overwrite");
+                broken = Some(text);
                 serde_yaml::Value::Null
             }
         }
@@ -402,33 +387,90 @@ pub fn save_user_config(updates: serde_json::Value) -> Result<()> {
     let merged = merge_yaml(existing, updates_yaml);
     let text = serde_yaml::to_string(&merged)?;
 
-    // Atomic write: write to a .tmp sibling, fsync, then rename. Rename is
-    // atomic on Windows NTFS and POSIX. A crash mid-write therefore leaves
-    // either the old good file or the new good file — never a truncated
-    // user.yaml that the next load would reject.
-    let tmp_path = path.with_extension("yaml.tmp");
-    {
-        use std::io::Write;
-        let mut tmp = std::fs::File::create(&tmp_path)
-            .with_context(|| format!("create {}", tmp_path.display()))?;
-        tmp.write_all(text.as_bytes())?;
-        // Durable flush — the rename below is atomic but the ON-DISK state
-        // of the tmp file is only guaranteed after sync_all.
-        tmp.sync_all()?;
+    if let Some(broken) = broken {
+        back_up(&path, &broken)?;
     }
-    std::fs::rename(&tmp_path, &path)
-        .with_context(|| format!("rename {} -> {}", tmp_path.display(), path.display()))?;
+    write_private(&path, &text)
+}
 
-    // Restrict permissions on Unix — file may contain an API key.
+/// Keep the text of a broken `user.yaml` in `user.yaml.bak`, or under a
+/// timestamped name if that cannot be written.
+///
+/// This copies instead of renaming, so the original is still in place if the
+/// save fails afterwards.
+fn back_up(path: &Path, text: &str) -> Result<()> {
+    let bak = path.with_extension("yaml.bak");
+    let Err(e) = write_private(&bak, text) else {
+        tracing::error!("broken user.yaml copied to {}", bak.display());
+        return Ok(());
+    };
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let ts_path = path.with_extension(format!("yaml.{ts}.bak"));
+    write_private(&ts_path, text).context("backing up the broken user.yaml")?;
+    tracing::error!(
+        "backup to {} failed ({e}); broken user.yaml copied to {}",
+        bak.display(),
+        ts_path.display()
+    );
+    Ok(())
+}
+
+/// Create an empty file for text that may hold an API key. On Unix only its
+/// owner can ever read it.
+fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        if let Err(e) = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)) {
-            tracing::warn!("could not restrict user.yaml permissions: {e}");
+        use std::os::unix::fs::OpenOptionsExt;
+        // Remove a stale file instead of truncating it: it may have wider
+        // permissions, or be held open by another user.
+        match std::fs::remove_file(path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+    }
+    #[cfg(not(unix))]
+    std::fs::File::create(path)
+}
+
+/// Atomic write: write to a .tmp sibling, fsync, then rename. Rename is atomic
+/// on Windows NTFS and POSIX. A crash mid-write therefore leaves either the old
+/// good file or the new good file — never a truncated user.yaml that the next
+/// load would reject. A failed write leaves `path` untouched and removes the
+/// .tmp file.
+fn write_private(path: &Path, text: &str) -> Result<()> {
+    use std::io::Write;
+    let mut tmp_path = path.as_os_str().to_owned();
+    tmp_path.push(".tmp");
+    let tmp_path = PathBuf::from(tmp_path);
+
+    let mut tmp =
+        create_private(&tmp_path).with_context(|| format!("create {}", tmp_path.display()))?;
+    // Durable flush — the rename is atomic but the ON-DISK state of the tmp
+    // file is only guaranteed after sync_all.
+    let written = tmp
+        .write_all(text.as_bytes())
+        .and_then(|()| tmp.sync_all())
+        .with_context(|| format!("write {}", tmp_path.display()));
+    // Closed before the rename and the removal: Windows needs that.
+    drop(tmp);
+    let result = written.and_then(|()| {
+        std::fs::rename(&tmp_path, path)
+            .with_context(|| format!("rename {} -> {}", tmp_path.display(), path.display()))
+    });
+    if result.is_err() {
+        if let Err(e) = std::fs::remove_file(&tmp_path) {
+            tracing::warn!("could not remove {}: {e}", tmp_path.display());
         }
     }
-
-    Ok(())
+    result
 }
 
 /// Drop synthetic fields that `get_config` adds for the frontend but which
@@ -821,5 +863,171 @@ mod tests {
     fn generic_provider_needs_api_key() {
         assert!(!config_is_usable(&cfg_with("generic", None)));
         assert!(config_is_usable(&cfg_with("generic", Some("token"))));
+    }
+
+    // ── save_user_config ────────────────────────────────────────────────────
+
+    use crate::core::history::TestDir;
+    use serde_json::json;
+
+    fn read_yaml(path: &Path) -> Value {
+        yaml(&std::fs::read_to_string(path).unwrap())
+    }
+
+    fn file_names(dir: &TestDir) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(&dir.0)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    const BROKEN: &str = "api_key: sk-secret\nmodel: [unclosed\n";
+
+    #[test]
+    fn save_merges_into_the_existing_file() {
+        let dir = TestDir::new();
+        let conf = dir.0.join("a").join("config");
+        save_user_config_in(&conf, json!({"language": "fr"})).unwrap();
+        let path = conf.join("user.yaml");
+        std::fs::write(
+            &path,
+            "api_key: sk-secret\nlanguage: fr\nhotkey_palette: Ctrl+P\npersona:\n  tone: witty\n",
+        )
+        .unwrap();
+        save_user_config_in(
+            &conf,
+            json!({"api_key": "", "api_key_set": true, "hotkey": "", "hotkey_palette": null,
+                   "language": "de", "persona": {"enabled": true}}),
+        )
+        .unwrap();
+        assert_eq!(
+            read_yaml(&path),
+            yaml("api_key: sk-secret\nlanguage: de\nhotkey_palette: ''\npersona:\n  tone: witty\n  enabled: true\n")
+        );
+    }
+
+    #[test]
+    fn save_backs_up_a_broken_file() {
+        let dir = TestDir::new();
+        let path = dir.0.join("user.yaml");
+        std::fs::write(&path, BROKEN).unwrap();
+        std::fs::write(dir.0.join("user.yaml.bak"), "older backup").unwrap();
+        save_user_config_in(&dir.0, json!({"language": "fr"})).unwrap();
+        assert_eq!(read_yaml(&path), yaml("language: fr"));
+        assert_eq!(
+            std::fs::read_to_string(dir.0.join("user.yaml.bak")).unwrap(),
+            BROKEN
+        );
+        assert_eq!(file_names(&dir), ["user.yaml", "user.yaml.bak"]);
+    }
+
+    #[test]
+    fn failed_save_keeps_a_broken_original_in_place() {
+        let dir = TestDir::new();
+        let path = dir.0.join("user.yaml");
+        std::fs::write(&path, BROKEN).unwrap();
+        // A directory in the way of the temporary file makes the write fail.
+        std::fs::create_dir(dir.0.join("user.yaml.tmp")).unwrap();
+        assert!(save_user_config_in(&dir.0, json!({"language": "fr"})).is_err());
+        assert_eq!(std::fs::read_to_string(&path).ok().as_deref(), Some(BROKEN));
+    }
+
+    #[test]
+    fn failed_save_keeps_a_valid_original_in_place() {
+        let dir = TestDir::new();
+        let path = dir.0.join("user.yaml");
+        std::fs::write(&path, "api_key: sk-secret\n").unwrap();
+        std::fs::create_dir(dir.0.join("user.yaml.tmp")).unwrap();
+        assert!(save_user_config_in(&dir.0, json!({"language": "fr"})).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "api_key: sk-secret\n"
+        );
+    }
+
+    #[test]
+    fn failed_rename_leaves_no_temporary_file() {
+        let dir = TestDir::new();
+        // A file cannot be renamed over a directory.
+        let path = dir.0.join("user.yaml");
+        std::fs::create_dir(&path).unwrap();
+        assert!(write_private(&path, "api_key: sk-secret\n").is_err());
+        assert_eq!(file_names(&dir), ["user.yaml"]);
+    }
+
+    #[cfg(unix)]
+    mod unix {
+        use super::*;
+        use std::io::Read;
+        use std::os::unix::fs::PermissionsExt;
+
+        fn mode(path: &Path) -> u32 {
+            std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+        }
+
+        fn write_with_mode(path: &Path, text: &str, mode: u32) {
+            std::fs::write(path, text).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+
+        #[test]
+        fn temporary_file_is_private_from_the_start() {
+            let dir = TestDir::new();
+            let tmp = dir.0.join("user.yaml.tmp");
+            drop(create_private(&tmp).unwrap());
+            assert_eq!(mode(&tmp), 0o600);
+
+            write_with_mode(&tmp, "stale", 0o666);
+            drop(create_private(&tmp).unwrap());
+            assert_eq!(mode(&tmp), 0o600);
+        }
+
+        #[test]
+        fn stale_temporary_file_never_receives_the_key() {
+            let dir = TestDir::new();
+            let path = dir.0.join("user.yaml");
+            let tmp = dir.0.join("user.yaml.tmp");
+            write_with_mode(&path, "api_key: sk-secret\n", 0o644);
+            write_with_mode(&tmp, "", 0o644);
+            // Another user who opened the readable stale file keeps access to
+            // it whatever its mode becomes later.
+            let mut other_user = std::fs::File::open(&tmp).unwrap();
+            save_user_config_in(&dir.0, json!({"language": "fr"})).unwrap();
+            let mut seen = String::new();
+            other_user.read_to_string(&mut seen).unwrap();
+            assert_eq!(seen, "");
+            assert_eq!(mode(&path), 0o600);
+            assert_eq!(file_names(&dir), ["user.yaml"]);
+        }
+
+        #[test]
+        fn backups_are_private() {
+            let dir = TestDir::new();
+            let path = dir.0.join("user.yaml");
+            let bak = dir.0.join("user.yaml.bak");
+            write_with_mode(&path, BROKEN, 0o644);
+            save_user_config_in(&dir.0, json!({"language": "fr"})).unwrap();
+            assert_eq!(mode(&bak), 0o600);
+        }
+
+        #[test]
+        fn timestamped_backup_is_private() {
+            let dir = TestDir::new();
+            let path = dir.0.join("user.yaml");
+            write_with_mode(&path, BROKEN, 0o644);
+            // A directory in the way forces the timestamped fallback name.
+            std::fs::create_dir(dir.0.join("user.yaml.bak")).unwrap();
+            save_user_config_in(&dir.0, json!({"language": "fr"})).unwrap();
+            let names = file_names(&dir);
+            assert_eq!(names.len(), 3, "{names:?}");
+            let copy = names
+                .iter()
+                .find(|n| n.ends_with(".bak") && *n != "user.yaml.bak")
+                .unwrap();
+            assert_eq!(std::fs::read_to_string(dir.0.join(copy)).unwrap(), BROKEN);
+            assert_eq!(mode(&dir.0.join(copy)), 0o600);
+        }
     }
 }
