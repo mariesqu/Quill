@@ -2,10 +2,8 @@ import { Theme } from "../theme.slint";
 import { AppBridge, ModeInfo } from "../app_bridge.slint";
 
 // Typography-first mode buttons. We deliberately DON'T render `mode.icon`
-// (the emoji char stored on ModeInfo): colourful emoji clash with the warm
-// editorial terminal aesthetic. The monospace label + uppercase + amber
-// hover border carries identity cleanly. The struct field is kept for
-// Rust-side stability; we just ignore it here.
+// (the emoji char stored on ModeInfo): colourful emoji clash with the rest of
+// the window. The struct field is kept for Rust-side stability.
 export component ModeRow inherits HorizontalLayout {
     spacing: Theme.sp-1;
     alignment: start;
@@ -15,10 +13,10 @@ export component ModeRow inherits HorizontalLayout {
         // short). Padding below adds breathing room.
         min-width: 72px;
         height: 32px;
-        border-radius: Theme.radius-sm;
-        border-width: Theme.border-w;
-        border-color: touch.has-hover ? Theme.accent : Theme.border;
-        background: touch.pressed ? Theme.accent : transparent;
+        border-radius: Theme.radius-control;
+        border-width: Theme.hairline;
+        border-color: touch.has-hover ? Theme.mark : Theme.line;
+        background: touch.pressed ? Theme.amber : transparent;
         animate border-color, background { duration: 120ms; }
         HorizontalLayout {
             padding-left: Theme.sp-3;
@@ -27,17 +25,16 @@ export component ModeRow inherits HorizontalLayout {
             Text {
                 text: mode.label;
                 color: touch.pressed
-                    ? Theme.on-accent
-                    : (touch.has-hover ? Theme.text : Theme.muted);
-                font-family: Theme.font-mono;
-                font-size: Theme.fs-ui;
+                    ? Theme.on-amber
+                    : (touch.has-hover ? Theme.text : Theme.text-secondary);
+                font-family: Theme.font;
+                font-size: Theme.size-control;
                 letter-spacing: 1.2px;
                 vertical-alignment: center;
             }
         }
         touch := TouchArea {
             clicked => {
-                AppBridge.active-mode = mode.id;
                 AppBridge.execute-mode(mode.id, AppBridge.active-language);
             }
         }

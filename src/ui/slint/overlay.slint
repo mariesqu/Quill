@@ -1,369 +1,606 @@
-// ── Tier 1 — Ephemeral Overlay ──────────────────────────────────────────────
-// Hotkey-summoned floating panel, positioned near the caret. Two primary
-// actions (Rewrite, Translate→A, Translate→B — codes from Config), a free-
-// text input that accepts either the captured selection or directly typed
-// text, and a streaming result area that fades in when a mode runs.
+// The floating card, opened by the hotkey next to the selected text. The
+// answer takes the place of the text, and one amber button finishes the job.
+// Design: design/cleaner-quill/01-quiet-card.html.
 //
-// The overlay shares the AppBridge contract with the workspace + palette —
-// there is intentionally NO separate overlay global, so state flows through
-// `apply_to_all` in bridge.rs.
+// What the card shows is decided in src/ui/card.rs; see card_bridge.slint.
+
 import { Theme } from "./theme.slint";
-import { AppBridge } from "./app_bridge.slint";
-import { Toast } from "./components/toast.slint";
+import { AppBridge, ToastKind } from "./app_bridge.slint";
+import { CardBridge, CardPhase } from "./card_bridge.slint";
+import { ButtonKind, CardButton, FocusRing, Icon } from "./components/card_controls.slint";
+import { ActionMenu } from "./components/action_menu.slint";
+import { Plume } from "./components/plume.slint";
 
-component GhostButton inherits Rectangle {
-    in property <string> label;
-    in property <string> hint;
-    callback clicked <=> touch.clicked;
-    height: 32px;
-    min-width: 88px;
-    border-radius: Theme.radius-sm;
-    border-width: Theme.border-w;
-    border-color: touch.has-hover ? Theme.text : Theme.border;
-    background: transparent;
-    animate border-color { duration: 120ms; }
+component Notice inherits Rectangle {
+    property <bool> is-error: CardBridge.notice.kind == ToastKind.error;
+    property <bool> is-problem: root.is-error || CardBridge.notice.kind == ToastKind.warning;
+    property <color> accent: root.is-error ? Theme.error : root.is-problem ? Theme.mark : Theme.edge;
+
+    background: root.is-error ? Theme.error-tint : Theme.inset;
+    border-radius: 4px;
+    clip: true;
+
+    accessible-role: text;
+    accessible-label: CardBridge.notice.title + ". " + CardBridge.notice.detail;
+
+    // Only messages that need no action go away by themselves.
+    Timer {
+        running: CardBridge.notice.visible && CardBridge.notice.fades;
+        interval: 6s;
+        triggered => { CardBridge.dismiss-notice(); }
+    }
+
+    Rectangle {
+        x: 0;
+        width: 3px;
+        background: root.accent;
+    }
+
     HorizontalLayout {
-        padding-left: Theme.sp-3;
-        padding-right: Theme.sp-3;
-        spacing: Theme.sp-1;
-        alignment: center;
-        Text {
-            text: root.label;
-            color: touch.has-hover ? Theme.text : Theme.muted;
-            font-family: Theme.font-mono;
-            font-size: Theme.fs-ui;
-            letter-spacing: 1.2px;
-            vertical-alignment: center;
+        padding: 10px;
+        padding-left: 15px;
+        padding-right: 6px;
+        spacing: 7px;
+        if root.is-problem: VerticalLayout {
+            alignment: start;
+            padding-top: 2px;
+            Icon {
+                source: @image-url("icons/warning.svg");
+                colorize: root.accent;
+            }
         }
-        Text {
-            visible: root.hint != "";
-            text: root.hint;
-            color: Theme.dim;
-            font-family: Theme.font-mono;
-            font-size: Theme.fs-micro;
-            letter-spacing: 0.5px;
-            vertical-alignment: center;
+        VerticalLayout {
+            horizontal-stretch: 1;
+            Text {
+                text: CardBridge.notice.title;
+                color: root.is-error ? Theme.error : Theme.text;
+                font-size: Theme.size-control;
+                font-weight: Theme.semibold;
+                wrap: word-wrap;
+                accessible-role: none;
+            }
+            if CardBridge.notice.detail != "": Text {
+                text: CardBridge.notice.detail;
+                color: Theme.text;
+                font-size: Theme.size-control;
+                wrap: word-wrap;
+                accessible-role: none;
+            }
+        }
+        VerticalLayout {
+            alignment: start;
+            Rectangle {
+                width: 28px;
+                height: 22px;
+                CardButton {
+                    width: 28px;
+                    height: 28px;
+                    y: -3px;
+                    icon: @image-url("icons/close.svg");
+                    description: "Dismiss message";
+                    clicked => { CardBridge.dismiss-notice(); }
+                }
+            }
         }
     }
-    touch := TouchArea {}
-}
-
-component PrimaryButton inherits Rectangle {
-    in property <string> label;
-    callback clicked <=> touch.clicked;
-    height: 32px;
-    min-width: 104px;
-    border-radius: Theme.radius-sm;
-    border-width: Theme.border-w;
-    border-color: Theme.accent;
-    background: touch.has-hover ? #f0b85a : Theme.accent;
-    animate background { duration: 120ms; }
-    Text {
-        text: root.label;
-        color: Theme.on-accent;
-        font-family: Theme.font-mono;
-        font-size: Theme.fs-ui;
-        font-weight: 600;
-        letter-spacing: 1.5px;
-        horizontal-alignment: center;
-        vertical-alignment: center;
-    }
-    touch := TouchArea {}
 }
 
 export component OverlayWindow inherits Window {
-    title: "Quill Overlay";
-    // Window icon — the Quill plume. Embedded at compile time via Slint's
-    // `@image-url` (path relative to this .slint). Routes through winit's
-    // `set_window_icon`, which Windows picks up for the taskbar entry.
+    title: "Quill";
     icon: @image-url("../../../resources/icons/plume.svg");
-    background: Theme.bg-base;
     no-frame: true;
     always-on-top: true;
-    default-font-family: Theme.font-mono;
-    default-font-size: Theme.fs-body;
+    default-font-family: Theme.font;
+    default-font-size: Theme.size-control;
+    background: CardBridge.see-through ? transparent : Theme.window;
 
-    // Grows when a result streams in. The morph is driven by
-    // `is-streaming || is-done` via the `animate height` below.
+    // ── Size ─────────────────────────────────────────────────────────────
+    // Rust places the window from these, so there is no second copy of them.
     width: 460px;
-    height: AppBridge.is-streaming || AppBridge.is-done ? 380px : 200px;
-    animate height { duration: 220ms; easing: ease-in-out; }
+    height: root.menu-open ? max(root.card-height, root.menu-bottom) : root.card-height;
+    out property <length> card-width: self.width;
+    out property <length> window-height: self.height;
+    out property <length> card-height: root.chrome-height + root.reading-height;
 
-    // Invoked from Rust (overlay_window::focus_text_input) right after
-    // the first show() so the user can type immediately without clicking.
-    callback focus-text-input();
-    focus-text-input => {
-        text-input.focus();
+    property <length> notice-height: CardBridge.notice.visible ? notice.preferred-height + 10px : 0px;
+    // Everything but the text.
+    property <length> chrome-height: 116px + root.notice-height;
+    property <length> max-reading: max(24px, CardBridge.max-height - root.chrome-height);
+    property <length> text-height: root.editable ? editor.preferred-height : reader.preferred-height;
+    property <length> fitting: clamp(root.text-height, min(96px, root.max-reading), root.max-reading);
+    // While text arrives the window keeps its size. It doubles when the text
+    // no longer fits, so even the longest answer takes three steps.
+    property <length> streaming-height: 96px;
+    property <length> reading-height: root.streaming ? min(root.streaming-height, root.max-reading) : root.fitting;
+    changed fitting => {
+        if (!root.streaming) {
+            root.streaming-height = root.fitting;
+        } else if (root.fitting > root.streaming-height) {
+            root.streaming-height = max(root.fitting, 2 * root.streaming-height);
+        }
     }
 
-    // Close on Escape — the FocusScope stays in the event chain and
-    // catches keys the TextInput doesn't consume. `forward-focus`
-    // delegates actual input focus down to the TextInput.
-    forward-focus: overlay-focus;
-    overlay-focus := FocusScope {
-        key-pressed(event) => {
+    property <length> menu-top: 46px;
+    property <length> menu-height: min(menu.full-height, CardBridge.max-height - root.menu-top - 8px);
+    property <length> menu-bottom: root.menu-top + root.menu-height + (CardBridge.see-through ? 0px : 8px);
+
+    changed card-height => { CardBridge.resized(); }
+    changed height => { CardBridge.resized(); }
+
+    // ── State ────────────────────────────────────────────────────────────
+    property <bool> streaming: CardBridge.phase == CardPhase.streaming;
+    property <bool> finished: CardBridge.phase == CardPhase.finished;
+    property <bool> editable: CardBridge.phase == CardPhase.ready || CardBridge.phase == CardPhase.error;
+    property <bool> can-run: CardBridge.describe(AppBridge.selected-text, "") != "";
+    property <bool> show-original;
+    property <bool> menu-open;
+    // The keyboard was moved with Tab, not with a click.
+    property <bool> with-tab;
+    // The text on screen. For tests and for scrolling.
+    out property <string> shown-text: root.editable ? editor.text : reader.text;
+    out property <length> scroll-position: -reading.viewport-y;
+    out property <length> scroll-range: reading.viewport-height - reading.height;
+    out property <bool> main-focused: main.has-focus;
+    out property <bool> original-focused: original.focused;
+    out property <bool> menu-shown: root.menu-open;
+    out property <string> main-label:
+          CardBridge.phase == CardPhase.ready ? CardBridge.action-label
+        : root.streaming ? "Stop"
+        : root.finished ? (CardBridge.is-advice ? "Copy" : "Replace")
+        : "Try again";
+
+    // Follow the text while it arrives, until the user scrolls away from the
+    // end, and again when they return to it.
+    property <bool> following;
+    changed scroll-range => {
+        if (root.following) {
+            reading.viewport-y = min(0px, -root.scroll-range);
+        }
+    }
+    function user-scrolled() {
+        root.following = root.streaming && root.scroll-position >= root.scroll-range - 4px;
+    }
+    function scroll-by(distance: length) {
+        reading.viewport-y = clamp(reading.viewport-y - distance, min(0px, -root.scroll-range), 0px);
+        root.user-scrolled();
+    }
+
+    changed streaming => {
+        root.show-original = false;
+        reader.clear-selection();
+        if (root.streaming) {
+            root.following = true;
+        } else if (root.editable) {
+            reading.viewport-y = 0px;
+        }
+    }
+    changed phase-id => { if (!root.menu-open) { root.focus-main(); } }
+    property <int> phase-id: root.streaming ? 1 : root.finished ? 2 : 3;
+
+    // Rust calls this after showing the window for a new text or a failed
+    // Replace.
+    callback focus-text-input();
+    focus-text-input => {
+        root.menu-open = false;
+        root.show-original = false;
+        root.following = false;
+        reading.viewport-y = 0px;
+        editor.set-selection-offsets(0, 0);
+        root.focus-main();
+    }
+
+    function focus-main() {
+        if (root.editable && !root.can-run) {
+            editor.focus();
+        } else {
+            main.focus();
+        }
+    }
+
+    // ── What the user can do ─────────────────────────────────────────────
+    function run(id: string) {
+        root.menu-open = false;
+        root.focus-main();
+        CardBridge.run(id);
+    }
+
+    function press-main() {
+        if (root.streaming) {
+            CardBridge.cancel();
+        } else if (root.finished) {
+            if (CardBridge.is-advice) {
+                root.copy-result();
+            } else {
+                CardBridge.replace();
+            }
+        } else if (root.can-run) {
+            root.run(CardBridge.action-id);
+        }
+    }
+
+    function copy-result() {
+        clipboard.select-all();
+        clipboard.copy();
+        CardBridge.copied();
+    }
+
+    function open-menu() {
+        root.menu-open = true;
+        menu.open();
+    }
+
+    function close-menu() {
+        root.menu-open = false;
+        root.focus-main();
+    }
+
+    forward-focus: scope;
+    scope := FocusScope {
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+
+        // Shortcuts work wherever the keyboard is. `control` is Cmd on macOS.
+        capture-key-pressed(event) => {
+            if (root.menu-open) {
+                return reject;
+            }
+            if (event.text == Key.Tab || event.text == Key.Backtab) {
+                root.with-tab = true;
+                return reject;
+            }
             if (event.text == Key.Escape) {
-                AppBridge.dismiss();
+                if (event.repeat) {
+                    return accept;
+                }
+                if (root.streaming) {
+                    CardBridge.cancel();
+                } else {
+                    CardBridge.close();
+                }
+                return accept;
+            }
+            if (!event.modifiers.control || event.modifiers.alt || event.modifiers.shift) {
+                return reject;
+            }
+            if (event.text == Key.Return) {
+                if (!event.repeat) {
+                    root.press-main();
+                }
+                return accept;
+            }
+            if (event.text == "k") {
+                root.open-menu();
+                return accept;
+            }
+            if (event.text == "r" && !root.streaming && root.can-run) {
+                if (!event.repeat) {
+                    root.run(CardBridge.action-id);
+                }
+                return accept;
+            }
+            if (event.text == "c" && !root.editable) {
+                if (reader.cursor-position-byte-offset != reader.anchor-position-byte-offset) {
+                    reader.copy();
+                    CardBridge.copied();
+                } else if (root.finished) {
+                    root.copy-result();
+                }
                 return accept;
             }
             return reject;
         }
-    }
 
-    // Outer panel — hairline border + subtle inner padding.
-    Rectangle {
-        x: 0; y: 0;
-        width: parent.width;
-        height: parent.height;
-        background: Theme.bg-base;
-        border-width: Theme.border-w;
-        border-color: Theme.border;
-        border-radius: Theme.radius-md;
-
-        // Subtle amber radial glow tracking the primary button row. Sits
-        // BEHIND the content (first child of the outer Rectangle). In Slint
-        // a child's `y` is already in its direct parent's coordinate frame
-        // WITH layout padding folded in — `action-row.y` is the action-row's
-        // actual offset within the VerticalLayout. Since the VerticalLayout
-        // itself sits at (0, 0) inside the outer Rectangle, action-row.y is
-        // already correct in this Rectangle's coordinate space; adding the
-        // VerticalLayout's padding on top would double-count it.
-        Rectangle {
-            x: 0;
-            y: action-row.y - 10px;
-            width: parent.width;
-            height: 80px;
-            background: @radial-gradient(circle, rgba(232,168,69,0.10) 0%, transparent 70%);
+        // Whatever the focused control did not use.
+        key-pressed(event) => {
+            if (event.text == Key.Return && root.finished && !event.repeat) {
+                root.press-main();
+                return accept;
+            }
+            if (event.text == Key.PageDown) {
+                root.scroll-by(reading.height - 24px);
+                return accept;
+            }
+            if (event.text == Key.PageUp) {
+                root.scroll-by(24px - reading.height);
+                return accept;
+            }
+            if (event.text == Key.DownArrow) {
+                root.scroll-by(24px);
+                return accept;
+            }
+            if (event.text == Key.UpArrow) {
+                root.scroll-by(-24px);
+                return accept;
+            }
+            return reject;
         }
 
-        VerticalLayout {
-            padding: Theme.sp-4;
-            spacing: Theme.sp-3;
+        // ── The card ─────────────────────────────────────────────────────
+        card := Rectangle {
+            x: 0;
+            y: 0;
+            width: root.width;
+            // Without transparency the window is filled to its edges.
+            height: CardBridge.see-through ? root.card-height : root.height;
+            background: Theme.window;
+            border-width: Theme.hairline;
+            border-color: Theme.edge;
+            border-radius: CardBridge.see-through ? Theme.radius-card : 0px;
 
-            // ── Header ─────────────────────────────────────────────────
-            HorizontalLayout {
-                height: 24px;
-                spacing: Theme.sp-2;
-                alignment: space-between;
-                // Drag handle (title area)
-                Rectangle {
-                    horizontal-stretch: 1;
-                    drag-touch := TouchArea {
-                        pointer-event(ev) => {
-                            if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
-                                AppBridge.drag-window();
-                            }
-                        }
-                    }
-                    HorizontalLayout {
-                        spacing: Theme.sp-2;
-                        alignment: start;
-                        // "Eyebrow" dash — portfolio .hero-eyebrow pattern.
-                        Rectangle {
-                            width: 20px;
-                            height: 1px;
-                            background: Theme.accent;
-                            y: parent.height / 2;
-                        }
-                        Text {
-                            text: "QUILL";
-                            color: Theme.accent;
-                            font-family: Theme.font-mono;
-                            font-size: Theme.fs-micro;
-                            font-weight: 600;
-                            letter-spacing: 3px;
-                            vertical-alignment: center;
-                        }
-                    }
-                }
-                Rectangle {
-                    width: 22px;
-                    height: 22px;
-                    border-radius: Theme.radius-sm;
-                    background: close-touch.has-hover ? Theme.accent-soft : transparent;
-                    Text {
-                        text: "✕";
-                        color: Theme.text;
-                        font-family: "Segoe UI Symbol";
-                        font-size: Theme.fs-ui;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
-                    close-touch := TouchArea {
-                        clicked => { AppBridge.dismiss(); }
+            // The top row moves the window.
+            TouchArea {
+                y: 0;
+                height: 50px;
+                pointer-event(event) => {
+                    if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
+                        CardBridge.drag();
                     }
                 }
             }
 
-            // ── Input box (free-text + captured selection, editable) ───
-            Rectangle {
-                height: 52px;
-                background: Theme.bg-surface;
-                border-radius: Theme.radius-sm;
-                border-width: Theme.border-w;
-                border-color: text-input.has-focus ? Theme.accent : Theme.border;
-                animate border-color { duration: 120ms; }
+            Plume {
+                x: 15px;
+                y: 18px;
+            }
 
-                text-input := TextInput {
-                    x: Theme.sp-3;
-                    y: Theme.sp-2;
-                    width: parent.width - 2 * Theme.sp-3;
-                    height: parent.height - 2 * Theme.sp-2;
-                    // One-way display binding + explicit write-back on edit.
-                    // The previous `<=>` two-way binding had an init-order
-                    // bug: during the first `show()` of the overlay window,
-                    // Slint would propagate the TextInput's default-empty
-                    // text through the binding and clobber whatever we had
-                    // written to `selected-text` moments earlier. A one-way
-                    // binding can't be clobbered because there is no back
-                    // pressure from the TextInput's default value.
-                    text: AppBridge.selected-text;
-                    edited => {
-                        AppBridge.selected-text = self.text;
+            mode := CardButton {
+                x: 37px;
+                y: 11px;
+                label: CardBridge.action-label;
+                is-name: true;
+                icon: @image-url("icons/chevron-down.svg");
+                description: "Action: " + CardBridge.action-label;
+                expandable: true;
+                expanded: root.menu-open;
+                clicked => {
+                    if (root.menu-open) {
+                        root.close-menu();
+                    } else {
+                        root.open-menu();
                     }
-                    color: Theme.text;
-                    font-family: Theme.font-prose;
-                    font-size: Theme.fs-body;
-                    font-italic: true;
-                    wrap: word-wrap;
+                }
+            }
+
+            Text {
+                x: mode.x + mode.width + 4px;
+                y: 11px;
+                width: max(0px, (original.visible ? original.x : close.x) - self.x - 4px);
+                height: 34px;
+                text: CardBridge.status;
+                color: Theme.text-secondary;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            Timer {
+                running: CardBridge.status != "" && !root.streaming;
+                interval: 2s;
+                triggered => { CardBridge.status-shown(); }
+            }
+
+            original := CardButton {
+                visible: root.finished;
+                x: close.x - self.width - 2px;
+                y: 11px;
+                enabled: root.finished;
+                label: root.show-original ? "Show result" : "Show original";
+                clicked => {
+                    root.show-original = !root.show-original;
+                    reader.clear-selection();
+                    reading.viewport-y = 0px;
+                    root.following = false;
+                }
+            }
+
+            close := CardButton {
+                x: parent.width - self.width - 9px;
+                y: 11px;
+                hint: CardBridge.hints.escape;
+                icon: @image-url("icons/close.svg");
+                description: "Close Quill";
+                clicked => { CardBridge.close(); }
+            }
+
+            notice := Notice {
+                visible: CardBridge.notice.visible;
+                x: 15px;
+                y: 51px;
+                width: parent.width - 30px;
+                height: self.preferred-height;
+            }
+
+            // ── The text ─────────────────────────────────────────────────
+            reading := Flickable {
+                x: 15px;
+                y: 51px + root.notice-height;
+                width: parent.width - 30px;
+                height: root.reading-height;
+                viewport-width: self.width;
+                viewport-height: max(self.height, root.text-height);
+                // Dragging selects text. The wheel still scrolls.
+                interactive: false;
+                flicked => { root.user-scrolled(); }
+
+                editor := TextInput {
+                    visible: root.editable;
+                    enabled: root.editable;
+                    height: reading.viewport-height;
+                    // Two-way: a one-way binding ends with the first edit,
+                    // and the next captured text would never be shown.
+                    text <=> AppBridge.selected-text;
                     single-line: false;
-                    selection-background-color: Theme.accent;
-                    selection-foreground-color: Theme.on-accent;
+                    wrap: word-wrap;
+                    color: Theme.text;
+                    font-size: Theme.size-reading;
+                    selection-background-color: Theme.selection;
+                    selection-foreground-color: Theme.text;
+                    page-height: reading.height;
+                    accessible-label: "Your text";
+                    cursor-position-changed(position) => {
+                        reading.viewport-y = clamp(
+                            reading.viewport-y,
+                            min(0px, -position.y),
+                            min(0px, reading.height - position.y - 24px));
+                    }
                 }
-                // Placeholder — shown only when the field is empty.
-                Text {
-                    visible: AppBridge.selected-text == "";
-                    text: "Type or select text…";
-                    color: Theme.dim;
-                    font-family: Theme.font-prose;
-                    font-size: Theme.fs-body;
-                    font-italic: true;
-                    x: Theme.sp-3;
-                    y: Theme.sp-2;
+
+                reader := TextInput {
+                    changed has-focus => { if (!self.has-focus) { root.with-tab = false; } }
+                    visible: !root.editable;
+                    enabled: !root.editable;
+                    height: reading.viewport-height;
+                    text: root.streaming ? AppBridge.stream-buffer
+                        : root.show-original ? AppBridge.selected-text
+                        : AppBridge.last-result;
+                    read-only: true;
+                    single-line: false;
+                    wrap: word-wrap;
+                    color: Theme.text;
+                    font-size: Theme.size-reading;
+                    selection-background-color: Theme.selection;
+                    selection-foreground-color: Theme.text;
+                    page-height: reading.height;
+                    accessible-label: root.show-original ? "Original" : "Result";
+                    accessible-read-only: true;
                 }
             }
 
-            // ── Action row ─────────────────────────────────────────────
-            action-row := HorizontalLayout {
-                spacing: Theme.sp-2;
+            // The text has no cursor of its own to show.
+            if reader.has-focus && root.with-tab: Rectangle {
+                x: reading.x;
+                y: reading.y;
+                width: reading.width;
+                height: reading.height;
+                FocusRing { }
+            }
+
+            if root.editable && AppBridge.selected-text == "": Text {
+                x: reading.x;
+                y: reading.y;
+                width: reading.width;
+                text: "Nothing is selected. Type or paste a text here.";
+                color: Theme.text-secondary;
+                font-size: Theme.size-reading;
+                wrap: word-wrap;
+            }
+
+            // The whole result, for Copy: `reader` may show the original.
+            clipboard := TextInput {
+                visible: false;
+                width: 0px;
+                height: 0px;
+                read-only: true;
+                text: AppBridge.last-result;
+                accessible-role: none;
+            }
+
+            if root.scroll-range > 0px: Rectangle {
+                property <length> thumb-height: max(24px, reading.height * (reading.height / reading.viewport-height));
+                property <length> room: reading.height - self.thumb-height;
+                x: parent.width - 12px;
+                y: reading.y;
+                width: 10px;
+                height: reading.height;
+                Rectangle {
+                    x: 3px;
+                    y: parent.room * (root.scroll-position / max(1px, root.scroll-range));
+                    width: 4px;
+                    height: parent.thumb-height;
+                    border-radius: 2px;
+                    background: Theme.edge;
+                }
+                TouchArea {
+                    property <length> start;
+                    pointer-event(event) => {
+                        if (event.kind == PointerEventKind.down) {
+                            self.start = root.scroll-position;
+                        }
+                    }
+                    moved => {
+                        root.scroll-by(self.start - root.scroll-position
+                            + (self.mouse-y - self.pressed-y) * (root.scroll-range / max(1px, parent.room)));
+                    }
+                }
+            }
+
+            // ── The bottom row ───────────────────────────────────────────
+            property <length> foot-y: root.card-height - 50px;
+
+            if CardBridge.phase == CardPhase.ready: Text {
+                x: 15px;
+                y: parent.foot-y;
+                width: main.x - self.x - 12px;
+                height: 34px;
+                text: CardBridge.describe(AppBridge.selected-text, CardBridge.app);
+                color: Theme.text-secondary;
+                font-size: Theme.size-hint;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            HorizontalLayout {
+                x: 6px;
+                y: parent.foot-y;
+                height: 34px;
+                spacing: 4px;
                 alignment: start;
-                PrimaryButton {
-                    label: "REWRITE";
-                    clicked => {
-                        AppBridge.active-mode = "rewrite";
-                        AppBridge.execute-mode("rewrite", AppBridge.active-language);
-                    }
+                if root.finished: CardButton {
+                    label: "Try again";
+                    hint: CardBridge.hints.retry;
+                    enabled: root.can-run;
+                    clicked => { root.run(CardBridge.action-id); }
                 }
-                // Pinned translate pills — the "→ XX" form reads as
-                // "translate to XX" next to the REWRITE primary, without
-                // eating horizontal room the way "TRANSLATE → XX" did
-                // (three long pills plus PALETTE over-ran the 460px
-                // overlay width, causing visual text collision).
-                GhostButton {
-                    label: "→ " + AppBridge.pinned-translate-a-label;
-                    clicked => {
-                        AppBridge.active-mode = "translate";
-                        AppBridge.execute-mode("translate", AppBridge.pinned-translate-a-code);
-                    }
+                if root.finished && !CardBridge.is-advice: CardButton {
+                    label: "Copy";
+                    hint: CardBridge.hints.copy;
+                    clicked => { root.copy-result(); }
                 }
-                GhostButton {
-                    label: "→ " + AppBridge.pinned-translate-b-label;
-                    clicked => {
-                        AppBridge.active-mode = "translate";
-                        AppBridge.execute-mode("translate", AppBridge.pinned-translate-b-code);
-                    }
-                }
-                // Palette summon. The palette hotkey is the OS-wide
-                // `hotkey_palette` (Ctrl+Shift+P by default) — no
-                // Ctrl/Cmd+K binding exists. Use GhostButton so the
-                // visual matches the adjacent Translate buttons.
-                GhostButton {
-                    label: "PALETTE";
-                    clicked => { AppBridge.open-palette(); }
+                if CardBridge.phase == CardPhase.error: CardButton {
+                    label: "Open settings";
+                    clicked => { CardBridge.open-workspace("settings"); }
                 }
             }
 
-            // ── Stream result (appears when running) ───────────────────
-            // Keeps the element in the layout (not an `if`) so its opacity
-            // can animate in/out smoothly. We rely ONLY on opacity — the
-            // earlier `visible` + `opacity` pair caused the fade animation
-            // to run while the element was invisible (wasted work) and
-            // briefly clipped the panel on transition.
-            Rectangle {
-                opacity: AppBridge.is-streaming || AppBridge.is-done ? 1.0 : 0.0;
-                animate opacity { duration: 280ms; easing: ease-in-out; }
-                background: Theme.bg-surface;
-                border-radius: Theme.radius-sm;
-                border-width: Theme.border-w;
-                border-color: Theme.border;
-                min-height: 100px;
-                VerticalLayout {
-                    padding: Theme.sp-3;
-                    spacing: Theme.sp-2;
-                    Text {
-                        text: AppBridge.stream-buffer;
-                        color: Theme.text;
-                        font-family: Theme.font-prose;
-                        font-size: Theme.fs-body;
-                        font-italic: true;
-                        wrap: word-wrap;
-                    }
-                    if AppBridge.is-done: HorizontalLayout {
-                        spacing: Theme.sp-2;
-                        alignment: end;
-                        Rectangle {
-                            width: 88px;
-                            height: 28px;
-                            border-radius: Theme.radius-sm;
-                            border-width: Theme.border-w;
-                            border-color: cancel2-touch.has-hover ? Theme.text : Theme.border;
-                            background: transparent;
-                            Text {
-                                text: "CANCEL";
-                                color: cancel2-touch.has-hover ? Theme.text : Theme.muted;
-                                font-family: Theme.font-mono;
-                                font-size: Theme.fs-label;
-                                letter-spacing: 1.2px;
-                                horizontal-alignment: center;
-                                vertical-alignment: center;
-                            }
-                            cancel2-touch := TouchArea {
-                                clicked => { AppBridge.dismiss(); }
-                            }
-                        }
-                        PrimaryButton {
-                            label: "REPLACE";
-                            clicked => { AppBridge.confirm-replace(); }
-                        }
-                    }
-                    if AppBridge.is-streaming: HorizontalLayout {
-                        spacing: Theme.sp-2;
-                        alignment: end;
-                        Rectangle {
-                            width: 88px;
-                            height: 28px;
-                            border-radius: Theme.radius-sm;
-                            border-width: Theme.border-w;
-                            border-color: cancel-touch.has-hover ? Theme.text : Theme.border;
-                            background: transparent;
-                            Text {
-                                text: "CANCEL";
-                                color: cancel-touch.has-hover ? Theme.text : Theme.muted;
-                                font-family: Theme.font-mono;
-                                font-size: Theme.fs-label;
-                                letter-spacing: 1.2px;
-                                horizontal-alignment: center;
-                                vertical-alignment: center;
-                            }
-                            cancel-touch := TouchArea {
-                                clicked => { AppBridge.cancel-stream(); }
-                            }
-                        }
-                    }
+            // One button for every phase, so that it can keep the keyboard.
+            main := CardButton {
+                out property <bool> has-focus: self.focused;
+                x: parent.width - self.width - 15px;
+                y: parent.foot-y;
+                kind: root.streaming ? ButtonKind.outline : ButtonKind.primary;
+                enabled: !root.editable || root.can-run;
+                label: root.main-label;
+                hint: root.streaming ? CardBridge.hints.escape
+                    : editor.has-focus && root.editable ? CardBridge.hints.run
+                    : CardBridge.hints.enter;
+                clicked => { root.press-main(); }
+            }
+        }
+
+        // ── The menu, above everything else ──────────────────────────────
+        TouchArea {
+            visible: root.menu-open;
+            enabled: root.menu-open;
+            clicked => { root.close-menu(); }
+        }
+        menu := ActionMenu {
+            visible: root.menu-open;
+            x: 34px;
+            y: root.menu-top;
+            width: 250px;
+            height: root.menu-height;
+            chosen(id) => {
+                if (root.can-run) {
+                    root.run(id);
+                } else {
+                    // Nothing to work on yet: only remember the choice.
+                    CardBridge.select(id);
+                    root.close-menu();
                 }
             }
-
-            Toast {}
+            workspace => {
+                root.close-menu();
+                CardBridge.open-workspace("write");
+            }
+            closed => { root.close-menu(); }
         }
     }
 }

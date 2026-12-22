@@ -6,16 +6,16 @@ component PillButton inherits Rectangle {
     callback clicked();
     height: 26px;
     min-width: 72px;
-    border-radius: Theme.radius-sm;
-    border-width: Theme.border-w;
-    border-color: touch.has-hover ? Theme.accent : Theme.border;
-    background: touch.has-hover ? Theme.bg-elevated : Theme.bg-surface;
+    border-radius: Theme.radius-control;
+    border-width: Theme.hairline;
+    border-color: touch.has-hover ? Theme.mark : Theme.line;
+    background: touch.has-hover ? Theme.window : Theme.inset;
     animate border-color, background { duration: 120ms; }
     Text {
         text: label;
-        color: touch.has-hover ? Theme.accent : Theme.text;
-        font-family: Theme.font-mono;
-        font-size: Theme.fs-label;
+        color: touch.has-hover ? Theme.mark : Theme.text;
+        font-family: Theme.font;
+        font-size: Theme.size-hint;
         letter-spacing: 1.5px;
         horizontal-alignment: center;
         vertical-alignment: center;
@@ -32,10 +32,10 @@ export component HistoryTab inherits Rectangle {
         // Left: list
         Rectangle {
             width: 280px;
-            background: Theme.bg-elevated;
-            border-radius: Theme.radius-md;
-            border-width: Theme.border-w;
-            border-color: Theme.border;
+            background: Theme.inset;
+            border-radius: Theme.radius-control;
+            border-width: Theme.hairline;
+            border-color: Theme.line;
             VerticalLayout {
                 padding: Theme.sp-2;
                 spacing: Theme.sp-1;
@@ -43,10 +43,10 @@ export component HistoryTab inherits Rectangle {
                     alignment: space-between;
                     Text {
                         text: "HISTORY";
-                        color: Theme.accent;
-                        font-family: Theme.font-mono;
-                        font-size: Theme.fs-label;
-                        font-weight: 600;
+                        color: Theme.mark;
+                        font-family: Theme.font;
+                        font-size: Theme.size-hint;
+                        font-weight: Theme.semibold;
                         letter-spacing: 1.5px;
                     }
                     PillButton {
@@ -58,8 +58,7 @@ export component HistoryTab inherits Rectangle {
                     background: transparent;
                     // Without a Flickable wrapper the list clipped to its
                     // parent rect — long histories had rows disappear off
-                    // the bottom of the panel with no way to scroll. Same
-                    // pattern as palette.slint's results-col.
+                    // the bottom of the panel with no way to scroll.
                     Flickable {
                         vertical-stretch: 1;
                         viewport-height: rows.preferred-height;
@@ -67,8 +66,8 @@ export component HistoryTab inherits Rectangle {
                             spacing: 4px;
                             for entry in AppBridge.history: Rectangle {
                                 height: 48px;
-                                border-radius: Theme.radius-sm;
-                                background: entry-touch.has-hover ? Theme.bg-surface : transparent;
+                                border-radius: Theme.radius-control;
+                                background: entry-touch.has-hover ? Theme.window : transparent;
                                 VerticalLayout {
                                     padding-left: 8px;
                                     padding-right: 8px;
@@ -79,29 +78,28 @@ export component HistoryTab inherits Rectangle {
                                         spacing: 4px;
                                         Text {
                                             text: entry.favorited ? "★" : "☆";
-                                            color: entry.favorited ? Theme.accent : Theme.muted;
-                                            font-size: 13px;
-                                            font-family: "Segoe UI Symbol";
+                                            color: entry.favorited ? Theme.mark : Theme.text-secondary;
+                                            font-size: Theme.size-control;
                                         }
                                         Text {
                                             text: entry.mode;
-                                            color: Theme.accent;
-                                            font-family: Theme.font-mono;
-                                            font-size: Theme.fs-micro;
+                                            color: Theme.mark;
+                                            font-family: Theme.font;
+                                            font-size: Theme.size-hint;
                                             letter-spacing: 1px;
                                         }
                                         Text {
                                             text: entry.timestamp;
-                                            color: Theme.muted;
-                                            font-family: Theme.font-mono;
-                                            font-size: Theme.fs-micro;
+                                            color: Theme.text-secondary;
+                                            font-family: Theme.font;
+                                            font-size: Theme.size-hint;
                                         }
                                     }
                                     Text {
                                         text: entry.output;
                                         color: Theme.text;
-                                        font-family: Theme.font-mono;
-                                        font-size: Theme.fs-micro;
+                                        font-family: Theme.font;
+                                        font-size: Theme.size-hint;
                                         overflow: elide;
                                     }
                                 }
@@ -117,19 +115,18 @@ export component HistoryTab inherits Rectangle {
 
         // Right: detail + export button
         Rectangle {
-            background: Theme.bg-elevated;
-            border-radius: Theme.radius-md;
-            border-width: Theme.border-w;
-            border-color: Theme.border;
+            background: Theme.inset;
+            border-radius: Theme.radius-control;
+            border-width: Theme.hairline;
+            border-color: Theme.line;
             VerticalLayout {
                 padding: Theme.sp-3;
                 spacing: Theme.sp-2;
                 Text {
                     text: "Click ★/☆ to toggle favorite. Detail view + search land in a later plan.";
-                    color: Theme.muted;
-                    font-family: Theme.font-prose;
-                    font-italic: true;
-                    font-size: Theme.fs-ui;
+                    color: Theme.text-secondary;
+                    font-family: Theme.font;
+                    font-size: Theme.size-control;
                     wrap: word-wrap;
                 }
                 HorizontalLayout {

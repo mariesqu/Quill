@@ -2,10 +2,10 @@ import { Theme }     from "../theme.slint";
 import { AppBridge } from "../app_bridge.slint";
 
 component SectionHeader inherits Text {
-    color: Theme.accent;
-    font-family: Theme.font-mono;
-    font-size: Theme.fs-label;
-    font-weight: 600;
+    color: Theme.mark;
+    font-family: Theme.font;
+    font-size: Theme.size-hint;
+    font-weight: Theme.semibold;
     letter-spacing: 1.5px;
 }
 
@@ -15,15 +15,15 @@ component AmberButton inherits Rectangle {
     callback clicked();
     width: w;
     height: 26px;
-    border-radius: Theme.radius-sm;
-    background: touch.has-hover ? Theme.accent : Theme.accent-dim;
+    border-radius: Theme.radius-control;
+    background: touch.has-hover ? Theme.amber-hover : Theme.amber;
     animate background { duration: 120ms; }
     Text {
         text: label;
-        color: Theme.on-accent;
-        font-family: Theme.font-mono;
-        font-size: Theme.fs-label;
-        font-weight: 600;
+        color: Theme.on-amber;
+        font-family: Theme.font;
+        font-size: Theme.size-hint;
+        font-weight: Theme.semibold;
         letter-spacing: 1.5px;
         horizontal-alignment: center;
         vertical-alignment: center;
@@ -39,10 +39,10 @@ export component TutorTab inherits Rectangle {
 
         // Explanation pane
         Rectangle {
-            background: Theme.bg-elevated;
-            border-radius: Theme.radius-md;
-            border-width: Theme.border-w;
-            border-color: Theme.border;
+            background: Theme.inset;
+            border-radius: Theme.radius-control;
+            border-width: Theme.hairline;
+            border-color: Theme.line;
             min-height: 160px;
             VerticalLayout {
                 padding: Theme.sp-3;
@@ -52,10 +52,9 @@ export component TutorTab inherits Rectangle {
                     text: AppBridge.last-tutor-explanation == ""
                         ? "No explanation yet. Trigger one with the button below after a recent edit."
                         : AppBridge.last-tutor-explanation;
-                    color: AppBridge.last-tutor-explanation == "" ? Theme.muted : Theme.text;
-                    font-family: Theme.font-prose;
-                    font-italic: AppBridge.last-tutor-explanation == "";
-                    font-size: Theme.fs-body;
+                    color: AppBridge.last-tutor-explanation == "" ? Theme.text-secondary : Theme.text;
+                    font-family: Theme.font;
+                    font-size: Theme.size-reading;
                     wrap: word-wrap;
                 }
                 AmberButton {
@@ -74,10 +73,10 @@ export component TutorTab inherits Rectangle {
 
         // Lesson pane
         Rectangle {
-            background: Theme.bg-elevated;
-            border-radius: Theme.radius-md;
-            border-width: Theme.border-w;
-            border-color: Theme.border;
+            background: Theme.inset;
+            border-radius: Theme.radius-control;
+            border-width: Theme.hairline;
+            border-color: Theme.line;
             min-height: 160px;
             VerticalLayout {
                 padding: Theme.sp-3;
@@ -87,10 +86,9 @@ export component TutorTab inherits Rectangle {
                     text: AppBridge.last-tutor-lesson == ""
                         ? "Generate a daily or weekly lesson from your recent edits."
                         : AppBridge.last-tutor-lesson;
-                    color: AppBridge.last-tutor-lesson == "" ? Theme.muted : Theme.text;
-                    font-family: Theme.font-prose;
-                    font-italic: AppBridge.last-tutor-lesson == "";
-                    font-size: Theme.fs-body;
+                    color: AppBridge.last-tutor-lesson == "" ? Theme.text-secondary : Theme.text;
+                    font-family: Theme.font;
+                    font-size: Theme.size-reading;
                     wrap: word-wrap;
                 }
                 HorizontalLayout {

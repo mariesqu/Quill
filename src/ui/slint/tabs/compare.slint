@@ -15,28 +15,28 @@ export component CompareTab inherits Rectangle {
         HorizontalLayout {
             spacing: Theme.sp-3;
             Rectangle {
-                background: Theme.bg-elevated;
-                border-radius: Theme.radius-md;
-                border-width: Theme.border-w;
-                border-color: Theme.border;
+                background: Theme.inset;
+                border-radius: Theme.radius-control;
+                border-width: Theme.hairline;
+                border-color: Theme.line;
                 height: 36px;
                 HorizontalLayout {
                     padding: Theme.sp-2;
                     spacing: Theme.sp-1;
                     Text {
                         text: "A";
-                        color: Theme.accent;
-                        font-family: Theme.font-mono;
-                        font-size: Theme.fs-label;
-                        font-weight: 600;
+                        color: Theme.mark;
+                        font-family: Theme.font;
+                        font-size: Theme.size-hint;
+                        font-weight: Theme.semibold;
                         letter-spacing: 1.5px;
                         vertical-alignment: center;
                     }
                     mode-a := TextInput {
                         text: AppBridge.compare-mode-a;
                         color: Theme.text;
-                        font-family: Theme.font-mono;
-                        font-size: Theme.fs-ui;
+                        font-family: Theme.font;
+                        font-size: Theme.size-control;
                         horizontal-alignment: left;
                         vertical-alignment: center;
                         edited => { AppBridge.compare-mode-a = self.text; }
@@ -44,28 +44,28 @@ export component CompareTab inherits Rectangle {
                 }
             }
             Rectangle {
-                background: Theme.bg-elevated;
-                border-radius: Theme.radius-md;
-                border-width: Theme.border-w;
-                border-color: Theme.border;
+                background: Theme.inset;
+                border-radius: Theme.radius-control;
+                border-width: Theme.hairline;
+                border-color: Theme.line;
                 height: 36px;
                 HorizontalLayout {
                     padding: Theme.sp-2;
                     spacing: Theme.sp-1;
                     Text {
                         text: "B";
-                        color: Theme.accent;
-                        font-family: Theme.font-mono;
-                        font-size: Theme.fs-label;
-                        font-weight: 600;
+                        color: Theme.mark;
+                        font-family: Theme.font;
+                        font-size: Theme.size-hint;
+                        font-weight: Theme.semibold;
                         letter-spacing: 1.5px;
                         vertical-alignment: center;
                     }
                     mode-b := TextInput {
                         text: AppBridge.compare-mode-b;
                         color: Theme.text;
-                        font-family: Theme.font-mono;
-                        font-size: Theme.fs-ui;
+                        font-family: Theme.font;
+                        font-size: Theme.size-control;
                         horizontal-alignment: left;
                         vertical-alignment: center;
                         edited => { AppBridge.compare-mode-b = self.text; }
@@ -75,15 +75,15 @@ export component CompareTab inherits Rectangle {
             Rectangle {
                 width: 96px;
                 height: 36px;
-                border-radius: Theme.radius-sm;
-                background: run-touch.has-hover ? Theme.accent : Theme.accent-dim;
+                border-radius: Theme.radius-control;
+                background: run-touch.has-hover ? Theme.amber-hover : Theme.amber;
                 animate background { duration: 120ms; }
                 Text {
                     text: "COMPARE";
-                    color: Theme.on-accent;
-                    font-family: Theme.font-mono;
-                    font-size: Theme.fs-label;
-                    font-weight: 600;
+                    color: Theme.on-amber;
+                    font-family: Theme.font;
+                    font-size: Theme.size-hint;
+                    font-weight: Theme.semibold;
                     letter-spacing: 1.5px;
                     horizontal-alignment: center;
                     vertical-alignment: center;
@@ -98,55 +98,53 @@ export component CompareTab inherits Rectangle {
         HorizontalLayout {
             spacing: Theme.sp-3;
             Rectangle {
-                background: Theme.bg-elevated;
-                border-radius: Theme.radius-md;
-                border-width: Theme.border-w;
-                border-color: Theme.border;
+                background: Theme.inset;
+                border-radius: Theme.radius-control;
+                border-width: Theme.hairline;
+                border-color: Theme.line;
                 min-height: 220px;
                 VerticalLayout {
                     padding: Theme.sp-3;
                     spacing: Theme.sp-1;
                     Text {
                         text: "RESULT A";
-                        color: Theme.accent;
-                        font-family: Theme.font-mono;
-                        font-size: Theme.fs-label;
-                        font-weight: 600;
+                        color: Theme.mark;
+                        font-family: Theme.font;
+                        font-size: Theme.size-hint;
+                        font-weight: Theme.semibold;
                         letter-spacing: 1.5px;
                     }
                     Text {
                         text: AppBridge.compare-result-a;
                         color: Theme.text;
-                        font-family: Theme.font-prose;
-                        font-italic: true;
-                        font-size: Theme.fs-body;
+                        font-family: Theme.font;
+                        font-size: Theme.size-reading;
                         wrap: word-wrap;
                     }
                 }
             }
             Rectangle {
-                background: Theme.bg-elevated;
-                border-radius: Theme.radius-md;
-                border-width: Theme.border-w;
-                border-color: Theme.border;
+                background: Theme.inset;
+                border-radius: Theme.radius-control;
+                border-width: Theme.hairline;
+                border-color: Theme.line;
                 min-height: 220px;
                 VerticalLayout {
                     padding: Theme.sp-3;
                     spacing: Theme.sp-1;
                     Text {
                         text: "RESULT B";
-                        color: Theme.accent;
-                        font-family: Theme.font-mono;
-                        font-size: Theme.fs-label;
-                        font-weight: 600;
+                        color: Theme.mark;
+                        font-family: Theme.font;
+                        font-size: Theme.size-hint;
+                        font-weight: Theme.semibold;
                         letter-spacing: 1.5px;
                     }
                     Text {
                         text: AppBridge.compare-result-b;
                         color: Theme.text;
-                        font-family: Theme.font-prose;
-                        font-italic: true;
-                        font-size: Theme.fs-body;
+                        font-family: Theme.font;
+                        font-size: Theme.size-reading;
                         wrap: word-wrap;
                     }
                 }

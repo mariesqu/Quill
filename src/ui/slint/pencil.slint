@@ -24,7 +24,7 @@ export component PencilWindow inherits Window {
         }
         // Amber halo on hover — matches the overlay radial glow.
         background: touch.has-hover ? rgba(232, 168, 69, 0.22) : transparent;
-        border-radius: Theme.radius-md;
+        border-radius: Theme.radius-control;
         animate background { duration: 120ms; }
         Plume { width: 24px; height: 24px; }
         touch := TouchArea {

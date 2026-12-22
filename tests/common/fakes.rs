@@ -54,9 +54,15 @@ impl TextCapture for FakeCapture {
 #[derive(Default)]
 pub struct FakeReplace {
     pub pasted: Mutex<Vec<String>>,
+    /// Makes every paste fail with this message.
+    pub failure: Mutex<Option<String>>,
 }
 
 impl FakeReplace {
+    pub fn fail_with(&self, message: &str) {
+        *self.failure.lock().unwrap() = Some(message.into());
+    }
+
     pub fn last(&self) -> Option<String> {
         self.pasted.lock().unwrap().last().cloned()
     }
@@ -65,6 +71,9 @@ impl FakeReplace {
 #[async_trait]
 impl TextReplace for FakeReplace {
     async fn paste(&self, text: &str) -> anyhow::Result<()> {
+        if let Some(message) = &*self.failure.lock().unwrap() {
+            anyhow::bail!("{message}");
+        }
         self.pasted.lock().unwrap().push(text.to_string());
         Ok(())
     }

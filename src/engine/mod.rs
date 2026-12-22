@@ -383,8 +383,18 @@ impl Engine {
                     }
                     tokio::time::sleep(std::time::Duration::from_millis(60)).await;
                     if let Err(e) = self.replace().paste(&text).await {
-                        self.emit(crate::state::UiEvent::Error {
-                            message: format!("Paste failed: {e}"),
+                        // Under the lock, so that a new capture either comes
+                        // first and is seen here, or is shown after this.
+                        let s = self.state().lock().unwrap();
+                        self.emit(if s.is_done && s.last_result == text {
+                            crate::state::UiEvent::ReplaceFailed {
+                                result: text,
+                                message: e.to_string(),
+                            }
+                        } else {
+                            crate::state::UiEvent::Error {
+                                message: format!("Your text was not replaced: {e}"),
+                            }
                         });
                     }
                 }

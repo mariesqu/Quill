@@ -5,19 +5,19 @@ component SettingField inherits Rectangle {
     in property <string> label;
     in-out property <string> value;
     in property <bool> is-password;
-    height: 48px;
-    background: Theme.bg-elevated;
-    border-radius: Theme.radius-md;
-    border-width: Theme.border-w;
-    border-color: Theme.border;
+    height: 58px;
+    background: Theme.inset;
+    border-radius: Theme.radius-control;
+    border-width: Theme.hairline;
+    border-color: Theme.line;
     VerticalLayout {
         padding: Theme.sp-2;
         spacing: 2px;
         Text {
             text: label;
-            color: Theme.muted;
-            font-family: Theme.font-mono;
-            font-size: Theme.fs-micro;
+            color: Theme.text-secondary;
+            font-family: Theme.font;
+            font-size: Theme.size-hint;
             letter-spacing: 1px;
         }
         // Explicit display + edited pattern, consistent with overlay.slint.
@@ -32,8 +32,8 @@ component SettingField inherits Rectangle {
                 value = self.text;
             }
             color: Theme.text;
-            font-family: Theme.font-mono;
-            font-size: Theme.fs-ui;
+            font-family: Theme.font;
+            font-size: Theme.size-control;
             horizontal-alignment: left;
             // Mask API keys and other secrets — InputType.password replaces
             // each glyph with the platform's default masking character.
@@ -72,23 +72,19 @@ export component SettingsTab inherits Rectangle {
             label: "HOTKEY (e.g. Ctrl+Shift+Space)";
             value <=> AppBridge.settings-hotkey;
         }
-        SettingField {
-            label: "PALETTE HOTKEY (e.g. Ctrl+Shift+P)";
-            value <=> AppBridge.settings-palette-hotkey;
-        }
 
         Rectangle {
             width: 112px;
             height: 30px;
-            border-radius: Theme.radius-sm;
-            background: save-touch.has-hover ? Theme.accent : Theme.accent-dim;
+            border-radius: Theme.radius-control;
+            background: save-touch.has-hover ? Theme.amber-hover : Theme.amber;
             animate background { duration: 120ms; }
             Text {
                 text: "SAVE";
-                color: Theme.on-accent;
-                font-family: Theme.font-mono;
-                font-size: Theme.fs-label;
-                font-weight: 600;
+                color: Theme.on-amber;
+                font-family: Theme.font;
+                font-size: Theme.size-hint;
+                font-weight: Theme.semibold;
                 letter-spacing: 1.5px;
                 horizontal-alignment: center;
                 vertical-alignment: center;
@@ -100,10 +96,9 @@ export component SettingsTab inherits Rectangle {
 
         Text {
             text: "Edit ~/.quill/config/user.yaml directly for persona, custom modes, and advanced options.";
-            color: Theme.muted;
-            font-family: Theme.font-prose;
-            font-italic: true;
-            font-size: Theme.fs-ui;
+            color: Theme.text-secondary;
+            font-family: Theme.font;
+            font-size: Theme.size-control;
         }
     }
 }

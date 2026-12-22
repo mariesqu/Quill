@@ -359,6 +359,82 @@ async fn confirm_replace_pastes_last_result() {
     assert_eq!(h.replace.last().as_deref(), Some("Hola mundo"));
 }
 
+/// The palette window is gone, but the setting is still in many user.yaml files.
+#[test]
+fn a_config_with_the_old_palette_hotkey_still_loads() {
+    for value in ["\"Ctrl+Shift+P\"", "\"\"", "null", "not-a-hotkey"] {
+        let yaml = format!("hotkey: Ctrl+Alt+Q\nhotkey_palette: {value}\nlanguage: fr\n");
+        let config: Config = serde_yaml::from_str(&yaml).unwrap();
+        assert_eq!(config.hotkey.as_deref(), Some("Ctrl+Alt+Q"), "{value}");
+        assert_eq!(config.language, "fr", "{value}");
+    }
+}
+
+/// A finished "Hola mundo" whose Replace is going to fail.
+async fn harness_with_failing_replace() -> Harness {
+    let mut h = build_harness(
+        Arc::new(FakeCapture::with_text("Hello")),
+        Arc::new(FakeContext::default()),
+        Arc::new(FakeProvider::with_chunks(vec!["Hola mundo"])),
+    );
+    call_handle_hotkey(h.engine.clone()).await;
+    h.engine
+        .execute_mode("rewrite".into(), "auto".into(), None)
+        .await;
+    let _ = drain_events(&mut h.rx).await;
+    h.replace.fail_with("the app you were using has quit");
+    h
+}
+
+#[tokio::test]
+async fn failed_replace_returns_the_result_with_the_reason() {
+    let mut h = harness_with_failing_replace().await;
+
+    h.engine.handle_command(UiCommand::ConfirmReplace).await;
+
+    let events = drain_events(&mut h.rx).await;
+    assert!(
+        matches!(
+            &events[..],
+            [
+                UiEvent::DismissOverlay,
+                UiEvent::ReplaceFailed { result, message },
+            ] if result == "Hola mundo" && message == "the app you were using has quit"
+        ),
+        "{events:?}"
+    );
+
+    // The result is still there, so a second Replace can succeed.
+    *h.replace.failure.lock().unwrap() = None;
+    h.engine.handle_command(UiCommand::ConfirmReplace).await;
+    assert_eq!(h.replace.last().as_deref(), Some("Hola mundo"));
+}
+
+#[tokio::test]
+async fn failed_replace_does_not_bring_an_old_result_into_a_new_capture() {
+    let mut h = harness_with_failing_replace().await;
+    let replacing = {
+        let engine = h.engine.clone();
+        tokio::spawn(async move { engine.handle_command(UiCommand::ConfirmReplace).await })
+    };
+    settle().await; // the card is hidden, the paste not yet tried
+    call_handle_hotkey(h.engine.clone()).await;
+    replacing.await.unwrap();
+
+    let events = drain_events(&mut h.rx).await;
+    assert!(
+        matches!(
+            &events[..],
+            [
+                UiEvent::DismissOverlay,
+                UiEvent::ShowOverlay { .. },
+                UiEvent::Error { message },
+            ] if message == "Your text was not replaced: the app you were using has quit"
+        ),
+        "{events:?}"
+    );
+}
+
 // ── Cancellation and supersession ─────────────────────────────────────────
 
 /// Await something the engine must do. The timeout only bounds a failure.

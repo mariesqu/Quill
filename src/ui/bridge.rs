@@ -1,50 +1,44 @@
 //! Rust ↔ Slint bridge — event pump and command forwarder.
 //!
 //! ## Per-window globals
-//! Slint globals (`AppBridge`) are allocated PER WINDOW, not shared across
-//! the app. `WorkspaceWindow::new()`, `OverlayWindow::new()`, and every
-//! other window construct their own independent `SharedGlobals` instance —
-//! see `i-slint-compiler/generator/rust.rs:1645`. That means every state
-//! write must hit EVERY `AppBridge` instance (the event pump does this via
-//! `apply_to_all`; only streamed text skips the palette, which never shows
-//! it), and every callback must be registered on the windows that can fire
-//! it (the command forwarder does this via `install_on_*`).
+//! Slint globals (`AppBridge`, `CardBridge`) are allocated PER WINDOW, not
+//! shared across the app: every window constructs its own independent
+//! `SharedGlobals` instance — see `i-slint-compiler/generator/rust.rs:1645`.
+//! So every state write must hit EVERY `AppBridge` instance (the event pump
+//! does this via `apply_to_all`), and every callback must be registered on
+//! the windows that can fire it (`install_on_*`).
 //!
-//! ## Three-tier window model
-//! - **Overlay** (Tier 1): ephemeral, hotkey-summoned, near-caret.
-//! - **Palette** (Tier 2): transient command palette. Has its own
-//!   `PaletteBridge` for search + item list (wired in `palette_window.rs`)
-//!   but ALSO has its own `AppBridge` instance — the footer reads
-//!   `AppBridge.selected-text` so we must mirror state into it too.
-//! - **Workspace** (Tier 3): persistent tabbed window — Write, History,
-//!   Tutor, Compare, Settings.
-//!
-//! All three windows share the same `AppBridge` contract; `apply_to_all`
-//! mirrors state writes into every window so the palette's footer is
-//! current whenever it's summoned.
+//! ## Windows
+//! - **Overlay**: the floating card, summoned by the hotkey next to the
+//!   selected text. What it shows is decided in `card`; `Overlay` copies that
+//!   to the `CardBridge` after every change.
+//! - **Workspace**: persistent tabbed window — Write, History, Tutor,
+//!   Compare, Settings.
 
 use std::sync::{Arc, Mutex};
 
 use slint::{ComponentHandle, Model};
 use tokio::sync::mpsc;
 
+use crate::platform::traits::ScreenRect;
 use crate::platform::{screen, window as native_window};
 use crate::state::{AppState, UiCommand, UiEvent};
+use crate::ui::card::{self, Card, Phase, Placement};
 use crate::ui::event_pump::{self, Work};
-use crate::ui::{AppBridge, OverlayWindow, PaletteWindow, WorkspaceWindow};
+use crate::ui::{AppBridge, CardBridge, OverlayWindow, WorkspaceWindow};
 
 // ── Seed ──────────────────────────────────────────────────────────────────────
 
 /// Seed every window's `AppBridge` with the engine's modes/chains/settings.
-/// Called once at startup before any window is shown.
+/// Called once at startup before any window is shown. Returns the state of the
+/// floating card for the other two functions here.
 pub fn seed_bridge(
     workspace: &WorkspaceWindow,
     overlay: &OverlayWindow,
-    palette: &PaletteWindow,
     config: &crate::core::config::Config,
     modes: &std::collections::HashMap<String, crate::core::modes::ModeConfig>,
     chains: &std::collections::HashMap<String, crate::core::modes::ChainConfig>,
-) {
+) -> SharedCard {
     use crate::core::modes::{chains_list, modes_list};
 
     // Build the model vectors FRESH for each window. Slint's VecModel::from
@@ -78,8 +72,6 @@ pub fn seed_bridge(
         bridge.set_settings_api_key(config.api_key.clone().unwrap_or_default().into());
         bridge.set_settings_model(config.model.clone().into());
         bridge.set_settings_hotkey(config.hotkey.clone().unwrap_or_default().into());
-        bridge
-            .set_settings_palette_hotkey(config.hotkey_palette.clone().unwrap_or_default().into());
 
         bridge.set_persona_enabled(config.persona.enabled);
         bridge.set_persona_tone(config.persona.tone.clone().into());
@@ -89,94 +81,143 @@ pub fn seed_bridge(
         // Seed active-language from the saved config so the picker and
         // every bridge mirror in sync from boot.
         bridge.set_active_language(config.language.clone().into());
-
-        let a_code = config.ui.overlay.pinned_translate.a.clone();
-        let b_code = config.ui.overlay.pinned_translate.b.clone();
-        let a_label = lang_label(&a_code);
-        let b_label = lang_label(&b_code);
-        bridge.set_pinned_translate_a_code(a_code.into());
-        bridge.set_pinned_translate_a_label(a_label.into());
-        bridge.set_pinned_translate_b_code(b_code.into());
-        bridge.set_pinned_translate_b_label(b_label.into());
     };
 
     seed_one(&workspace.global::<AppBridge>());
     seed_one(&overlay.global::<AppBridge>());
-    seed_one(&palette.global::<AppBridge>());
+
+    let hints = card::key_hints(cfg!(target_os = "macos"));
+    let bridge = overlay.global::<CardBridge>();
+    bridge.set_hints(crate::ui::KeyHints {
+        enter: hints.enter.into(),
+        run: hints.run.into(),
+        escape: hints.escape.into(),
+        copy: hints.copy.into(),
+        retry: hints.retry.into(),
+    });
+    bridge.on_describe(|text, app| card::describe(&text, &app).into());
+    let card = Card::new(
+        modes,
+        chains,
+        &config.ui.overlay.pinned_translate,
+        &config.language,
+    );
+    show_actions(overlay, &card);
+    show_card(overlay, &card);
+    Arc::new(Mutex::new(card))
 }
 
-/// Derive a short uppercase label for a language code. "auto" → "Auto"
-/// stays cased for the dropdown, everything else (en/fr/es/de/ja/pt/zh
-/// and any locale the user sets) uppercases. Keeps the overlay's quick-
-/// action buttons tight even for multi-letter codes like "zh-hans".
-fn lang_label(code: &str) -> String {
-    if code == "auto" {
-        return "Auto".into();
+// ── The card ──────────────────────────────────────────────────────────────────
+
+/// Only used on the UI thread. The mutex lets the event pump carry it there.
+pub type SharedCard = Arc<Mutex<Card>>;
+
+fn show_actions(overlay: &OverlayWindow, card: &Card) {
+    let first_chain = card.actions.iter().position(|a| a.is_chain);
+    let actions: Vec<crate::ui::CardAction> = card
+        .actions
+        .iter()
+        .enumerate()
+        .map(|(row, action)| crate::ui::CardAction {
+            id: action.key.as_str().into(),
+            label: action.label.as_str().into(),
+            starts_group: Some(row) == first_chain,
+        })
+        .collect();
+    let model = slint::ModelRc::new(slint::VecModel::from(actions));
+    overlay.global::<CardBridge>().set_actions(model);
+}
+
+/// Copy the state of the card to its window. Setting a property to the value
+/// it has costs nothing.
+fn show_card(overlay: &OverlayWindow, card: &Card) {
+    let b = overlay.global::<CardBridge>();
+    b.set_phase(match card.phase {
+        Phase::Ready => crate::ui::CardPhase::Ready,
+        Phase::Streaming => crate::ui::CardPhase::Streaming,
+        Phase::Finished => crate::ui::CardPhase::Finished,
+        Phase::Error => crate::ui::CardPhase::Error,
+    });
+    b.set_action_id(card.action.0.as_str().into());
+    b.set_action_label(card.action.1.as_str().into());
+    b.set_action_row(card.action_row().map_or(-1, |row| row as i32));
+    b.set_is_advice(card.is_advice());
+    b.set_status(card.status.as_str().into());
+    b.set_app(card.app.as_str().into());
+    b.set_notice(match &card.notice {
+        Some(notice) => crate::ui::CardNotice {
+            visible: true,
+            kind: toast_kind(notice.kind),
+            title: notice.title.as_str().into(),
+            detail: notice.detail.as_str().into(),
+            fades: notice.fades(),
+        },
+        None => crate::ui::CardNotice::default(),
+    });
+    b.set_max_height(card.place.max_height());
+}
+
+fn toast_kind(kind: crate::state::ToastKind) -> crate::ui::ToastKind {
+    use crate::state::ToastKind::*;
+    match kind {
+        Info => crate::ui::ToastKind::Info,
+        Success => crate::ui::ToastKind::Success,
+        Warning => crate::ui::ToastKind::Warning,
+        Error => crate::ui::ToastKind::Error,
     }
-    code.to_uppercase()
 }
 
-/// Overlay dimensions used for screen-edge clamping. Match the `width` /
-/// `height` set in overlay.slint (the overlay grows taller when a result
-/// streams in — we clamp against the expanded height). In LOGICAL Slint
-/// pixels — multiply by the window's scale factor before clamping against
-/// physical-pixel monitor rectangles.
-const OVERLAY_WIDTH_LOGICAL: i32 = 460;
-const OVERLAY_HEIGHT_EXPANDED_LOGICAL: i32 = 380;
-/// Gap between the caret/element rect and the overlay's top edge.
-const OVERLAY_ANCHOR_GAP: i32 = 8;
-
-/// Position the overlay near the user's caret (below-right of the focused
-/// element's bounding rect) and clamp to the containing monitor's work
-/// area. If no anchor is available, center the overlay on the monitor
-/// under the foreground window (fallback to primary).
-///
-/// Multi-monitor + DPI-aware: `platform::screen` resolves the monitor's work
-/// area in physical pixels, and we scale the overlay's logical dimensions by
-/// `window().scale_factor()` so the clamp holds on non-100% DPI displays.
-///
-/// Safe to call before `show()` — winit honors `set_position` on unshown
-/// windows, and the native window materializes at the given coordinates.
-fn position_overlay(overlay: &OverlayWindow, anchor: Option<crate::platform::traits::ScreenRect>) {
-    let scale = overlay.window().scale_factor().max(0.1);
-    let overlay_w_phys = (OVERLAY_WIDTH_LOGICAL as f32 * scale).round() as i32;
-    let overlay_h_phys = (OVERLAY_HEIGHT_EXPANDED_LOGICAL as f32 * scale).round() as i32;
-
+/// Decide where the card for a new text goes: next to `anchor`, or in the
+/// middle of the screen the user is working on.
+fn choose_place(overlay: &OverlayWindow, card: &mut Card, anchor: Option<ScreenRect>) {
     let work = match anchor {
-        Some(r) => screen::work_area_for_rect(r),
+        Some(rect) => screen::work_area_for_rect(rect),
         None => screen::work_area_for_foreground(),
     };
-    // Without a known work area any coordinate would be a guess — leave the
-    // placement to the window system.
-    let Some(work) = work else {
-        return;
-    };
+    let scale = screen::units_per_logical_pixel(overlay.window().scale_factor());
+    card.place = Placement::new(anchor, work, scale);
+}
 
-    let (x, y) = match anchor {
-        Some(r) => {
-            // Prefer below the element. If that overflows the bottom of
-            // the work area, flip above. Left-align with the element so
-            // longer overlays don't obscure the left edge of the text.
-            let below_y = r.bottom + OVERLAY_ANCHOR_GAP;
-            let y = if below_y + overlay_h_phys > work.bottom {
-                (r.top - overlay_h_phys - OVERLAY_ANCHOR_GAP).max(work.top)
-            } else {
-                below_y
-            };
-            let x_min = work.left;
-            let x_max = (work.right - overlay_w_phys).max(work.left);
-            let x = r.left.clamp(x_min, x_max);
-            (x, y)
-        }
-        None => {
-            // Center within the work area.
-            let x = work.left + ((work.right - work.left) - overlay_w_phys) / 2;
-            let y = work.top + ((work.bottom - work.top) - overlay_h_phys) / 2;
-            (x.max(work.left), y.max(work.top))
-        }
+/// Move the window to where it belongs at its current height. Works before
+/// `show()` too, so that the window appears in the right spot at once.
+fn place_card(overlay: &OverlayWindow, card: &Card) {
+    let (width, height) = (overlay.get_card_width(), overlay.get_card_height());
+    let window_height = overlay.get_window_height();
+    let place = &card.place;
+    let to = if place.is_moved() {
+        let at = overlay.window().position();
+        let (right, bottom) = (at.x + 1, at.y + 1);
+        screen::work_area_for_rect(ScreenRect {
+            left: at.x,
+            top: at.y,
+            right,
+            bottom,
+        })
+        .and_then(|work| place.pushed_into(work, (at.x, at.y), width, window_height))
+    } else {
+        // Without a known work area any position would be a guess, so the
+        // window system chooses.
+        place.position(width, height, window_height)
     };
+    if let Some((x, y)) = to {
+        crate::ui::overlay_window::set_position(overlay, x, y);
+    }
+}
 
-    crate::ui::overlay_window::set_position(overlay, x, y);
+/// Show the window and give it the keyboard. Returns whether that worked.
+fn open_card(overlay: &OverlayWindow, card: &Card) -> bool {
+    place_card(overlay, card);
+    if let Err(err) = overlay.show() {
+        // Swallowing this silently made the "why did the hotkey do nothing?"
+        // class of bugs invisible.
+        tracing::warn!("overlay.show() failed: {err}");
+        return false;
+    }
+    crate::ui::overlay_window::reapply_visual_treatment(overlay);
+    crate::ui::overlay_window::focus_text_input(overlay);
+    // Closing the menu, for one, may have changed the height.
+    place_card(overlay, card);
+    true
 }
 
 // ── Event pump ────────────────────────────────────────────────────────────────
@@ -184,24 +225,20 @@ fn position_overlay(overlay: &OverlayWindow, anchor: Option<crate::platform::tra
 /// Spawn a tokio task that drains `rx` and mirrors each `UiEvent` into
 /// every window's `AppBridge` via `slint::invoke_from_event_loop`. Streamed
 /// text is merged to one update per frame; see `event_pump`.
-///
-/// `_state` is unused: the pump collects the streamed text itself.
 pub fn spawn_event_pump(
     workspace: &WorkspaceWindow,
     overlay: &OverlayWindow,
-    palette: &PaletteWindow,
-    _state: Arc<Mutex<AppState>>,
+    card: SharedCard,
     rx: mpsc::UnboundedReceiver<UiEvent>,
     rt: &tokio::runtime::Handle,
 ) {
     let weak_workspace = workspace.as_weak();
     let weak_overlay = overlay.as_weak();
-    let weak_palette = palette.as_weak();
     rt.spawn(async move {
         event_pump::run(rx, |work| {
             let weak_workspace = weak_workspace.clone();
             let weak_overlay = weak_overlay.clone();
-            let weak_palette = weak_palette.clone();
+            let card = Arc::clone(&card);
             let _ = slint::invoke_from_event_loop(move || {
                 let Some(workspace) = weak_workspace.upgrade() else {
                     return;
@@ -209,12 +246,9 @@ pub fn spawn_event_pump(
                 let Some(overlay) = weak_overlay.upgrade() else {
                     return;
                 };
-                let Some(palette) = weak_palette.upgrade() else {
-                    return;
-                };
                 match work {
                     Work::Event(event) => {
-                        apply_event_on_ui_thread(&workspace, &overlay, &palette, event)
+                        apply_event_on_ui_thread(&workspace, &overlay, &card, event)
                     }
                     Work::Text(update) => {
                         if let Some(text) = update.take() {
@@ -229,8 +263,7 @@ pub fn spawn_event_pump(
     });
 }
 
-/// Show the streamed text in the two windows that render it (the palette does
-/// not).
+/// Show the streamed text in both windows.
 ///
 /// Hidden windows are included so they are current whenever they are opened. It
 /// costs them only a shared pointer and a comparison: Slint lays out and paints
@@ -247,18 +280,24 @@ fn show_stream_text(
     overlay.global::<AppBridge>().set_stream_buffer(text);
 }
 
-fn apply_event_on_ui_thread(
+pub(super) fn apply_event_on_ui_thread(
     workspace: &WorkspaceWindow,
     overlay: &OverlayWindow,
-    palette: &PaletteWindow,
+    card: &Mutex<Card>,
     event: UiEvent,
 ) {
+    let mut card = card.lock().unwrap();
+    if card.apply(&event) {
+        if let UiEvent::LanguageChanged { .. } = event {
+            show_actions(overlay, &card);
+        }
+    }
     match event {
         UiEvent::ShowOverlay {
             text,
             context,
-            suggestion,
             anchor_rect,
+            ..
         } => {
             // Length-only — see rationale in hotkey_flow.rs (logs may be
             // shared for support; captured text can be sensitive).
@@ -267,57 +306,32 @@ fn apply_event_on_ui_thread(
                 ?anchor_rect,
                 "apply_event: ShowOverlay — positioning, showing, and mirroring state"
             );
-            // Position BEFORE show() so the window materializes at the
-            // right spot on the first paint (no visible jump from origin).
-            position_overlay(overlay, anchor_rect);
-            // Show the window so winit creates the native window and Slint
-            // finalizes component construction (including default-value
-            // propagation through any two-way bindings). THEN write the
-            // selected-text and other state. Order matters here: if we set
-            // `selected-text` BEFORE the first `show()`, the TextInput's
-            // default-empty `text` property is written back through the
-            // `<=>` binding during the first render pass and clobbers our
-            // value.
-            match overlay.show() {
-                Ok(()) => {
-                    crate::ui::overlay_window::reapply_visual_treatment(overlay);
-                    crate::ui::overlay_window::focus_text_input(overlay);
-                    apply_to_all(workspace, overlay, palette, |b| {
-                        b.set_selected_text(text.clone().into());
-                        b.set_stream_buffer("".into());
-                        b.set_last_result("".into());
-                        b.set_is_streaming(false);
-                        b.set_is_done(false);
-                        b.set_toast(crate::ui::Toast {
-                            kind: crate::ui::ToastKind::Info,
-                            message: "".into(),
-                            visible: false,
-                        });
-                        if let Some(s) = &suggestion {
-                            b.set_active_mode(s.mode_id.clone().into());
-                        } else {
-                            b.set_active_mode("".into());
-                        }
-                    });
-                    tracing::debug!(app = %context.app, "ShowOverlay applied across all windows");
-                }
-                Err(err) => {
-                    // Don't log "applied" — the overlay didn't even become
-                    // visible. Swallowing this silently made the "why did
-                    // the hotkey do nothing?" class of bugs invisible.
-                    tracing::warn!("overlay.show() failed: {err}");
-                }
+            choose_place(overlay, &mut card, anchor_rect);
+            // Everything is set before show(), so that the first picture of
+            // the window already has its text and size.
+            apply_to_all(workspace, overlay, |b| {
+                b.set_selected_text(text.clone().into());
+                b.set_stream_buffer("".into());
+                b.set_last_result("".into());
+                b.set_is_streaming(false);
+                b.set_is_done(false);
+            });
+            workspace
+                .global::<AppBridge>()
+                .set_toast(crate::ui::Toast::default());
+            show_card(overlay, &card);
+            if open_card(overlay, &card) {
+                tracing::debug!(app = %context.app, "ShowOverlay applied");
             }
         }
         UiEvent::DismissOverlay => {
-            // Tier 1 only — the workspace (Tier 3) is a long-lived window
+            // Only the card — the workspace is a long-lived window
             // with its own close logic; users expect Replace/Esc on the
             // overlay to leave the workspace alone.
             let _ = overlay.hide();
-            // Clear any in-flight streaming state so the workspace (and
-            // palette footer) don't linger with a "streaming…" indicator
-            // or a half-filled buffer after the overlay disappears.
-            apply_to_all(workspace, overlay, palette, |b| {
+            // Clear any in-flight streaming state so the workspace doesn't
+            // linger with a half-filled buffer after the overlay disappears.
+            apply_to_all(workspace, overlay, |b| {
                 b.set_is_streaming(false);
                 b.set_is_done(false);
                 b.set_stream_buffer("".into());
@@ -326,14 +340,13 @@ fn apply_event_on_ui_thread(
         UiEvent::DismissWorkspace => {
             let _ = workspace.hide();
         }
-        UiEvent::StreamStart { mode, language: _ } => {
+        UiEvent::StreamStart { .. } => {
             // Do NOT write active-language back here — the picker's value
             // IS the authoritative choice that fed this stream. Writing the
             // resolved language back (especially after "auto" → concrete
             // code resolution) clobbers the user's "Auto" selection and
             // makes the picker jump unexpectedly.
-            apply_to_all(workspace, overlay, palette, |b| {
-                b.set_active_mode(mode.clone().into());
+            apply_to_all(workspace, overlay, |b| {
                 b.set_is_streaming(true);
                 b.set_is_done(false);
                 b.set_stream_buffer("".into());
@@ -350,7 +363,7 @@ fn apply_event_on_ui_thread(
             // (history disabled or save failed); the Tutor EXPLAIN handler
             // falls back to AppState.last_entry_id in that case.
             let eid_i32 = entry_id.unwrap_or(0).min(i32::MAX as i64) as i32;
-            apply_to_all(workspace, overlay, palette, |b| {
+            apply_to_all(workspace, overlay, |b| {
                 b.set_stream_buffer(full_text.clone().into());
                 b.set_last_result(full_text.clone().into());
                 b.set_is_streaming(false);
@@ -359,7 +372,7 @@ fn apply_event_on_ui_thread(
             });
         }
         UiEvent::StreamError { message } => {
-            apply_to_all(workspace, overlay, palette, |b| {
+            apply_to_all(workspace, overlay, |b| {
                 b.set_is_streaming(false);
                 b.set_is_done(false);
                 b.set_toast(crate::ui::Toast {
@@ -369,18 +382,15 @@ fn apply_event_on_ui_thread(
                 });
             });
         }
-        UiEvent::ChainProgress { step, total, mode } => {
-            apply_to_all(workspace, overlay, palette, |b| {
-                b.set_active_mode(format!("{mode} ({step}/{total})").into());
-            });
-        }
+        // Only the card shows it.
+        UiEvent::ChainProgress { .. } => {}
         UiEvent::ComparisonResult {
             mode_a,
             result_a,
             mode_b,
             result_b,
         } => {
-            apply_to_all(workspace, overlay, palette, |b| {
+            apply_to_all(workspace, overlay, |b| {
                 b.set_compare_mode_a(mode_a.clone().into());
                 b.set_compare_result_a(result_a.clone().into());
                 b.set_compare_mode_b(mode_b.clone().into());
@@ -388,17 +398,17 @@ fn apply_event_on_ui_thread(
             });
         }
         UiEvent::TutorExplanation { entry_id: _, text } => {
-            apply_to_all(workspace, overlay, palette, |b| {
+            apply_to_all(workspace, overlay, |b| {
                 b.set_last_tutor_explanation(text.clone().into());
             });
         }
         UiEvent::TutorLesson { period: _, text } => {
-            apply_to_all(workspace, overlay, palette, |b| {
+            apply_to_all(workspace, overlay, |b| {
                 b.set_last_tutor_lesson(text.clone().into());
             });
         }
         UiEvent::Error { message } => {
-            apply_to_all(workspace, overlay, palette, |b| {
+            apply_to_all(workspace, overlay, |b| {
                 b.set_toast(crate::ui::Toast {
                     kind: crate::ui::ToastKind::Error,
                     message: message.clone().into(),
@@ -445,32 +455,42 @@ fn apply_event_on_ui_thread(
         }
         UiEvent::LanguageChanged { code } => {
             // Broadcast so every window's language picker stays in sync.
-            apply_to_all(workspace, overlay, palette, |b| {
+            apply_to_all(workspace, overlay, |b| {
                 b.set_active_language(code.clone().into());
             });
         }
         UiEvent::Toast { kind, message } => {
-            apply_to_all(workspace, overlay, palette, |b| {
-                let k = match kind {
-                    crate::state::app_state::ToastKind::Info => crate::ui::ToastKind::Info,
-                    crate::state::app_state::ToastKind::Success => crate::ui::ToastKind::Success,
-                    crate::state::app_state::ToastKind::Warning => crate::ui::ToastKind::Warning,
-                    crate::state::app_state::ToastKind::Error => crate::ui::ToastKind::Error,
-                };
+            apply_to_all(workspace, overlay, |b| {
                 b.set_toast(crate::ui::Toast {
-                    kind: k,
+                    kind: toast_kind(kind),
                     message: message.clone().into(),
                     visible: true,
                 });
             });
         }
+        UiEvent::ReplaceFailed { result, message } => {
+            // Undo what DismissOverlay cleared: the result is still there.
+            apply_to_all(workspace, overlay, |b| {
+                b.set_stream_buffer(result.clone().into());
+                b.set_last_result(result.clone().into());
+                b.set_is_done(true);
+                b.set_toast(crate::ui::Toast {
+                    kind: crate::ui::ToastKind::Error,
+                    message: format!("Your text was not replaced: {message}").into(),
+                    visible: true,
+                });
+            });
+            show_card(overlay, &card);
+            open_card(overlay, &card);
+            // Replace has just put the user's app in front, and a window that
+            // is merely shown may stay behind it.
+            let window = overlay.window();
+            if let Err(e) = native_window::bring_to_front(window, native_window::Raise::Show) {
+                tracing::debug!("overlay bring_to_front: {e:#}");
+            }
+        }
         UiEvent::StreamCancelled => {
-            // Overlay CANCEL is gated on `is-streaming`, REPLACE on
-            // `is-done`. If we only emit a Toast on cancel the overlay
-            // stays stuck with CANCEL visible and REPLACE never appears.
-            // Mirror StreamDone's broadcast shape to clear the stream UI
-            // across every window, THEN surface the Info toast.
-            apply_to_all(workspace, overlay, palette, |b| {
+            apply_to_all(workspace, overlay, |b| {
                 b.set_is_streaming(false);
                 b.set_is_done(false);
                 b.set_stream_buffer("".into());
@@ -482,21 +502,19 @@ fn apply_event_on_ui_thread(
             });
         }
     }
+    show_card(overlay, &card);
 }
 
 /// Apply the same mutation to every window's `AppBridge` instance.
 /// The closure is invoked once per window — so every `set_*` call inside
-/// hits all three (workspace + overlay + palette). Keeps the palette's
-/// footer / context preview current with the latest `selected-text`.
+/// hits both the workspace and the overlay.
 fn apply_to_all(
     workspace: &WorkspaceWindow,
     overlay: &OverlayWindow,
-    palette: &PaletteWindow,
     mut f: impl FnMut(&AppBridge<'_>),
 ) {
     f(&workspace.global::<AppBridge>());
     f(&overlay.global::<AppBridge>());
-    f(&palette.global::<AppBridge>());
 }
 
 // ── Command forwarder ─────────────────────────────────────────────────────────
@@ -505,13 +523,10 @@ fn apply_to_all(
 /// instances so that user clicks dispatch `UiCommand`s to the engine.
 /// `state` is used to sync overlay TextInput edits into
 /// `AppState.selected_text` before dispatching text-dependent commands.
-///
-/// Palette callbacks are wired separately in `palette_window::build` —
-/// that window has its own `PaletteBridge` for navigation and uses the
-/// `cmd_tx` channel directly.
 pub fn install_command_forwarder(
     workspace: &WorkspaceWindow,
     overlay: &OverlayWindow,
+    card: SharedCard,
     state: Arc<Mutex<AppState>>,
     tx: mpsc::UnboundedSender<UiCommand>,
     config: &crate::core::config::Config,
@@ -521,21 +536,14 @@ pub fn install_command_forwarder(
     // restart toast fired on EVERY save (including no-op saves from
     // unrelated fields), training users to ignore it.
     let original_hotkey = config.hotkey.clone().unwrap_or_default();
-    let original_palette_hotkey = config.hotkey_palette.clone().unwrap_or_default();
-    install_on_workspace(
-        workspace,
-        tx.clone(),
-        original_hotkey,
-        original_palette_hotkey,
-    );
-    install_on_overlay(overlay, state, tx);
+    install_on_workspace(workspace, tx.clone(), original_hotkey);
+    install_on_overlay(overlay, card, state, tx);
 }
 
 fn install_on_workspace(
     window: &WorkspaceWindow,
     tx: mpsc::UnboundedSender<UiCommand>,
     original_hotkey: String,
-    original_palette_hotkey: String,
 ) {
     // Workspace doesn't have an editable free-text input in the Write tab
     // (only read-only preview of the captured selection) — the overlay is
@@ -564,10 +572,8 @@ fn install_on_workspace(
     let tx_sl = tx.clone();
     bridge.on_set_language(move |code| {
         // Route through the engine so the change is persisted to
-        // user.yaml AND broadcast to all three AppBridges (overlay,
-        // palette, workspace) via UiEvent::LanguageChanged. Writing to
-        // the local bridge only was a bug — the other two windows kept
-        // showing the previous language.
+        // user.yaml AND broadcast to both windows via
+        // UiEvent::LanguageChanged.
         let _ = tx_sl.send(UiCommand::SetLanguage {
             code: code.to_string(),
         });
@@ -577,11 +583,6 @@ fn install_on_workspace(
     bridge.on_confirm_replace(move || {
         let _ = tx_cr.send(UiCommand::ConfirmReplace);
     });
-
-    // No `on_cancel_stream` registration here: only overlay.slint invokes
-    // AppBridge.cancel-stream(). The workspace has no CANCEL affordance
-    // and keeping the dead handler just invited confusion about where
-    // cancels originate.
 
     let tx_dm = tx.clone();
     bridge.on_dismiss(move || {
@@ -593,9 +594,6 @@ fn install_on_workspace(
         // `workspace.hide()` only.
         let _ = tx_dm.send(UiCommand::DismissWorkspace);
     });
-
-    // Workspace has native window chrome — drag is handled by the OS.
-    // The drag-window callback exists only on the overlay.
 
     let tx_lh = tx.clone();
     bridge.on_load_history(move || {
@@ -683,7 +681,6 @@ fn install_on_workspace(
         };
         let b = w.global::<AppBridge>();
         let hotkey = b.get_settings_hotkey().to_string();
-        let palette_hotkey = b.get_settings_palette_hotkey().to_string();
 
         // Validate hotkey specs BEFORE persisting — an unparseable spec
         // would be saved, then on next boot `HotkeyService::register`
@@ -697,19 +694,12 @@ fn install_on_workspace(
             let _ = tx_err.send(UiCommand::EmitError { message: msg });
             return;
         }
-        if let Err(e) = validate_hotkey_opt(&palette_hotkey) {
-            let msg = format!("Invalid palette hotkey: {e}");
-            tracing::warn!("{msg}");
-            let _ = tx_err.send(UiCommand::EmitError { message: msg });
-            return;
-        }
 
         let updates = serde_json::json!({
             "provider":       b.get_settings_provider().as_str(),
             "api_key":        b.get_settings_api_key().as_str(),
             "model":          b.get_settings_model().as_str(),
             "hotkey":         hotkey.clone(),
-            "hotkey_palette": palette_hotkey.clone(),
         });
         let _ = tx_ss.send(UiCommand::SaveConfig { updates });
 
@@ -719,9 +709,7 @@ fn install_on_workspace(
         // actually differs from what the current process booted with.
         // Firing on every save (even no-op saves from unrelated fields)
         // trained users to ignore the toast.
-        let hotkey_changed = hotkey != original_hotkey;
-        let palette_changed = palette_hotkey != original_palette_hotkey;
-        if hotkey_changed || palette_changed {
+        if hotkey != original_hotkey {
             let _ = tx_ss.send(UiCommand::EmitInfo {
                 message: "Restart Quill for hotkey change to take effect".into(),
             });
@@ -771,81 +759,85 @@ fn validate_hotkey_opt(spec: &str) -> Result<(), String> {
 
 fn install_on_overlay(
     window: &OverlayWindow,
+    card: SharedCard,
     state: Arc<Mutex<AppState>>,
     tx: mpsc::UnboundedSender<UiCommand>,
 ) {
-    let bridge = window.global::<AppBridge>();
+    let bridge = window.global::<CardBridge>();
 
-    // ── Text-sync helpers ─────────────────────────────────────────────────
-    // Before dispatching any command that operates on text, sync the
-    // overlay's TextInput value (which lives in overlay's AppBridge.selected-
-    // text) into `AppState.selected_text` so the engine sees the user's
-    // edits. The overlay is the ONLY place in Quill where the user can type
-    // a free-text prompt, so this sync is critical to the free-text feature.
-    let sync_text = {
-        let window_weak = window.as_weak();
-        let state = state.clone();
-        move || {
-            if let Some(w) = window_weak.upgrade() {
-                let current = w.global::<AppBridge>().get_selected_text().to_string();
-                if let Ok(mut s) = state.lock() {
-                    s.selected_text = current;
-                }
-            }
+    /// Register a callback that gets the window and the card, and whose
+    /// changes to the card are shown. The card is taken only while an event
+    /// is applied, which ends with the same steps.
+    macro_rules! on {
+        ($register:ident, |$window:ident, $card:ident $(, $arg:ident)*| $body:block) => {{
+            let weak = window.as_weak();
+            let shared = Arc::clone(&card);
+            bridge.$register(move |$($arg),*| {
+                let Some($window) = weak.upgrade() else {
+                    return;
+                };
+                #[allow(unused_mut)] // not every callback changes the card
+                let Ok(mut $card) = shared.try_lock() else {
+                    return;
+                };
+                $body
+                show_card(&$window, &$card);
+            });
+        }};
+    }
+
+    let tx_run = tx.clone();
+    on!(on_run, |w, card, id| {
+        // The text field only changes the window's copy of the text. The
+        // engine works on the one in `AppState`.
+        let text = w.global::<AppBridge>().get_selected_text().to_string();
+        state.lock().unwrap().selected_text = text;
+        if let Some(command) = card.run(&id) {
+            let _ = tx_run.send(command);
         }
-    };
-
-    let tx_em = tx.clone();
-    let sync = sync_text.clone();
-    bridge.on_execute_mode(move |mode, lang| {
-        sync();
-        let _ = tx_em.send(UiCommand::ExecuteMode {
-            mode: mode.to_string(),
-            language: lang.to_string(),
-            extra: None,
-        });
     });
-
-    let tx_ec = tx.clone();
-    let sync = sync_text.clone();
-    bridge.on_execute_chain(move |chain_id, lang| {
-        sync();
-        let _ = tx_ec.send(UiCommand::ExecuteChain {
-            chain_id: chain_id.to_string(),
-            language: lang.to_string(),
-            extra: None,
-        });
+    on!(on_select, |w, card, id| {
+        card.select(&id);
     });
-
-    // NOTE: `on_set_language` is intentionally NOT registered here. The
-    // overlay.slint has no LangRow — the language picker lives on the
-    // workspace's Write tab. Registering a no-op handler on the overlay
-    // was confusing and suggested the overlay emitted language-change
-    // callbacks that it doesn't.
-
-    let tx_cr = tx.clone();
-    bridge.on_confirm_replace(move || {
-        let _ = tx_cr.send(UiCommand::ConfirmReplace);
-    });
-
-    let tx_cs = tx.clone();
-    bridge.on_cancel_stream(move || {
-        let _ = tx_cs.send(UiCommand::CancelStream);
-    });
-
-    let tx_dm = tx.clone();
-    bridge.on_dismiss(move || {
-        let _ = tx_dm.send(UiCommand::Dismiss);
-    });
-
-    let window_weak = window.as_weak();
-    bridge.on_drag_window(move || {
-        if let Some(w) = window_weak.upgrade() {
-            // The workspace window does not need this (it has native
-            // chrome), but the overlay is frameless — manual drag.
-            if let Err(e) = native_window::begin_drag(w.window()) {
-                tracing::debug!("overlay drag unavailable: {e:#}");
-            }
+    let tx_replace = tx.clone();
+    on!(on_replace, |w, card| {
+        if card.start_replace() {
+            let _ = tx_replace.send(UiCommand::ConfirmReplace);
         }
+    });
+    on!(on_copied, |w, card| {
+        // The clipboard monitor must not offer Quill's own text.
+        crate::core::clipboard::mute_default();
+        card.status = "Copied".into();
+    });
+    on!(on_dismiss_notice, |w, card| {
+        card.notice = None;
+    });
+    on!(on_status_shown, |w, card| {
+        card.status.clear();
+    });
+    on!(on_resized, |w, card| {
+        place_card(&w, &card);
+    });
+    let weak = window.as_weak();
+    let shared = Arc::clone(&card);
+    bridge.on_drag(move || {
+        let Some(w) = weak.upgrade() else {
+            return;
+        };
+        // The window is frameless, so there is no title bar to drag. This may
+        // handle events, so the card must not be locked.
+        match native_window::begin_drag(w.window()) {
+            Ok(()) => shared.lock().unwrap().place.moved_by_user(),
+            Err(e) => tracing::debug!("overlay drag unavailable: {e:#}"),
+        }
+    });
+
+    let tx_cancel = tx.clone();
+    bridge.on_cancel(move || {
+        let _ = tx_cancel.send(UiCommand::CancelStream);
+    });
+    bridge.on_close(move || {
+        let _ = tx.send(UiCommand::Dismiss);
     });
 }

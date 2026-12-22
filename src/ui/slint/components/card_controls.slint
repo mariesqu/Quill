@@ -1,0 +1,114 @@
+// The controls of the floating card. All of them can be reached with Tab and
+// used with Enter or Space, and show a ring while they have the keyboard.
+
+import { Theme } from "../theme.slint";
+
+export enum ButtonKind { quiet, outline, primary }
+
+// Fills its parent and draws around it.
+export component FocusRing inherits Rectangle {
+    in property <length> offset: 4px;
+    Rectangle {
+        x: -root.offset;
+        y: -root.offset;
+        width: parent.width + 2 * root.offset;
+        height: parent.height + 2 * root.offset;
+        border-width: 2px;
+        border-color: Theme.mark;
+        border-radius: Theme.radius-control + root.offset;
+    }
+}
+
+export component Icon inherits Image {
+    width: 16px;
+    height: 16px;
+    accessible-role: none;
+}
+
+export component CardButton inherits Rectangle {
+    in property <string> label;
+    in property <string> hint;
+    in property <image> icon;
+    in property <ButtonKind> kind: ButtonKind.quiet;
+    in property <bool> enabled: true;
+    // The name of the action, which is a little larger.
+    in property <bool> is-name;
+    in property <bool> expandable;
+    in property <bool> expanded;
+    // What a screen reader says.
+    in property <string> description: root.label;
+    // A disabled FocusScope does not notice that it lost the keyboard.
+    out property <bool> focused: root.enabled && scope.has-focus;
+    callback clicked();
+
+    height: 34px;
+    width: content.preferred-width;
+    border-radius: Theme.radius-control;
+    border-width: root.kind == ButtonKind.quiet ? 0px : Theme.hairline;
+    border-color: root.kind == ButtonKind.primary ? Theme.mark : Theme.edge;
+    background: root.kind == ButtonKind.primary
+        ? (touch.has-hover && root.enabled ? Theme.amber-hover : Theme.amber)
+        : (touch.has-hover && root.enabled ? Theme.inset : transparent);
+    opacity: root.enabled ? 1 : 0.5;
+
+    accessible-role: button;
+    accessible-label: root.description;
+    accessible-enabled: root.enabled;
+    accessible-expandable: root.expandable;
+    accessible-expanded: root.expanded;
+    accessible-action-default => { if (root.enabled) { root.clicked(); } }
+    accessible-action-expand => { if (root.enabled) { root.clicked(); } }
+
+    forward-focus: scope;
+    scope := FocusScope {
+        enabled: root.enabled;
+        focus-on-click: false;
+        key-pressed(event) => {
+            if (event.modifiers.control || event.modifiers.alt || event.modifiers.meta
+                || (event.text != Key.Return && event.text != Key.Space)) {
+                return reject;
+            }
+            // Holding the key must not press what the first press uncovered.
+            if (!event.repeat) {
+                root.clicked();
+            }
+            return accept;
+        }
+    }
+
+    content := HorizontalLayout {
+        padding-left: root.kind == ButtonKind.primary ? 14px : root.kind == ButtonKind.outline ? 12px : 9px;
+        padding-right: self.padding-left;
+        spacing: 7px;
+        if root.label != "": Text {
+            text: root.label;
+            color: root.kind == ButtonKind.primary ? Theme.on-amber : Theme.text;
+            font-size: root.is-name ? Theme.size-name : Theme.size-control;
+            font-weight: root.is-name || root.kind == ButtonKind.primary ? Theme.semibold : 400;
+            vertical-alignment: center;
+            accessible-role: none;
+        }
+        if root.hint != "": Text {
+            text: root.hint;
+            color: root.kind == ButtonKind.primary ? Theme.on-amber : Theme.text-secondary;
+            font-size: Theme.size-hint;
+            font-weight: root.kind == ButtonKind.primary ? Theme.semibold : 400;
+            vertical-alignment: center;
+            accessible-role: none;
+        }
+        if root.icon.width > 0: VerticalLayout {
+            alignment: center;
+            Icon {
+                source: root.icon;
+                colorize: Theme.text;
+            }
+        }
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        clicked => { root.clicked(); }
+    }
+
+    if root.focused: FocusRing { }
+}

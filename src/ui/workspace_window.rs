@@ -1,10 +1,9 @@
-//! Tier 3 — Workspace Window.
+//! The workspace window.
 //!
 //! A standard app window with title bar + taskbar presence + resizable
-//! frame. Unlike the ephemeral overlay (Tier 1) or the transient palette
-//! (Tier 2), this window lives on the taskbar and is meant to stay open
-//! when the user wants to browse history, tune settings, or review
-//! tutor output.
+//! frame. Unlike the floating card, this window lives on the taskbar and is
+//! meant to stay open when the user wants to browse history, tune settings, or
+//! review tutor output.
 //!
 //! Closing the window (OS close button, Alt+F4, Escape) HIDES it — the
 //! app only truly quits from the tray's "Quit Quill" menu item. This
@@ -12,7 +11,7 @@
 //! truth for process lifetime.
 //!
 //! Lives on the Slint main thread like every other window wrapper
-//! (`overlay_window`, `palette_window`, `pencil_window`).
+//! (`overlay_window`, `pencil_window`).
 //! Slint globals are allocated PER WINDOW, so `bridge.rs` seeds and
 //! installs callbacks on the WorkspaceWindow's own `AppBridge` instance.
 

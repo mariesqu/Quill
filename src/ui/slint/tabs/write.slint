@@ -11,16 +11,15 @@ export component WriteTab inherits Rectangle {
         // Selected text
         Rectangle {
             min-height: 60px;
-            background: Theme.bg-elevated;
-            border-radius: Theme.radius-md;
-            border-width: Theme.border-w;
-            border-color: Theme.border;
+            background: Theme.inset;
+            border-radius: Theme.radius-control;
+            border-width: Theme.hairline;
+            border-color: Theme.line;
             Text {
                 text: AppBridge.selected-text == "" ? "Select text and press the hotkey to begin." : AppBridge.selected-text;
-                color: AppBridge.selected-text == "" ? Theme.muted : Theme.text;
-                font-family: Theme.font-mono;
-                font-size: Theme.fs-ui;
-                font-italic: AppBridge.selected-text == "" ? true : false;
+                color: AppBridge.selected-text == "" ? Theme.text-secondary : Theme.text;
+                font-family: Theme.font;
+                font-size: Theme.size-control;
                 wrap: word-wrap;
                 x: 10px;
                 width: parent.width - 20px;
@@ -33,19 +32,19 @@ export component WriteTab inherits Rectangle {
 
         // Stream output
         Rectangle {
-            background: Theme.bg-elevated;
-            border-radius: Theme.radius-md;
-            border-width: Theme.border-w;
-            border-color: Theme.border;
+            background: Theme.inset;
+            border-radius: Theme.radius-control;
+            border-width: Theme.hairline;
+            border-color: Theme.line;
             min-height: 120px;
             VerticalLayout {
                 padding: Theme.sp-3;
                 spacing: Theme.sp-2;
                 Text {
                     text: AppBridge.stream-buffer == "" ? "Output will appear here." : AppBridge.stream-buffer;
-                    color: AppBridge.stream-buffer == "" ? Theme.muted : Theme.text;
-                    font-family: Theme.font-mono;
-                    font-size: Theme.fs-ui;
+                    color: AppBridge.stream-buffer == "" ? Theme.text-secondary : Theme.text;
+                    font-family: Theme.font;
+                    font-size: Theme.size-control;
                     wrap: word-wrap;
                 }
                 if AppBridge.is-done: HorizontalLayout {
@@ -54,14 +53,14 @@ export component WriteTab inherits Rectangle {
                     Rectangle {
                         width: 80px;
                         height: 26px;
-                        border-radius: Theme.radius-sm;
-                        background: replace-touch.has-hover ? Theme.accent : Theme.accent-dim;
+                        border-radius: Theme.radius-control;
+                        background: replace-touch.has-hover ? Theme.amber-hover : Theme.amber;
                         Text {
                             text: "REPLACE";
-                            color: Theme.on-accent;
-                            font-family: Theme.font-mono;
-                            font-size: Theme.fs-label;
-                            font-weight: 600;
+                            color: Theme.on-amber;
+                            font-family: Theme.font;
+                            font-size: Theme.size-hint;
+                            font-weight: Theme.semibold;
                             letter-spacing: 1.5px;
                             horizontal-alignment: center;
                             vertical-alignment: center;

@@ -1,0 +1,65 @@
+// Everything the floating card shares with Rust, apart from the texts, which
+// are in AppBridge. Rust owns the state (src/ui/card.rs) and copies it here;
+// the card only reads it and reports what the user did.
+
+import { ToastKind } from "./app_bridge.slint";
+
+export enum CardPhase { ready, streaming, finished, error }
+
+export struct CardAction {
+    id: string,
+    label: string,
+    // The first chain: a line separates it from the modes.
+    starts-group: bool,
+}
+
+export struct CardNotice {
+    visible: bool,
+    kind: ToastKind,
+    title: string,
+    detail: string,
+    fades: bool,
+}
+
+export struct KeyHints {
+    enter: string,
+    run: string,    // Enter while the text field has the keyboard
+    escape: string,
+    copy: string,
+    retry: string,
+}
+
+export global CardBridge {
+    in property <CardPhase> phase;
+    in property <[CardAction]> actions;
+    // The action to run, or the one that ran. No row for a comparison.
+    in property <string> action-id;
+    in property <string> action-label;
+    in property <int> action-row: -1;
+    // The answer is advice about the text, not a new version of it.
+    in property <bool> is-advice;
+    in property <string> status;
+    in property <CardNotice> notice;
+    // Where the text came from.
+    in property <string> app;
+    in property <KeyHints> hints;
+    // Tallest window that fits on the screen.
+    in property <length> max-height: 560px;
+    // Whether the window can have rounded corners.
+    in property <bool> see-through;
+
+    pure callback describe(text: string, app: string) -> string;
+
+    callback run(id: string);
+    callback select(id: string);
+    callback cancel();
+    callback replace();
+    callback close();
+    callback copied();
+    callback drag();
+    callback open-workspace(tab: string);
+    callback dismiss-notice();
+    callback status-shown();
+    // The window may need another position for its new height.
+    callback resized();
+}

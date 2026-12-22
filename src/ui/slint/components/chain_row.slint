@@ -1,9 +1,8 @@
 import { Theme } from "../theme.slint";
 import { AppBridge, ChainInfo } from "../app_bridge.slint";
 
-// Chains read as plain monospace labels ("Fix → Formal"). The emoji icon
-// on ChainInfo is deliberately unrendered — it clashes with the warm
-// editorial aesthetic. The label itself carries the arrow glyph that
+// Chains read as plain labels ("Fix → Formal"). The emoji icon on ChainInfo
+// is deliberately unrendered. The label itself carries the arrow glyph that
 // makes chains recognisable as composed operations.
 export component ChainRow inherits HorizontalLayout {
     spacing: Theme.sp-1;
@@ -11,9 +10,9 @@ export component ChainRow inherits HorizontalLayout {
     for chain in AppBridge.chains: Rectangle {
         height: 28px;
         min-width: 96px;
-        border-radius: Theme.radius-sm;
-        border-width: Theme.border-w;
-        border-color: touch.has-hover ? Theme.text : Theme.border;
+        border-radius: Theme.radius-control;
+        border-width: Theme.hairline;
+        border-color: touch.has-hover ? Theme.text : Theme.line;
         background: transparent;
         animate border-color { duration: 120ms; }
         HorizontalLayout {
@@ -22,9 +21,9 @@ export component ChainRow inherits HorizontalLayout {
             alignment: center;
             Text {
                 text: chain.label;
-                color: touch.has-hover ? Theme.text : Theme.muted;
-                font-family: Theme.font-mono;
-                font-size: Theme.fs-ui;
+                color: touch.has-hover ? Theme.text : Theme.text-secondary;
+                font-family: Theme.font;
+                font-size: Theme.size-control;
                 letter-spacing: 1.0px;
                 vertical-alignment: center;
             }

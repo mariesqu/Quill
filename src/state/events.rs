@@ -23,11 +23,11 @@ pub enum UiEvent {
         /// (below-right) and falls back to screen center when `None`.
         anchor_rect: Option<crate::platform::traits::ScreenRect>,
     },
-    /// Hide the ephemeral overlay (Tier 1). Does NOT touch the workspace
-    /// (Tier 3) — those have separate lifecycles: the overlay is summoned
+    /// Hide the ephemeral overlay. Does NOT touch the workspace
+    /// — those have separate lifecycles: the overlay is summoned
     /// per-capture, the workspace is a long-lived tabbed window.
     DismissOverlay,
-    /// Hide the workspace (Tier 3). Used when the user explicitly closes
+    /// Hide the workspace. Used when the user explicitly closes
     /// the tabbed window; does NOT affect the overlay.
     DismissWorkspace,
 
@@ -78,13 +78,19 @@ pub enum UiEvent {
         favorited: bool,
     },
     /// Active language picker was changed (on any window). The bridge
-    /// mirrors this across all three AppBridges so the pickers stay in
+    /// mirrors this across every AppBridge so the pickers stay in
     /// sync. Persisted to user.yaml by the engine handler.
     LanguageChanged {
         code: String,
     },
     Toast {
         kind: crate::state::app_state::ToastKind,
+        message: String,
+    },
+    /// Replace could not paste `result`. The overlay was already hidden for
+    /// it, so the bridge shows it again, with the result and the reason.
+    ReplaceFailed {
+        result: String,
         message: String,
     },
     /// User-initiated cancel of a stream (single, compare). The bridge
@@ -122,10 +128,10 @@ pub enum UiCommand {
     },
     ConfirmReplace,
     CancelStream,
-    /// User asked to close the ephemeral overlay (Tier 1). The engine
+    /// User asked to close the ephemeral overlay. The engine
     /// cancels any running stream and emits `UiEvent::DismissOverlay`.
     Dismiss,
-    /// User asked to close the workspace (Tier 3). The engine emits
+    /// User asked to close the workspace. The engine emits
     /// `UiEvent::DismissWorkspace`; no stream cancellation (the workspace
     /// can be reopened any time without losing the buffer).
     DismissWorkspace,

@@ -22,17 +22,17 @@ use crate::platform::caret::{CaretHookService, FocusEvent};
 use crate::platform::context::Context as ContextImpl;
 use crate::platform::replace::Replace;
 use crate::platform::traits::{ContextProbe, TextCapture, TextReplace};
-use crate::platform::tray::{TrayMenu, TrayService, TRAY_ICON_PNG};
+use crate::platform::tray::{TrayEvent, TrayMenu, TrayService, TRAY_ICON_PNG};
 use crate::providers::{build_provider, Provider};
 use crate::state::{AppState, UiCommand, UiEvent};
 use crate::ui::{
-    bridge, overlay_window, palette_window, pencil_controller::PencilController, pencil_window,
-    workspace_window,
+    bridge, overlay_window, pencil_controller::PencilController, pencil_window, workspace_window,
 };
 
 fn main() -> Result<()> {
     init_tracing();
     tracing::info!("Quill boot");
+    ui::fonts::add_han_font();
 
     crate::platform::screen::enable_dpi_awareness();
     crate::platform::window::init_event_loop().context("prepare the event loop")?;
@@ -89,70 +89,41 @@ fn main() -> Result<()> {
         provider,
     );
 
-    // Build the three-tier Slint windows. The native window does not exist until
-    // winit spins the event loop and `show()` is called; visual treatment (the
-    // native shadow) is applied lazily after the first show for each.
+    // Build the windows. The native window does not exist until winit spins the
+    // event loop and `show()` is called; visual treatment (the native shadow)
+    // is applied lazily after the first show for each.
     //
-    // Tier 1 — ephemeral overlay (hotkey-summoned, near-caret, frameless,
-    // always-on-top). Constructed but hidden at startup.
+    // The floating card: summoned by the hotkey next to the selected text,
+    // frameless, always on top. Constructed but hidden at startup.
     let overlay = overlay_window::build()?;
-    // Tier 3 — persistent tabbed workspace (Write / History / Tutor /
-    // Compare / Settings). Built BEFORE the palette so we can hand its
-    // weak handle to the palette's `cmd:workspace`/`cmd:settings` actions.
+    // The tabbed workspace (Write / History / Tutor / Compare / Settings).
     // Normal taskbar window, resizable, NOT always-on-top. Close button
     // hides to tray — the app only quits from the tray.
     let workspace = workspace_window::build()?;
-    // Tier 2 — transient command palette. Constructed but hidden — shown
-    // from the tray, the overlay's PALETTE button, or Ctrl+Shift+P.
-    let palette = palette_window::build(
-        &modes,
-        &chains,
-        cmd_tx.clone(),
-        workspace.as_weak(),
-        overlay.as_weak(),
-    )?;
     // Window icons are bound at Slint compile time via each Window's
-    // `icon: @image-url(...)` declaration (see overlay.slint / palette.slint
-    // / workspace.slint). Slint routes that to winit's set_window_icon,
-    // which Windows reads for the taskbar entry of the running process.
-    // Slint globals are per-window, so seed + install MUST target all
-    // three windows. See `ui/bridge.rs` header for the full explanation.
-    bridge::seed_bridge(&workspace, &overlay, &palette, &config, &modes, &chains);
+    // `icon: @image-url(...)` declaration. Slint routes that to winit's
+    // set_window_icon, which Windows reads for the taskbar entry of the
+    // running process.
+    // Slint globals are per-window, so seed + install MUST target both
+    // windows. See `ui/bridge.rs` header for the full explanation.
+    let card = bridge::seed_bridge(&workspace, &overlay, &config, &modes, &chains);
     bridge::install_command_forwarder(
         &workspace,
         &overlay,
+        Arc::clone(&card),
         Arc::clone(&state_for_bridge),
         cmd_tx.clone(),
         &config,
     );
-    bridge::spawn_event_pump(
-        &workspace,
-        &overlay,
-        &palette,
-        Arc::clone(&state_for_bridge),
-        event_rx,
-        &rt_handle,
-    );
+    bridge::spawn_event_pump(&workspace, &overlay, card, event_rx, &rt_handle);
 
-    // Wire the overlay's PALETTE button to show the palette. The callback
-    // is registered on the OVERLAY's AppBridge (per-window globals — each
-    // window instantiates its own AppBridge).
-    //
-    // The overlay is intentionally NOT hidden when the palette opens: the
-    // palette is `always-on-top` + frameless + opaque so it covers the
-    // overlay's centre while open. Leaving the overlay up means that when
-    // the user picks a mode/chain in the palette, the stream result has
-    // a surface to render on. Previously we hid the overlay first, so
-    // palette → mode → stream ran but the user saw nothing.
+    // "Open workspace" in the card's action menu, and "Open settings" when a
+    // run failed.
     {
-        let palette_weak = palette.as_weak();
-        overlay.global::<ui::AppBridge>().on_open_palette(move || {
-            if let Some(p) = palette_weak.upgrade() {
-                palette_window::center_on_screen(&p);
-                let _ = p.show();
-                palette_window::bring_to_front(&p);
-            }
-        });
+        let workspace = workspace.as_weak();
+        overlay
+            .global::<ui::CardBridge>()
+            .on_open_workspace(move |tab| summon_workspace(workspace.clone(), Some(tab)));
     }
 
     // Pre-load history so the History tab is populated on first open.
@@ -251,12 +222,9 @@ fn main() -> Result<()> {
     // window by the OS and only dispatched when the thread that created the
     // manager pumps messages. If we create the manager on a bare
     // `std::thread::spawn` (no message loop), presses are registered with
-    // RegisterHotKey but WM_HOTKEY is never pumped → the crate's internal
-    // receiver channel stays empty → `handle_hotkey` never runs.
+    // RegisterHotKey but WM_HOTKEY is never pumped. The Slint event loop
+    // pumps all messages on this thread.
     //
-    // The Slint event loop pumps all messages on this thread, so creating
-    // the manager here and draining `GlobalHotKeyEvent::receiver()` from a
-    // `slint::Timer` (at ~60Hz) guarantees presses are delivered.
     // Treat `Some("")` the same as `None` — an empty string would reach
     // `HotkeyService::register` and fail silently (global-hotkey rejects
     // unparseable specs). Users who clear the field in Settings expect
@@ -268,21 +236,10 @@ fn main() -> Result<()> {
         .filter(|s| !s.trim().is_empty())
         .unwrap_or("Ctrl+Shift+Space")
         .to_string();
-    let palette_hotkey_spec: Option<String> = config
-        .hotkey_palette
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .map(|s| s.to_string());
-    let _hotkey = build_hotkey_listener(
-        &hotkey_spec,
-        palette_hotkey_spec.as_deref(),
-        engine.clone(),
-        rt_handle.clone(),
-        palette.as_weak(),
-    )?;
+    let _hotkey = register_hotkey(&hotkey_spec, engine.clone(), rt_handle.clone())?;
 
     // Tray — TrayService wraps tray_icon::TrayIcon which is !Send, so we keep
-    // it on the event-loop thread and poll it via a slint::Timer every 75 ms.
+    // it on the event-loop thread.
     // The `_tray` binding keeps the TrayService alive for the event-loop lifetime.
     //
     // macOS only accepts a status item once the app is running, so there the
@@ -293,10 +250,9 @@ fn main() -> Result<()> {
         let slot = std::rc::Rc::clone(&_tray);
         let tray_error = std::rc::Rc::clone(&tray_error);
         let workspace = workspace.as_weak();
-        let palette = palette.as_weak();
         let engine = engine.clone();
         let state = Arc::clone(&state_for_bridge);
-        let build = move || build_tray(workspace, palette, engine, state);
+        let build = move || build_tray(workspace, engine, state);
         if cfg!(target_os = "macos") {
             slint::Timer::single_shot(std::time::Duration::ZERO, move || match build() {
                 Ok(tray) => *slot.borrow_mut() = Some(tray),
@@ -318,14 +274,13 @@ fn main() -> Result<()> {
     // thread that touches the window.
     if !crate::core::config::config_is_usable(&config) {
         tracing::info!("config not usable at startup — opening Settings tab");
-        summon_workspace(workspace.as_weak(), Some("settings"));
+        summon_workspace(workspace.as_weak(), Some("settings".into()));
     }
 
     // Quill boots invisible (unless the first-run check above forced the
     // Settings tab open): we never call `show()` on any window at startup.
     // A window materializes later when the user interacts — the overlay on
-    // hotkey/pencil press, the workspace on a tray click, the palette on
-    // Ctrl+Shift+P or the overlay's PALETTE button. The bridge's event
+    // hotkey/pencil press, the workspace on a tray click. The bridge's event
     // pump and the tray summon path handle the actual `show()` call on
     // the Slint thread.
     //
@@ -358,10 +313,9 @@ fn main() -> Result<()> {
     // `_pencil_controller` BEFORE `_caret_service`, so we explicitly drop
     // in the correct order here.
     //
-    // We also drop the two slint::Timer-bearing holders (`_hotkey`,
-    // `_pencil_proximity_timer`) first so no timer callback fires during
-    // teardown and touches a half-dead window weak. Then tray, then the
-    // three Slint windows (releasing every `slint::Weak` held by tokio
+    // We also drop the hotkey and `_pencil_proximity_timer` first so no
+    // callback fires during teardown and touches a half-dead window weak.
+    // Then tray, then the Slint windows (releasing every `slint::Weak` held by tokio
     // tasks), then the tokio runtime.
     //
     // Note: `tokio::runtime::Runtime::drop` calls `shutdown_background()`
@@ -375,7 +329,6 @@ fn main() -> Result<()> {
     drop(_caret_service);
     drop(_pencil_controller);
     drop(_tray.take());
-    drop(palette);
     drop(overlay);
     drop(workspace);
     drop(pencil);
@@ -440,139 +393,66 @@ fn init_tracing() {
     );
 }
 
-// ── Hotkey listener ───────────────────────────────────────────────────────────
+// ── Hotkey ────────────────────────────────────────────────────────────────────
 
-/// Build the `HotkeyService`(s) on the Slint main thread and install a
-/// `slint::Timer` that drains `GlobalHotKeyEvent::receiver()` every 16 ms
-/// (~60 Hz) on the same thread. Each press dispatches `handle_hotkey`
-/// onto the tokio pool.
+/// Register the global hotkey and capture the selection on every press. The
+/// service must be kept alive: dropping it releases the hotkey.
 ///
 /// See the comment at the call site for why this MUST run on the main
 /// thread and not a side `std::thread::spawn`.
-///
-/// The return shape is `(Timer, overlay_service, Option<palette_service>)`:
-///
-///   * `Timer` — the 60 Hz polling timer; dropping it halts event drain.
-///   * `overlay_service` — always present; owns the overlay hotkey
-///     registration (Ctrl+Shift+Space by default).
-///   * `Option<HotkeyService>` — present iff the caller passed a
-///     `palette_spec`. `HotkeyService` tracks only one binding at a time,
-///     so the palette gets its own service/manager pair, and its own ID
-///     to match against in the timer.
-///
-/// All three returned values MUST be kept alive for the event-loop
-/// duration — dropping any one tears down either the hotkey
-/// registration(s) or the polling timer. The order of the tuple
-/// corresponds to the declaration order the caller should bind into
-/// (Rust drops tuple fields in reverse declaration order, so the palette
-/// service is dropped first, then the overlay service, then the timer —
-/// matching registration/teardown expectations).
-fn build_hotkey_listener(
+fn register_hotkey(
     spec: &str,
-    palette_spec: Option<&str>,
     engine: Engine,
     rt: tokio::runtime::Handle,
-    palette_weak: slint::Weak<ui::PaletteWindow>,
-) -> Result<(
-    slint::Timer,
-    crate::platform::hotkey::HotkeyService,
-    Option<crate::platform::hotkey::HotkeyService>,
-)> {
+) -> Result<crate::platform::hotkey::HotkeyService> {
     use crate::platform::hotkey::{is_pressed, HotkeyService};
     use global_hotkey::GlobalHotKeyEvent;
 
-    // Overlay hotkey (Ctrl+Shift+Space by default).
-    let mut overlay_service = HotkeyService::new().context("HotkeyService::new (overlay)")?;
-    if let Err(e) = overlay_service.register(spec) {
+    // There is one hotkey, so every press is a press of it. The handler is
+    // called from the native callback; nothing polls while Quill is idle.
+    GlobalHotKeyEvent::set_event_handler(Some(move |event: GlobalHotKeyEvent| {
+        let pressed = is_pressed(&event);
+        tracing::debug!(?event, pressed, "hotkey event received");
+        if !pressed {
+            return;
+        }
+        let engine = engine.clone();
+        rt.spawn(async move {
+            crate::engine::hotkey_flow::handle_hotkey(engine.clone()).await;
+            // Without the permission nothing was captured, which looks like
+            // an empty selection. Say so on the card.
+            if let Err(e) = crate::platform::permission::check() {
+                engine.emit(UiEvent::Error {
+                    message: e.to_string(),
+                });
+            }
+        });
+    }));
+
+    let mut service = HotkeyService::new().context("HotkeyService::new")?;
+    if let Err(e) = service.register(spec) {
         tracing::warn!("register overlay hotkey `{spec}` failed (non-fatal): {e}");
     } else {
-        tracing::info!("overlay hotkey registered: {spec}");
+        tracing::info!(id = ?service.current_id(), "overlay hotkey registered: {spec}");
     }
-    let overlay_id = overlay_service.current_id();
-
-    // Palette hotkey (Ctrl+Shift+P by default). Separate service + manager
-    // because HotkeyService only tracks one binding at a time; two
-    // services give us two independent IDs we can match against.
-    let (palette_service, palette_id) = match palette_spec {
-        Some(s) => {
-            let mut svc = HotkeyService::new().context("HotkeyService::new (palette)")?;
-            match svc.register(s) {
-                Ok(()) => {
-                    tracing::info!("palette hotkey registered: {s}");
-                    let id = svc.current_id();
-                    (Some(svc), id)
-                }
-                Err(e) => {
-                    tracing::warn!("register palette hotkey `{s}` failed (non-fatal): {e}");
-                    (Some(svc), None)
-                }
-            }
-        }
-        None => (None, None),
-    };
-
-    let timer = slint::Timer::default();
-    timer.start(
-        slint::TimerMode::Repeated,
-        std::time::Duration::from_millis(16),
-        move || {
-            let receiver = GlobalHotKeyEvent::receiver();
-            while let Ok(event) = receiver.try_recv() {
-                let pressed = is_pressed(&event);
-                tracing::debug!(?event, pressed, "hotkey event received");
-                if !pressed {
-                    continue;
-                }
-                // Dispatch by ID. The palette ID takes precedence if
-                // somehow both matched (shouldn't happen — distinct
-                // specs → distinct IDs).
-                if palette_id == Some(event.id) {
-                    summon_palette(palette_weak.clone());
-                } else if overlay_id == Some(event.id) {
-                    // Only dispatch to the overlay when the id DEFINITIVELY
-                    // matches. The previous `|| overlay_id.is_none()` arm
-                    // also caught unknown ids that weren't either registered
-                    // binding — e.g. a press left in the receiver from a
-                    // stale registration on restart would fire the overlay
-                    // flow unconditionally. Dropping unknown ids is safer.
-                    let engine = engine.clone();
-                    rt.spawn(async move {
-                        tracing::debug!("dispatching handle_hotkey");
-                        crate::engine::hotkey_flow::handle_hotkey(engine.clone()).await;
-                        // Without the permission nothing was captured, which
-                        // looks like an empty selection. Say so on the overlay.
-                        if let Err(e) = crate::platform::permission::check() {
-                            engine.emit(UiEvent::Error {
-                                message: e.to_string(),
-                            });
-                        }
-                    });
-                }
-            }
-        },
-    );
-    tracing::info!("hotkey listener installed on main thread");
-    // Return the timer FIRST so `drop(_hotkey)` in main tears the timer
-    // down before the HotkeyServices — no stale timer tick can fire
-    // against a half-dropped receiver during shutdown.
-    Ok((timer, overlay_service, palette_service))
+    Ok(service)
 }
 
 // ── Summon ────────────────────────────────────────────────────────────────────
 
-/// Bring the workspace (Tier 3) on-screen from anywhere, optionally
+/// Bring the workspace on-screen from anywhere, optionally
 /// switching its active tab. Safe to call from any thread — the actual
 /// work is posted onto the Slint event loop.
 fn summon_workspace(
     workspace_weak: slint::Weak<ui::WorkspaceWindow>,
-    focus_tab: Option<&'static str>,
+    focus_tab: Option<slint::SharedString>,
 ) {
     let _ = slint::invoke_from_event_loop(move || {
         let Some(window) = workspace_weak.upgrade() else {
             return;
         };
         if let Some(tab) = focus_tab {
-            window.global::<ui::AppBridge>().set_current_tab(tab.into());
+            window.global::<ui::AppBridge>().set_current_tab(tab);
         }
         let _ = window.show();
         crate::ui::workspace_window::reapply_visual_treatment(&window);
@@ -580,27 +460,14 @@ fn summon_workspace(
     });
 }
 
-/// Show the palette (Tier 2), center it on the primary monitor, and
-/// give it foreground focus so the user can start typing in the search
-/// input without a mouse click. Safe to call from any thread.
-fn summon_palette(palette_weak: slint::Weak<ui::PaletteWindow>) {
-    let _ = slint::invoke_from_event_loop(move || {
-        if let Some(p) = palette_weak.upgrade() {
-            crate::ui::palette_window::center_on_screen(&p);
-            let _ = p.show();
-            crate::ui::palette_window::bring_to_front(&p);
-        }
-    });
-}
-
-/// Show the overlay (Tier 1) without a hotkey capture — used by the tray's
-/// "Show Overlay" item when the user just wants a scratch prompt.
+/// Show the card without a hotkey capture — used by the tray's "Open Quill"
+/// item when the user just wants a scratch prompt.
 ///
 /// Implementation: clear `state.focus_target` (a stale window from a prior
 /// hotkey fires Replace into the wrong app) and emit a ShowOverlay event
 /// with empty text and no anchor. The event pump's existing ShowOverlay
 /// handler centers the overlay, shows it, and broadcasts the clean state
-/// into ALL THREE windows' AppBridges (not just the overlay's own).
+/// into both windows' AppBridges (not just the overlay's own).
 fn summon_overlay(engine: Engine, state: Arc<Mutex<AppState>>) {
     // Align with the hotkey-summon path: wipe the previous capture's
     // per-session state entirely before showing a blank scratch overlay.
@@ -621,78 +488,37 @@ fn summon_overlay(engine: Engine, state: Arc<Mutex<AppState>>) {
 
 // ── Tray ──────────────────────────────────────────────────────────────────────
 
-/// Build the `TrayService` and install a `slint::Timer` that polls for tray
-/// events every 75 ms on the event-loop thread.
-///
-/// `tray_icon::TrayIcon` (held inside `TrayService`) is `!Send`. Keeping the
-/// poll loop on the Slint event-loop thread avoids any cross-thread transfer.
-///
-/// The returned `(TrayService, slint::Timer)` tuple MUST be kept alive in the
-/// caller for the entire event-loop duration — dropping either removes the
-/// tray icon or stops the poll timer.
+/// Build the tray icon and connect its events. `tray_icon::TrayIcon` (held
+/// inside `TrayService`) is `!Send` and must stay on the event-loop thread;
+/// dropping it removes the icon.
 fn build_tray(
-    workspace_weak: slint::Weak<ui::WorkspaceWindow>,
-    palette_weak: slint::Weak<ui::PaletteWindow>,
+    workspace: slint::Weak<ui::WorkspaceWindow>,
     engine: Engine,
     state: Arc<Mutex<AppState>>,
-) -> Result<(std::rc::Rc<TrayService>, slint::Timer)> {
-    // `TrayService` is `!Send` (wraps a `tray_icon::TrayIcon`). We keep it
-    // on the Slint event-loop thread and share it with the poll timer via
-    // an `Rc`. An earlier version used `*const TrayService` into a Boxed
-    // stack slot — memory-safe only by heap-allocation coincidence. `Rc`
-    // is the idiomatic single-threaded alternative: no raw pointers, no
-    // lifetime juggling, and the compiler enforces both holders live long
-    // enough.
-    let service: std::rc::Rc<TrayService> =
-        std::rc::Rc::new(TrayService::new(TRAY_ICON_PNG).context("TrayService::new")?);
-    tracing::info!("tray icon created");
-
-    let service_for_timer = std::rc::Rc::clone(&service);
-    let timer = slint::Timer::default();
-    timer.start(
-        slint::TimerMode::Repeated,
-        std::time::Duration::from_millis(75),
-        move || {
-            // Rc is fine here: Slint timers fire on the event-loop thread,
-            // same thread that owns the other `Rc` handle in main(). No
-            // cross-thread access.
-            let service = &*service_for_timer;
-            for event in service.poll() {
-                tracing::debug!(?event, "tray event received");
-                match event {
-                    crate::platform::tray::TrayEvent::IconClicked => {
-                        // Left-click the tray icon → open the workspace,
-                        // the most productive surface.
-                        summon_workspace(workspace_weak.clone(), None);
-                    }
-                    crate::platform::tray::TrayEvent::MenuItem(menu_item) => match menu_item {
-                        TrayMenu::Quit => {
-                            tracing::info!("tray menu → Quit");
-                            let _ = slint::invoke_from_event_loop(|| {
-                                let _ = slint::quit_event_loop();
-                            });
-                        }
-                        TrayMenu::Show => {
-                            tracing::debug!("tray menu → Show Overlay");
-                            summon_overlay(engine.clone(), Arc::clone(&state));
-                        }
-                        TrayMenu::Palette => {
-                            tracing::debug!("tray menu → Command Palette");
-                            summon_palette(palette_weak.clone());
-                        }
-                        TrayMenu::Workspace => {
-                            tracing::debug!("tray menu → Open Workspace");
-                            summon_workspace(workspace_weak.clone(), Some("write"));
-                        }
-                        TrayMenu::Settings => {
-                            tracing::debug!("tray menu → Settings");
-                            summon_workspace(workspace_weak.clone(), Some("settings"));
-                        }
-                    },
-                }
+) -> Result<TrayService> {
+    TrayService::on_event(move |event| {
+        tracing::debug!(?event, "tray event received");
+        match event {
+            // Left-click the tray icon → open the workspace, the most
+            // productive surface.
+            TrayEvent::IconClicked => summon_workspace(workspace.clone(), None),
+            TrayEvent::MenuItem(TrayMenu::Quit) => {
+                let _ = slint::invoke_from_event_loop(|| {
+                    let _ = slint::quit_event_loop();
+                });
             }
-        },
-    );
-
-    Ok((service, timer))
+            TrayEvent::MenuItem(TrayMenu::Show) => {
+                summon_overlay(engine.clone(), Arc::clone(&state));
+            }
+            TrayEvent::MenuItem(TrayMenu::Workspace) => {
+                summon_workspace(workspace.clone(), Some("write".into()));
+            }
+            TrayEvent::MenuItem(TrayMenu::Settings) => {
+                summon_workspace(workspace.clone(), Some("settings".into()));
+            }
+        }
+    });
+    let service = TrayService::new(TRAY_ICON_PNG).context("TrayService::new")?;
+    tracing::info!("tray icon created");
+    Ok(service)
 }

@@ -1,6 +1,6 @@
 // Shared types and the AppBridge global. This file is IMPORTED by
 // main_window.slint and by every component that needs to read properties
-// or fire callbacks. AppBridge is the ONLY interface between Rust and Slint.
+// or fire callbacks. The floating card has a second one: card_bridge.slint.
 
 export enum ToastKind { info, success, warning, error }
 
@@ -45,7 +45,6 @@ export global AppBridge {
     in-out property <bool>   is-streaming;
     in-out property <bool>   is-done;
     in-out property <string> last-result;
-    in-out property <string> active-mode;
     in-out property <string> active-language: "auto";
     // Id of the most recent history row written by `finalize_result`. Used
     // by the Tutor tab's EXPLAIN button so a click re-runs explain against
@@ -85,7 +84,6 @@ export global AppBridge {
     in-out property <string> settings-api-key;
     in-out property <string> settings-model;
     in-out property <string> settings-hotkey;
-    in-out property <string> settings-palette-hotkey;
 
     // Persona mirror (My Voice tab) — seeded at startup, edited in-place,
     // flushed via save-persona. `persona-tone` is one of:
@@ -95,25 +93,12 @@ export global AppBridge {
     in-out property <string> persona-style;
     in-out property <string> persona-avoid;
 
-    // Overlay pinned translate pair — seeded from Config.ui.overlay.pinned_translate.
-    // The two codes feed execute-mode("translate", code); the labels are shown
-    // in the overlay's quick-action buttons.
-    in-out property <string> pinned-translate-a-code: "en";
-    in-out property <string> pinned-translate-a-label: "EN";
-    in-out property <string> pinned-translate-b-code: "fr";
-    in-out property <string> pinned-translate-b-label: "FR";
-
     // Callbacks — Rust registers handlers in ui/bridge.rs.
     callback execute-mode(string /*mode*/, string /*language*/);
     callback execute-chain(string /*chain_id*/, string /*language*/);
     callback set-language(string /*code*/);
     callback confirm-replace();
-    callback cancel-stream();
     callback dismiss();
-
-    // Window chrome — window dragging via Win32 WM_NCLBUTTONDOWN trick.
-    // See ui/bridge.rs for the Rust handler.
-    callback drag-window();
 
     // Workspace tab callbacks
     callback switch-tab(string);
@@ -125,7 +110,4 @@ export global AppBridge {
     callback generate-lesson(string /*daily|weekly*/);
     callback save-settings();
     callback save-persona();
-
-    // Tier 2 — open the command palette from the overlay's PALETTE button.
-    callback open-palette();
 }
