@@ -16,6 +16,7 @@
 slint::include_modules!();
 
 pub mod bridge;
+mod event_pump;
 pub mod overlay_window;
 pub mod palette_window;
 pub mod pencil_controller;

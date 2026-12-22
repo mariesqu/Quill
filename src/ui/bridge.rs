@@ -6,8 +6,9 @@
 //! other window construct their own independent `SharedGlobals` instance —
 //! see `i-slint-compiler/generator/rust.rs:1645`. That means every state
 //! write must hit EVERY `AppBridge` instance (the event pump does this via
-//! `apply_to_all`), and every callback must be registered on the windows
-//! that can fire it (the command forwarder does this via `install_on_*`).
+//! `apply_to_all`; only streamed text skips the palette, which never shows
+//! it), and every callback must be registered on the windows that can fire
+//! it (the command forwarder does this via `install_on_*`).
 //!
 //! ## Three-tier window model
 //! - **Overlay** (Tier 1): ephemeral, hotkey-summoned, near-caret.
@@ -29,6 +30,7 @@ use tokio::sync::mpsc;
 
 use crate::platform::{screen, window as native_window};
 use crate::state::{AppState, UiCommand, UiEvent};
+use crate::ui::event_pump::{self, Work};
 use crate::ui::{AppBridge, OverlayWindow, PaletteWindow, WorkspaceWindow};
 
 // ── Seed ──────────────────────────────────────────────────────────────────────
@@ -180,31 +182,26 @@ fn position_overlay(overlay: &OverlayWindow, anchor: Option<crate::platform::tra
 // ── Event pump ────────────────────────────────────────────────────────────────
 
 /// Spawn a tokio task that drains `rx` and mirrors each `UiEvent` into
-/// every window's `AppBridge` via `slint::invoke_from_event_loop`.
+/// every window's `AppBridge` via `slint::invoke_from_event_loop`. Streamed
+/// text is merged to one update per frame; see `event_pump`.
 ///
-/// `state` is shared with the engine. For events like `StreamChunk` the
-/// bridge reads the current authoritative buffer from `AppState` instead
-/// of round-tripping through each window's own `AppBridge.stream-buffer`
-/// getter — that earlier pattern was O(N²) in total response length
-/// across 3 windows per chunk. Reading once from AppState and pushing
-/// the same `SharedString` clone to each window is O(N) per chunk.
+/// `_state` is unused: the pump collects the streamed text itself.
 pub fn spawn_event_pump(
     workspace: &WorkspaceWindow,
     overlay: &OverlayWindow,
     palette: &PaletteWindow,
-    state: Arc<Mutex<AppState>>,
-    mut rx: mpsc::UnboundedReceiver<UiEvent>,
+    _state: Arc<Mutex<AppState>>,
+    rx: mpsc::UnboundedReceiver<UiEvent>,
     rt: &tokio::runtime::Handle,
 ) {
     let weak_workspace = workspace.as_weak();
     let weak_overlay = overlay.as_weak();
     let weak_palette = palette.as_weak();
     rt.spawn(async move {
-        while let Some(event) = rx.recv().await {
+        event_pump::run(rx, |work| {
             let weak_workspace = weak_workspace.clone();
             let weak_overlay = weak_overlay.clone();
             let weak_palette = weak_palette.clone();
-            let state = Arc::clone(&state);
             let _ = slint::invoke_from_event_loop(move || {
                 let Some(workspace) = weak_workspace.upgrade() else {
                     return;
@@ -215,18 +212,45 @@ pub fn spawn_event_pump(
                 let Some(palette) = weak_palette.upgrade() else {
                     return;
                 };
-                apply_event_on_ui_thread(&workspace, &overlay, &palette, &state, event);
+                match work {
+                    Work::Event(event) => {
+                        apply_event_on_ui_thread(&workspace, &overlay, &palette, event)
+                    }
+                    Work::Text(update) => {
+                        if let Some(text) = update.take() {
+                            show_stream_text(&workspace, &overlay, text);
+                        }
+                    }
+                }
             });
-        }
+        })
+        .await;
         tracing::debug!("UiEvent pump shutting down — channel closed");
     });
+}
+
+/// Show the streamed text in the two windows that render it (the palette does
+/// not).
+///
+/// Hidden windows are included so they are current whenever they are opened. It
+/// costs them only a shared pointer and a comparison: Slint lays out and paints
+/// text when the window is drawn. The only hook for "about to be drawn" is a
+/// rendering notifier, which turns off Skia's partial rendering.
+fn show_stream_text(
+    workspace: &WorkspaceWindow,
+    overlay: &OverlayWindow,
+    text: slint::SharedString,
+) {
+    workspace
+        .global::<AppBridge>()
+        .set_stream_buffer(text.clone());
+    overlay.global::<AppBridge>().set_stream_buffer(text);
 }
 
 fn apply_event_on_ui_thread(
     workspace: &WorkspaceWindow,
     overlay: &OverlayWindow,
     palette: &PaletteWindow,
-    state: &Arc<Mutex<AppState>>,
     event: UiEvent,
 ) {
     match event {
@@ -315,17 +339,8 @@ fn apply_event_on_ui_thread(
                 b.set_stream_buffer("".into());
             });
         }
-        UiEvent::StreamChunk { text: _ } => {
-            // AppState.stream_buffer is the canonical buffer — streaming.rs
-            // pushes every chunk into it BEFORE emitting this event. Read
-            // once and broadcast, avoiding per-window get-modify-set (which
-            // was O(buffer_length * 3 windows) per chunk — quadratic over
-            // a full stream).
-            let full: slint::SharedString = state.lock().unwrap().stream_buffer.clone().into();
-            apply_to_all(workspace, overlay, palette, |b| {
-                b.set_stream_buffer(full.clone());
-            });
-        }
+        // The pump turns chunks into `Work::Text`.
+        UiEvent::StreamChunk { .. } => {}
         UiEvent::StreamDone {
             full_text,
             entry_id,
