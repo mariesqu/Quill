@@ -221,10 +221,12 @@ fn asks_before_reading(access: NSPasteboardAccessBehavior) -> Result<bool> {
     }
 }
 
+const ACCESS_SETTING: &str = "System Settings > Privacy & Security > Paste from Other Apps";
+
 fn no_access() -> anyhow::Error {
     // The place comes first: a toast cuts long messages off.
     anyhow!(
-        "System Settings > Privacy & Security > Paste from Other Apps: always allow Quill, \
+        "{ACCESS_SETTING}: always allow Quill, \
          so that it can read the clipboard and put it back"
     )
 }
@@ -347,7 +349,11 @@ static READING: Mutex<Vec<(String, isize)>> = Mutex::new(Vec::new());
 fn read(name: &str, outline: &Outline, wanted: &[Wanted]) -> Result<Vec<Option<Vec<u8>>>> {
     let stuck = || {
         if outline.asks {
-            no_access()
+            // Nothing tells the two apart.
+            anyhow!(
+                "no answer. Either the app it was copied from hangs, or macOS is asking whether \
+                 Quill may read the clipboard. To allow that for good: {ACCESS_SETTING}"
+            )
         } else {
             anyhow!("the app it was copied from is not answering")
         }

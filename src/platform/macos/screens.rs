@@ -81,7 +81,11 @@ pub fn work_area_for_rect(rect: ScreenRect) -> Option<ScreenRect> {
 }
 
 pub fn work_area_for_foreground() -> Option<ScreenRect> {
-    let window = apps::frontmost_pid().ok().flatten().and_then(front_window);
+    let front = apps::frontmost_pid().unwrap_or_else(|e| {
+        tracing::debug!("frontmost app unavailable: {e:#}");
+        None
+    });
+    let window = front.and_then(front_window);
     log_unavailable(work_area_near(window))
 }
 

@@ -362,6 +362,87 @@ async fn confirm_replace_pastes_last_result() {
     assert_eq!(h.replace.last().as_deref(), Some("Hola mundo"));
 }
 
+/// Only Replace needs the whitespace around the selection: without it, the
+/// result would touch the next word.
+#[tokio::test]
+async fn the_whitespace_around_a_selection_comes_back_only_with_replace() {
+    for (before, after) in [("", " "), ("\t", "\r\n"), (" \u{a0}", "\n\n"), ("", "")] {
+        let (provider, mut calls) = ControlledProvider::new();
+        let mut h = build_harness(
+            Arc::new(FakeCapture::with_text(&format!("{before}two words{after}"))),
+            Arc::new(FakeContext::default()),
+            Arc::new(provider),
+        );
+        call_handle_hotkey(h.engine.clone()).await;
+        let events = drain_events(&mut h.rx).await;
+        assert!(
+            matches!(&events[..], [UiEvent::ShowOverlay { text, .. }] if text == "two words"),
+            "{events:?}"
+        );
+        let run = tokio::spawn({
+            let engine = h.engine.clone();
+            async move { engine.handle_command(mode("rewrite")).await }
+        });
+        let call = within("a provider call", calls.recv()).await.unwrap();
+        assert!(call.user.ends_with("\n---\ntwo words"), "{:?}", call.user);
+        call.complete("result");
+        run.await.unwrap();
+        // Copy takes this text.
+        let done = drain_events(&mut h.rx).await.pop();
+        assert!(
+            matches!(&done, Some(UiEvent::StreamDone { full_text, .. }) if full_text == "result"),
+            "{done:?}"
+        );
+        h.engine.handle_command(REPLACE).await;
+        let whole = |text: &str| Some(format!("{before}{text}{after}"));
+        assert_eq!(h.replace.last(), whole("result"));
+        h.engine.handle_command(replace_with("chosen")).await;
+        assert_eq!(h.replace.last(), whole("chosen"));
+
+        // The next text has nothing of it.
+        call_handle_hotkey(h.engine.clone()).await;
+        assert_eq!(h.state.lock().unwrap().margins, ["", ""]);
+    }
+}
+
+#[tokio::test]
+async fn a_selection_of_only_whitespace_is_no_selection() {
+    let mut h = build_harness(
+        Arc::new(FakeCapture::with_text(" \r\n\t")),
+        Arc::new(FakeContext::default()),
+        Arc::new(FakeProvider::with_chunks(Vec::<String>::new())),
+    );
+    call_handle_hotkey(h.engine.clone()).await;
+    let events = drain_events(&mut h.rx).await;
+    assert!(
+        matches!(
+            &events[..],
+            [UiEvent::ShowOverlay { text, suggestion: None, .. }] if text.is_empty()
+        ),
+        "{events:?}"
+    );
+    assert_eq!(h.state.lock().unwrap().margins, ["", ""]);
+}
+
+/// The reason travels with its capture, so no other one can take it.
+#[tokio::test]
+async fn a_failed_capture_says_why_on_the_card() {
+    let mut h = build_harness(
+        Arc::new(FakeCapture::failing("no permission")),
+        Arc::new(FakeContext::default()),
+        Arc::new(FakeProvider::with_chunks(Vec::<String>::new())),
+    );
+    for (reasons, why) in [(1, "it failed"), (0, "nothing was selected")] {
+        call_handle_hotkey(h.engine.clone()).await;
+        let events = drain_events(&mut h.rx).await;
+        assert!(matches!(events[0], UiEvent::ShowOverlay { .. }));
+        let is_reason =
+            |e: &&UiEvent| matches!(e, UiEvent::Error { message } if message == "no permission");
+        assert_eq!(events.iter().filter(is_reason).count(), reasons, "{why}");
+        assert_eq!(events.len(), 1 + reasons);
+    }
+}
+
 /// A Replace with only some of the changes of the result.
 fn replace_with(chosen: &str) -> UiCommand {
     let chosen = Some(chosen.into());

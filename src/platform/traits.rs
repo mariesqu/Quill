@@ -19,13 +19,17 @@ use crate::state::FocusSnapshot;
 /// Result of capturing selected text from the currently focused control.
 #[derive(Debug, Clone, Default)]
 pub struct CaptureResult {
-    /// The captured text. Empty if nothing was captured.
+    /// The captured text with all its outer whitespace, which Replace has to
+    /// put back. Empty if nothing but whitespace was selected.
     pub text: String,
     /// Screen-space rectangle of the selection, if UIA could provide it.
     /// Used to anchor the overlay to the user's focus.
     pub anchor: Option<ScreenRect>,
     /// Which code path produced this result — useful for diagnostics.
     pub source: CaptureSource,
+    /// Why the selection could not be read, in words for the user. `None` if
+    /// it was read or nothing was selected.
+    pub failure: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]

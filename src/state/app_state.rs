@@ -49,6 +49,10 @@ impl OperationSlot {
         self.current.send_replace(None).is_some()
     }
 
+    pub fn is_running(&self) -> bool {
+        self.current.borrow().is_some()
+    }
+
     pub fn is_current(&self, op: &Operation) -> bool {
         *self.current.borrow() == Some(op.id)
     }
@@ -97,6 +101,9 @@ pub struct HistorySearch {
 pub struct AppState {
     // Session (reset on every hotkey trigger)
     pub selected_text: String,
+    /// The whitespace around the captured text. Neither shown nor sent to the
+    /// model, but Replace has to put it back.
+    pub margins: [String; 2],
     pub last_result: String,
     pub last_app_hint: String,
     pub last_entry_id: Option<i64>,
@@ -133,6 +140,7 @@ impl AppState {
     /// previous session.
     pub fn reset_session(&mut self) {
         self.selected_text.clear();
+        self.margins = Default::default();
         self.last_result.clear();
         self.last_app_hint.clear();
         self.last_entry_id = None;

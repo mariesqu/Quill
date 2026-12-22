@@ -240,7 +240,7 @@ impl Platform for Fake {
 fn capture_returns_as_soon_as_the_copy_lands_and_restores() {
     let (board, custody) = (Fake::holding(text("old")), Custody::default());
     let board = board.writes_at(15, text(" new \n"));
-    assert_eq!(board.capture(&custody).unwrap().as_deref(), Some("new"));
+    assert_eq!(board.capture(&custody).unwrap().as_deref(), Some(" new \n"));
     assert_eq!(Platform::now(&board), ms(15));
     assert_eq!(board.items(), text("old"));
 }
@@ -250,6 +250,31 @@ fn copying_the_text_already_on_the_clipboard_is_still_a_capture() {
     let (board, custody) = (Fake::holding(text("same")), Custody::default());
     let board = board.writes_at(10, text("same"));
     assert_eq!(board.capture(&custody).unwrap().as_deref(), Some("same"));
+}
+
+#[test]
+fn a_selection_of_only_whitespace_is_none_and_is_undone() {
+    let (board, custody) = (Fake::holding(text("old")), Custody::default());
+    let board = board.writes_at(15, text(" \r\n"));
+    assert_eq!(board.capture(&custody).unwrap(), None);
+    assert_eq!(board.items(), text("old"));
+}
+
+#[test]
+fn without_another_thread_the_caller_puts_the_clipboard_back() {
+    let (board, custody) = (Fake::holding(image()), Custody::default());
+    board.paste(&custody, "result").unwrap();
+    custody.tend_in_background(&board, || Err(std::io::Error::other("no threads left")));
+    assert_eq!(board.items(), image());
+    // The next operation asks for a thread again.
+    board.paste(&custody, "result").unwrap();
+    let started = AtomicBool::new(false);
+    custody.tend_in_background(&board, || {
+        started.store(true, Ordering::SeqCst);
+        Ok(())
+    });
+    assert!(started.load(Ordering::SeqCst));
+    assert_ne!(board.items(), image(), "that is up to the thread");
 }
 
 #[test]
@@ -1074,10 +1099,10 @@ fn a_real_pasteboard_captures_text_and_returns_an_empty_clipboard() {
     let captured = custody.capture(&private, move || {
         let board = NSPasteboard::pasteboardWithName(&NSString::from_str(&name));
         let board = Pasteboard(board);
-        board.replace(&text(" first\n"), board.count());
+        board.replace(&text(" first\r\n"), board.count());
         Ok(())
     });
-    assert_eq!(captured.unwrap().as_deref(), Some("first"));
+    assert_eq!(captured.unwrap().as_deref(), Some(" first\r\n"));
     assert_eq!(private.items(), Items::new());
 }
 
@@ -1274,18 +1299,27 @@ fn when_macos_asks_about_access_the_message_says_so() {
     let ask = |outline: &Outline| {
         let started = Instant::now();
         let error = private.read_all(outline).unwrap_err().to_string();
-        assert!(error.starts_with(place), "{error}");
         assert!(started.elapsed() < ms(600));
+        error
     };
-    // macOS waits for the user's answer.
-    ask(&outline);
+    // The app hangs, or macOS waits for the user's answer.
+    let error = ask(&outline);
+    assert!(
+        error.contains("the app it was copied from hangs"),
+        "{error}"
+    );
+    assert!(
+        error.contains("macOS is asking") && error.ends_with(place),
+        "{error}"
+    );
     // Refused: nothing at all can be read.
     app.quit();
     std::thread::sleep(ms(100));
     for item in &mut outline.items {
         item.retain(|kind| kind != TEXT);
     }
-    ask(&outline);
+    let error = ask(&outline);
+    assert!(error.starts_with(place), "{error}");
 }
 
 /// "Might ask" is what macOS reports for an app that never caused an alert.

@@ -21,9 +21,15 @@ fn with_control<E>(mut send: impl FnMut(Step) -> Result<(), E>) -> Result<(), E>
     clicked.and(released)
 }
 
-/// The shared connection, or why there is none.
-fn available<T>(connection: Option<&mut T>) -> Result<&mut T, String> {
-    connection.ok_or_else(|| "Enigo not available on this platform".to_string())
+/// Send a shortcut with Control over `connection`. Any key that fails is an
+/// error.
+fn send_shortcut<T>(
+    connection: Option<&mut T>,
+    mut send: impl FnMut(&mut T, Step) -> Result<(), String>,
+) -> Result<(), String> {
+    let connection =
+        connection.ok_or_else(|| "Enigo not available on this platform".to_string())?;
+    with_control(|step| send(connection, step))
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -32,7 +38,7 @@ mod system {
 
     use enigo::{Direction, Key, Keyboard};
 
-    use super::{available, with_control, Step};
+    use super::{send_shortcut, Step};
 
     /// Process-wide cached `Enigo` instance shared by `simulate_copy`
     /// and `simulate_paste`. Creating a new `Enigo` opens an
@@ -45,34 +51,26 @@ mod system {
     static SHARED_ENIGO: LazyLock<Mutex<Option<enigo::Enigo>>> =
         LazyLock::new(|| Mutex::new(enigo::Enigo::new(&enigo::Settings::default()).ok()));
 
-    fn send(e: &mut enigo::Enigo, letter: char, step: Step) -> Result<(), String> {
-        match step {
-            Step::HoldControl => e.key(Key::Control, Direction::Press),
-            Step::ClickLetter => e.key(Key::Unicode(letter), Direction::Click),
-            Step::ReleaseControl => e.key(Key::Control, Direction::Release),
-        }
-        .map_err(|e| e.to_string())
-    }
-
-    /// Fails only when no key can be sent at all. A single failed key shows
-    /// up as an unchanged clipboard.
-    pub(crate) fn simulate_copy() -> Result<(), String> {
+    fn simulate(letter: char) -> Result<(), String> {
         let mut guard = SHARED_ENIGO
             .lock()
             .map_err(|e| format!("Enigo mutex poisoned: {e}"))?;
-        let e = available(guard.as_mut())?;
-        with_control(|step| {
-            let _ = send(e, 'c', step);
-            Ok(())
+        send_shortcut(guard.as_mut(), |e, step| {
+            match step {
+                Step::HoldControl => e.key(Key::Control, Direction::Press),
+                Step::ClickLetter => e.key(Key::Unicode(letter), Direction::Click),
+                Step::ReleaseControl => e.key(Key::Control, Direction::Release),
+            }
+            .map_err(|e| e.to_string())
         })
     }
 
+    pub(crate) fn simulate_copy() -> Result<(), String> {
+        simulate('c')
+    }
+
     pub(crate) fn simulate_paste() -> Result<(), String> {
-        let mut guard = SHARED_ENIGO
-            .lock()
-            .map_err(|e| format!("Enigo mutex poisoned: {e}"))?;
-        let e = available(guard.as_mut())?;
-        with_control(|step| send(e, 'v', step))
+        simulate('v')
     }
 }
 
@@ -85,7 +83,7 @@ mod tests {
     /// The steps sent when `failing` fails, and the result.
     fn run(failing: Option<Step>) -> (Vec<Step>, Result<(), String>) {
         let mut sent = Vec::new();
-        let result = with_control(|step| {
+        let result = send_shortcut(Some(&mut sent), |sent, step| {
             sent.push(step);
             if failing == Some(step) {
                 return Err(format!("{step:?} failed"));
@@ -102,7 +100,7 @@ mod tests {
     }
 
     #[test]
-    fn a_shortcut_holds_clicks_and_releases() {
+    fn no_letter_is_sent_unless_control_is_held() {
         assert_eq!(run(None), (ALL.to_vec(), Ok(())));
         assert!(run(Some(Step::ReleaseControl)).1.is_err());
         let failed = Err("HoldControl failed".to_owned());
@@ -114,8 +112,7 @@ mod tests {
 
     #[test]
     fn a_missing_keyboard_connection_is_an_error() {
-        let error = available::<()>(None).unwrap_err();
+        let error = send_shortcut::<()>(None, |_, _| panic!("sent")).unwrap_err();
         assert_eq!(error, "Enigo not available on this platform");
-        assert!(available(Some(&mut ())).is_ok());
     }
 }

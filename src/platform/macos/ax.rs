@@ -139,10 +139,7 @@ impl Element {
     }
 
     fn selected_text(&self) -> Option<String> {
-        let value = self.attribute("AXSelectedText")?;
-        let text = value.downcast_ref::<CFString>()?.to_string();
-        let text = text.trim();
-        (!text.is_empty()).then(|| text.to_owned())
+        selection_in(&*self.attribute("AXSelectedText")?)
     }
 
     fn selection_bounds(&self) -> Option<PointRect> {
@@ -171,6 +168,12 @@ impl Element {
             unpack(&size, AX_VALUE_CGSIZE, CGSize::default())?,
         ))
     }
+}
+
+/// The text with its outer whitespace. Only whitespace counts as nothing.
+fn selection_in(value: &CFType) -> Option<String> {
+    let text = value.downcast_ref::<CFString>()?.to_string();
+    (!text.trim().is_empty()).then_some(text)
 }
 
 /// Take ownership of the result of a "copy" function.
@@ -279,6 +282,16 @@ mod tests {
 
         let text = CFString::from_str("not a value");
         assert_eq!(unpack(&text, AX_VALUE_CFRANGE, empty), None);
+    }
+
+    #[test]
+    fn a_selection_keeps_its_outer_whitespace() {
+        let read = |text: &str| selection_in(CFString::from_str(text).as_ref());
+        for text in ["word ", "\tline\r\n", "\u{a0}a\n\n"] {
+            assert_eq!(read(text).as_deref(), Some(text));
+        }
+        assert_eq!(read(" \r\n\t"), None);
+        assert_eq!(selection_in(CFBoolean::new(true).as_ref()), None);
     }
 
     #[test]

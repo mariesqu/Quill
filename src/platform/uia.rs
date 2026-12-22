@@ -99,12 +99,8 @@ impl Uia {
             combined.push_str(&s);
         }
 
-        let trimmed = combined.trim().to_owned();
-        if trimmed.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some(trimmed))
-        }
+        // Outer whitespace belongs to the selection; only whitespace is none.
+        Ok(Some(combined).filter(|text| !text.trim().is_empty()))
     }
 
     /// Return the bounding rectangle of the current text selection (union of

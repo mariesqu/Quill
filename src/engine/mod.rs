@@ -127,6 +127,7 @@ impl Engine {
         let op = s.begin_stream(mode, language);
         if let Source::Workspace { text } = source {
             s.selected_text = text.clone();
+            s.margins = Default::default();
             // The text did not come from another app and must not go there.
             s.last_app_hint.clear();
             s.focus_target = None;
@@ -349,9 +350,9 @@ impl Engine {
                 tutor_flow::generate_lesson(self.clone(), period).await;
             }
             ConfirmReplace { chosen } => {
-                let (last_result, focus_target) = {
+                let (last_result, focus_target, [before, after]) = {
                     let s = self.state().lock().unwrap();
-                    (s.last_result.clone(), s.focus_target)
+                    (s.last_result.clone(), s.focus_target, s.margins.clone())
                 };
                 let text = chosen.unwrap_or_else(|| last_result.clone());
                 if !last_result.is_empty() && !text.is_empty() {
@@ -382,7 +383,9 @@ impl Engine {
                     //   5. Paste.
                     self.emit(crate::state::UiEvent::DismissOverlay);
                     tokio::time::sleep(std::time::Duration::from_millis(60)).await;
-                    if let Err(e) = self.replace().paste(&text, focus_target).await {
+                    // Without it, the result would touch the next word.
+                    let whole = format!("{before}{text}{after}");
+                    if let Err(e) = self.replace().paste(&whole, focus_target).await {
                         // Under the lock, so that a new capture either comes
                         // first and is seen here, or is shown after this.
                         let s = self.state().lock().unwrap();

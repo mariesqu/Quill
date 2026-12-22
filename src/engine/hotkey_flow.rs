@@ -85,7 +85,16 @@ pub async fn handle_hotkey_with_focus(engine: Engine, pre_captured_focus: Option
     let context_fut = tokio::task::spawn_blocking(move || ctx_probe.active_context());
     let (capture, ctx_res) = tokio::join!(capture_fut, context_fut);
     let context = ctx_res.unwrap_or_default();
-    let text = capture.text;
+    // Only the text itself is shown and sent. A blank one is no text.
+    let text = capture.text.trim().to_owned();
+    let margins = if text.is_empty() {
+        Default::default()
+    } else {
+        let (start, rest) = capture
+            .text
+            .split_at(capture.text.len() - capture.text.trim_start().len());
+        [start.to_owned(), rest[text.len()..].to_owned()]
+    };
     // NOTE: we log `captured_len` but NOT the text content itself — the log
     // file at ~/.quill/quill.log is often shared for support, and the
     // captured text can be sensitive (email drafts, private messages).
@@ -126,6 +135,7 @@ pub async fn handle_hotkey_with_focus(engine: Engine, pre_captured_focus: Option
         let mut s = engine.state().lock().unwrap();
         s.reset_session();
         s.selected_text = text.clone();
+        s.margins = margins;
         s.last_app_hint = context.hint.clone();
         s.focus_target = focus_snapshot;
     }
@@ -143,4 +153,9 @@ pub async fn handle_hotkey_with_focus(engine: Engine, pre_captured_focus: Option
         suggestion,
         anchor_rect,
     });
+    // A failed capture looks like an empty selection. Say why on the card, for
+    // example that the permission is missing.
+    if let Some(message) = capture.failure {
+        engine.emit(UiEvent::Error { message });
+    }
 }

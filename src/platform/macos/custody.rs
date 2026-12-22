@@ -297,7 +297,7 @@ impl Custody {
                 break Ok(None);
             }
             match platform.read_text(outline) {
-                Ok(text) => break Ok(Some(text.trim().to_owned())),
+                Ok(text) => break Ok(Some(text)),
                 // Some apps announce the text before they add it.
                 Err(_) if platform.now() - started < CONTENT_TIMEOUT => {
                     platform.sleep(POLL_INTERVAL);
@@ -380,7 +380,7 @@ impl Custody {
     }
 
     /// The text that `copy` puts on the clipboard, or `None` when it copies
-    /// nothing. `copy` runs on the main thread. Call [`Custody::tend`]
+    /// nothing but whitespace. `copy` runs on the main thread. Call [`Custody::tend`]
     /// afterwards, also after an error.
     pub fn capture(
         &self,
@@ -418,7 +418,7 @@ impl Custody {
                     if outline.has_files() || !(outline.has_text() || outline.is_empty()) {
                         bail!("files or an image are selected, and Quill works with text");
                     }
-                    return text.map(|text| text.filter(|text| !text.is_empty()));
+                    return text.map(|text| text.filter(|text| !text.trim().is_empty()));
                 }
                 Next::Save => bail!("the clipboard changed while a key or button was pressed or another app used it, \
                      so Quill left it alone; try again"),
@@ -461,8 +461,25 @@ impl Custody {
         })
     }
 
-    /// `true` if the caller has to start a thread for [`Custody::tend`].
-    pub fn needs_tending(&self) -> bool {
+    /// Finish in the background what the last operation left to do. `start`
+    /// runs [`Custody::tend`] on a new thread. If there can be none, the caller
+    /// does the work itself, which may take seconds: the user's clipboard
+    /// matters more.
+    pub fn tend_in_background(
+        &self,
+        platform: &impl Platform,
+        start: impl FnOnce() -> std::io::Result<()>,
+    ) {
+        if self.needs_tending() {
+            if let Err(e) = start() {
+                tracing::warn!("no thread to put the clipboard back: {e}");
+                self.tend(platform);
+            }
+        }
+    }
+
+    /// `true` if the caller has to see to it that [`Custody::tend`] runs.
+    fn needs_tending(&self) -> bool {
         let mut ledger = self.ledger.lock().unwrap();
         ledger.held.is_some() && !std::mem::replace(&mut ledger.tended, true)
     }

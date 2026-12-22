@@ -52,13 +52,14 @@ pub fn close() -> Result<()> {
 
 /// Finish in the background what the last operation left to do.
 fn tend() {
-    if CUSTODY.needs_tending() {
-        std::thread::spawn(|| CUSTODY.tend(&General));
-    }
+    CUSTODY.tend_in_background(&General, || {
+        let thread = std::thread::Builder::new().name("quill-clipboard-tend".into());
+        thread.spawn(|| CUSTODY.tend(&General)).map(|_| ())
+    });
 }
 
 /// The system clipboard and clock.
-struct General;
+pub(super) struct General;
 
 impl Platform for General {
     fn on_main<R: Send + 'static>(

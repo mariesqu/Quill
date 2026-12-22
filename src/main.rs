@@ -419,12 +419,7 @@ fn register_hotkey(
         }
         let engine = engine.clone();
         rt.spawn(async move {
-            crate::engine::hotkey_flow::handle_hotkey(engine.clone()).await;
-            // A failed capture looks like an empty selection. Say why on the
-            // card, for example that the permission is missing.
-            if let Some(message) = crate::platform::capture::take_failure() {
-                engine.emit(UiEvent::Error { message });
-            }
+            crate::engine::hotkey_flow::handle_hotkey(engine).await;
         });
     }));
 

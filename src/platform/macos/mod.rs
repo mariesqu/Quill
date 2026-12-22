@@ -12,6 +12,7 @@ mod custody;
 pub(super) mod geometry;
 pub(super) mod keys;
 pub(super) mod main_thread;
+pub(super) mod monitor;
 mod pasteboard;
 pub(super) mod screens;
 mod termination;

@@ -44,6 +44,13 @@ use std::sync::atomic::AtomicU64;
 #[cfg(not(target_os = "macos"))]
 pub(crate) static PASTE_GENERATION: AtomicU64 = AtomicU64::new(0);
 
+/// The clipboard monitor of macOS; see `core::clipboard`, which has the one of
+/// the other systems.
+#[cfg(target_os = "macos")]
+pub fn watch_clipboard(tx: &tokio::sync::mpsc::Sender<String>) {
+    macos::monitor::watch(tx);
+}
+
 /// Error returned by operations that have no backend on this system yet.
 #[cfg(not(any(windows, target_os = "macos")))]
 pub(crate) fn unsupported(operation: &str) -> anyhow::Error {

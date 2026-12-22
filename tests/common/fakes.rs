@@ -32,6 +32,16 @@ impl FakeCapture {
                     bottom: 240,
                 }),
                 source: CaptureSource::Uia,
+                failure: None,
+            }]),
+        }
+    }
+
+    pub fn failing(why: &str) -> Self {
+        Self {
+            queue: Mutex::new(vec![CaptureResult {
+                failure: Some(why.into()),
+                ..CaptureResult::default()
             }]),
         }
     }
