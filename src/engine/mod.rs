@@ -14,6 +14,9 @@ use crate::core::config::Config;
 use crate::core::modes::{ChainConfig, ModeConfig};
 
 pub mod compare;
+mod history_flow;
+#[cfg(test)]
+mod history_tests;
 pub mod hotkey_flow;
 pub mod streaming;
 pub mod tutor_flow;
@@ -27,6 +30,9 @@ use crate::platform::traits::{ContextProbe, TextCapture, TextReplace};
 use crate::providers::Provider;
 use crate::state::app_state::{Operation, ToastKind};
 use crate::state::{AppState, UiEvent};
+
+/// How many entries the History tab asks for at once.
+pub const HISTORY_PAGE: usize = 100;
 
 /// Cheap-to-clone handle to the running engine. Internally an `Arc<EngineInner>`.
 #[derive(Clone)]
@@ -413,80 +419,30 @@ impl Engine {
                 self.emit(crate::state::UiEvent::DismissWorkspace);
             }
             LoadHistory { limit } => {
-                // SQLite calls are blocking. Running them directly on a
-                // tokio worker stalls the scheduler; spawn_blocking moves
-                // them to the dedicated blocking pool.
-                let result =
-                    tokio::task::spawn_blocking(move || crate::core::history::get_recent(limit))
-                        .await;
-                match result {
-                    Ok(Ok(entries)) => {
-                        self.state().lock().unwrap().history_entries = entries.clone();
-                        self.emit(crate::state::UiEvent::HistoryLoaded(entries));
-                    }
-                    Ok(Err(e)) => {
-                        self.emit(crate::state::UiEvent::Error {
-                            message: format!("History load failed: {e}"),
-                        });
-                    }
-                    Err(e) => {
-                        self.emit(crate::state::UiEvent::Error {
-                            message: format!("History load task failed: {e}"),
-                        });
-                    }
-                }
+                history_flow::search(self, 0, String::new(), limit).await;
+            }
+            SearchHistory {
+                request,
+                query,
+                limit,
+            } => {
+                history_flow::search(self, request, query, limit).await;
+            }
+            MoreHistory => {
+                history_flow::more(self, HISTORY_PAGE).await;
+            }
+            OpenHistoryEntry { entry_id } => {
+                history_flow::open(self, entry_id).await;
             }
             ToggleFavorite { entry_id } => {
-                let result = tokio::task::spawn_blocking(move || {
-                    crate::core::history::toggle_favorite(entry_id)
-                })
-                .await;
-                match result {
-                    Ok(Ok(new_state)) => {
-                        // Mirror into AppState so the Slint list can re-render.
-                        let mut s = self.state().lock().unwrap();
-                        if let Some(entry) = s.history_entries.iter_mut().find(|e| e.id == entry_id)
-                        {
-                            entry.favorited = new_state;
-                        }
-                        drop(s);
-                        self.emit(crate::state::UiEvent::HistoryEntryUpdated {
-                            id: entry_id,
-                            favorited: new_state,
-                        });
-                    }
-                    Ok(Err(e)) => {
-                        self.emit(crate::state::UiEvent::Error {
-                            message: format!("Toggle favorite failed: {e}"),
-                        });
-                    }
-                    Err(e) => {
-                        self.emit(crate::state::UiEvent::Error {
-                            message: format!("Toggle favorite task failed: {e}"),
-                        });
-                    }
-                }
+                history_flow::toggle_favorite(self, entry_id).await;
             }
-            ExportHistory { format: fmt, path } => {
-                // Export walks the full history table + writes the file —
-                // both blocking. Run on the blocking pool.
-                let path_for_msg = path.clone();
-                let result = tokio::task::spawn_blocking(move || match fmt.as_str() {
-                    "json" => export_history_json(&path),
-                    "csv" => export_history_csv(&path),
-                    "md" => export_history_md(&path),
-                    other => Err(anyhow::anyhow!("unknown export format: {other}")),
-                })
-                .await;
-                let msg = match result {
-                    Ok(Ok(())) => format!("Exported to {}", path_for_msg.display()),
-                    Ok(Err(e)) => format!("Export failed: {e}"),
-                    Err(e) => format!("Export task failed: {e}"),
-                };
-                self.emit(crate::state::UiEvent::Toast {
-                    kind: crate::state::app_state::ToastKind::Info,
-                    message: msg,
-                });
+            ExportHistory {
+                entry_id,
+                format,
+                path,
+            } => {
+                history_flow::export(self, entry_id, format, path).await;
             }
             SaveConfig { updates } => {
                 let _w = self.inner.config_write_lock.lock().await;
@@ -548,38 +504,6 @@ impl Engine {
                     message,
                 });
             }
-            SwitchTab { tab } => {
-                // The bridge's local handler has already updated the Slint
-                // side (AppBridge.current-tab). Routing through the engine
-                // lets tab-switch side effects (e.g. auto-load history on
-                // entering the History tab) hook here.
-                if tab == "history" {
-                    // Inlined rather than re-dispatched as another UiCommand
-                    // so the tab switch and the history load are observed
-                    // atomically by the UI. SQLite is blocking — run the
-                    // get_recent call on the blocking pool so we don't stall
-                    // a tokio worker.
-                    let result =
-                        tokio::task::spawn_blocking(move || crate::core::history::get_recent(100))
-                            .await;
-                    match result {
-                        Ok(Ok(entries)) => {
-                            self.state().lock().unwrap().history_entries = entries.clone();
-                            self.emit(crate::state::UiEvent::HistoryLoaded(entries));
-                        }
-                        Ok(Err(e)) => {
-                            self.emit(crate::state::UiEvent::Error {
-                                message: format!("History load failed: {e}"),
-                            });
-                        }
-                        Err(e) => {
-                            self.emit(crate::state::UiEvent::Error {
-                                message: format!("History load task failed: {e}"),
-                            });
-                        }
-                    }
-                }
-            }
         }
     }
 }
@@ -592,68 +516,4 @@ pub(crate) async fn until_stopped<T>(op: &Operation, work: impl Future<Output = 
         _ = op.stopped() => None,
         out = work => Some(out),
     }
-}
-
-// ── History export helpers ───────────────────────────────────────────────────
-
-fn export_history_json(dest: &std::path::Path) -> anyhow::Result<()> {
-    let entries = crate::core::history::get_all_entries()?;
-    let json = serde_json::to_string_pretty(&entries)?;
-    std::fs::create_dir_all(dest.parent().unwrap_or(std::path::Path::new(".")))?;
-    std::fs::write(dest, json)?;
-    Ok(())
-}
-
-fn export_history_csv(dest: &std::path::Path) -> anyhow::Result<()> {
-    // RFC 4180: CRLF line terminators between records, fields wrapped in
-    // double quotes, inner quotes doubled. Literal newlines inside quoted
-    // fields are LEGAL — we normalise any `\r\n` inside a field to `\n` so
-    // Excel doesn't break the row boundary, but we keep the `\n`s because
-    // stripping them would mangle multi-line rewrites.
-    let entries = crate::core::history::get_all_entries()?;
-    let mut out = String::from("id,timestamp,mode,language,original,output,favorited\r\n");
-    for e in entries {
-        let original = e.original_text.replace("\r\n", "\n");
-        let output = e.output_text.replace("\r\n", "\n");
-        let fields = [
-            e.id.to_string(),
-            e.timestamp,
-            e.mode.unwrap_or_default(),
-            e.language.unwrap_or_default(),
-            original,
-            output,
-            if e.favorited { "1".into() } else { "0".into() },
-        ];
-        for (i, f) in fields.iter().enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
-            out.push('"');
-            out.push_str(&f.replace('"', "\"\""));
-            out.push('"');
-        }
-        out.push_str("\r\n");
-    }
-    std::fs::create_dir_all(dest.parent().unwrap_or(std::path::Path::new(".")))?;
-    std::fs::write(dest, out)?;
-    Ok(())
-}
-
-fn export_history_md(dest: &std::path::Path) -> anyhow::Result<()> {
-    let entries = crate::core::history::get_all_entries()?;
-    let mut out = String::from("# Quill History Export\n\n");
-    for e in entries {
-        out.push_str(&format!(
-            "## {} — {}\n\n**Mode:** {}  \n**Language:** {}  \n\n### Original\n\n{}\n\n### Output\n\n{}\n\n---\n\n",
-            e.timestamp,
-            if e.favorited { "★" } else { "" },
-            e.mode.as_deref().unwrap_or("—"),
-            e.language.as_deref().unwrap_or("—"),
-            e.original_text,
-            e.output_text,
-        ));
-    }
-    std::fs::create_dir_all(dest.parent().unwrap_or(std::path::Path::new(".")))?;
-    std::fs::write(dest, out)?;
-    Ok(())
 }

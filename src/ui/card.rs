@@ -854,7 +854,9 @@ mod tests {
     fn events_for_the_workspace_leave_the_card_alone() {
         let mut c = finished();
         assert!(!c.apply(&UiEvent::DismissWorkspace));
-        assert!(!c.apply(&UiEvent::HistoryLoaded(Vec::new())));
+        assert!(!c.apply(&UiEvent::HistoryFailed {
+            message: "gone".into()
+        }));
     }
 
     #[test]

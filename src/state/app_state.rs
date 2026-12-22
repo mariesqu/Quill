@@ -85,6 +85,15 @@ pub struct FocusSnapshot {
 }
 
 #[derive(Debug, Default)]
+pub struct HistorySearch {
+    /// Counted by the UI. A higher number replaces a lower one.
+    pub request: u64,
+    pub query: String,
+    /// Where the next page starts. `None` while a page is being read.
+    pub next: Option<crate::core::history::Cursor>,
+}
+
+#[derive(Debug, Default)]
 pub struct AppState {
     // Session (reset on every hotkey trigger)
     pub selected_text: String,
@@ -105,8 +114,8 @@ pub struct AppState {
     /// primary result and must not disturb it.
     pub tutor: OperationSlot,
 
-    // Workspace tab state (history)
-    pub history_entries: Vec<crate::core::history::HistoryEntry>,
+    /// The search the History tab shows, or waits for.
+    pub history: HistorySearch,
 
     // Focus snapshot — captured by `handle_hotkey` right before the overlay
     // steals foreground. Used by `ConfirmReplace` to restore the user's
@@ -250,11 +259,5 @@ mod tests {
         b.stopped().await;
         assert!(!slot.stop(), "nothing left to stop");
         assert!(!slot.is_current(&a) && !slot.is_current(&b));
-    }
-
-    #[test]
-    fn new_starts_with_empty_collections() {
-        let s = AppState::new();
-        assert!(s.history_entries.is_empty());
     }
 }

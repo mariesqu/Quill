@@ -418,24 +418,28 @@ pub(super) fn apply_event_on_ui_thread(
                 });
             });
         }
-        UiEvent::HistoryLoaded(entries) => {
-            // HistoryLoaded only affects the WorkspaceWindow's History tab.
-            // The overlay has no history UI, so we skip the overlay write.
+        UiEvent::HistoryPage { rows, append, .. } => {
             let b = workspace.global::<AppBridge>();
-            let models: Vec<crate::ui::HistoryEntry> = entries
-                .into_iter()
-                .map(|e| crate::ui::HistoryEntry {
-                    id: e.id as i32,
-                    timestamp: e.timestamp.into(),
-                    mode: e.mode.unwrap_or_default().into(),
-                    language: e.language.unwrap_or_default().into(),
-                    original: e.original_text.into(),
-                    output: e.output_text.into(),
-                    favorited: e.favorited,
-                })
-                .collect();
+            let mut models: Vec<_> = b.get_history().iter().filter(|_| append).collect();
+            models.extend(rows.into_iter().map(|r| crate::ui::HistoryEntry {
+                id: r.id as i32,
+                timestamp: r.when.into(),
+                mode: r.mode.into(),
+                output: r.preview.into(),
+                favorited: r.favorited,
+            }));
             b.set_history(slint::ModelRc::new(slint::VecModel::from(models)));
         }
+        UiEvent::HistoryFailed { message } => {
+            let kind = crate::ui::ToastKind::Error;
+            workspace.global::<AppBridge>().set_toast(crate::ui::Toast {
+                kind,
+                message: message.into(),
+                visible: true,
+            });
+        }
+        // The tab does not ask for it yet.
+        UiEvent::HistoryEntryOpened { .. } => {}
         UiEvent::HistoryEntryUpdated { id, favorited } => {
             let b = workspace.global::<AppBridge>();
             let model = b.get_history();
@@ -598,8 +602,14 @@ fn install_on_workspace(
     });
 
     let tx_lh = tx.clone();
+    let request = std::cell::Cell::new(0);
     bridge.on_load_history(move || {
-        let _ = tx_lh.send(UiCommand::LoadHistory { limit: 100 });
+        request.set(request.get() + 1);
+        let _ = tx_lh.send(UiCommand::SearchHistory {
+            request: request.get(),
+            query: String::new(),
+            limit: crate::engine::HISTORY_PAGE,
+        });
     });
 
     let tx_tf = tx.clone();
@@ -624,19 +634,23 @@ fn install_on_workspace(
             .add_filter(filter_name, filter_exts)
             .save_file();
         if let Some(path) = picked {
-            let _ = tx_eh.send(UiCommand::ExportHistory { format, path });
+            let _ = tx_eh.send(UiCommand::ExportHistory {
+                entry_id: None,
+                format,
+                path,
+            });
         }
     });
 
-    let tx_st = tx.clone();
     let window_weak = window.as_weak();
     bridge.on_switch_tab(move |tab| {
         if let Some(w) = window_weak.upgrade() {
-            w.global::<AppBridge>().set_current_tab(tab.clone());
+            let bridge = w.global::<AppBridge>();
+            bridge.set_current_tab(tab.clone());
+            if tab == "history" {
+                bridge.invoke_load_history();
+            }
         }
-        let _ = tx_st.send(UiCommand::SwitchTab {
-            tab: tab.to_string(),
-        });
     });
 
     let tx_rc = tx.clone();

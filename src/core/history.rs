@@ -66,10 +66,13 @@ struct Store {
 }
 
 /// The process-wide store on `~/.quill/history.db`.
+#[cfg(not(test))]
 fn store() -> &'static Store {
     static STORE: OnceLock<Store> = OnceLock::new();
     STORE.get_or_init(|| Store::new(db_path(), &HISTORY_USABLE))
 }
+#[cfg(test)]
+use test_store::store;
 
 /// Tracks whether `init_db` has succeeded. `false` short-circuits every
 /// history call so we don't repeatedly hammer a dead filesystem / locked
@@ -108,8 +111,16 @@ pub fn save_tutor_explanation(entry_id: i64, explanation: &str) -> Result<()> {
     store().save_tutor_explanation(entry_id, explanation)
 }
 
-pub fn get_recent(limit: usize) -> Result<Vec<HistoryEntry>> {
-    store().get_recent(limit)
+/// The newest entries whose text contains `query`, after the page that ended at
+/// `after`. An empty query finds all of them. `wanted` is asked for every entry
+/// looked at: once it says no, the search ends early.
+pub fn search(
+    query: &str,
+    after: Option<&Cursor>,
+    limit: usize,
+    wanted: &dyn Fn() -> bool,
+) -> Result<HistoryPage> {
+    store().search(query, after, limit, wanted)
 }
 
 pub fn get_by_id(id: i64) -> Result<Option<HistoryEntry>> {
@@ -146,6 +157,33 @@ pub struct HistoryEntry {
     pub word_count_after: Option<i64>,
     pub tutor_explanation: Option<String>,
     pub favorited: bool,
+}
+
+/// What a list shows of an entry.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HistoryRow {
+    pub id: i64,
+    /// In local time and in words: "Today, 14:32".
+    pub when: String,
+    pub mode: String,
+    pub language: String,
+    /// The beginning of the result, on one line.
+    pub preview: String,
+    pub favorited: bool,
+}
+
+/// The last entry of a page.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Cursor {
+    timestamp: String,
+    id: i64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct HistoryPage {
+    pub rows: Vec<HistoryRow>,
+    /// Where the next page starts, if there is one.
+    pub next: Option<Cursor>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -366,16 +404,71 @@ impl Store {
         })
     }
 
-    fn get_recent(&self, limit: usize) -> Result<Vec<HistoryEntry>> {
+    fn search(
+        &self,
+        query: &str,
+        after: Option<&Cursor>,
+        limit: usize,
+        wanted: &dyn Fn() -> bool,
+    ) -> Result<HistoryPage> {
+        // Compared here and not with LIKE, which gives % and _ a meaning and
+        // ignores the case of the letters A to Z only.
+        let needle = match query.trim() {
+            "" => String::new(),
+            _ => query.to_lowercase(),
+        };
+        let contains = |text: &str| needle.is_empty() || text.to_lowercase().contains(&needle);
         self.with(|conn| {
-            let mut stmt =
-                conn.prepare("SELECT * FROM history ORDER BY timestamp DESC, id DESC LIMIT ?1")?;
-            let mapped = stmt.query_map(params![limit as i64], row_to_entry)?;
-            let mut out = Vec::new();
-            for row in mapped {
-                out.push(row?);
+            let mut local = conn.prepare(
+                "SELECT strftime('%Y-%m-%d %H:%M', ?1, 'localtime'),
+                        strftime('%w', ?1, 'localtime'),
+                        date('now', 'localtime'), date('now', 'localtime', '-1 day')",
+            )?;
+            let mut stmt = conn.prepare(
+                "SELECT id, timestamp, mode, language, favorited, output_text, original_text
+                 FROM history
+                 WHERE timestamp <= ?1 AND (timestamp < ?1 OR id < ?2)
+                 ORDER BY timestamp DESC, id DESC",
+            )?;
+            let (timestamp, id) = match after {
+                Some(cursor) => (cursor.timestamp.as_str(), cursor.id),
+                None => ("9999-12-31", 0),
+            };
+            let mut found = stmt.query(params![timestamp, id])?;
+            let mut page = HistoryPage::default();
+            let mut last = None;
+            while let Some(row) = found.next()? {
+                if !wanted() {
+                    break;
+                }
+                let text = |column| -> Result<_> {
+                    let bytes = row.get_ref(column)?.as_bytes()?;
+                    Ok(String::from_utf8_lossy(bytes))
+                };
+                let output = text(5)?;
+                if !contains(&output) && !contains(&text(6)?) {
+                    continue;
+                }
+                if page.rows.len() == limit {
+                    page.next = last;
+                    break;
+                }
+                let (id, timestamp): (i64, String) = (row.get(0)?, row.get(1)?);
+                let when = local.query_row(params![timestamp], |r| {
+                    let part = |i| r.get::<_, Option<String>>(i).map(Option::unwrap_or_default);
+                    Ok(when(&part(0)?, &part(1)?, &part(2)?, &part(3)?))
+                })?;
+                page.rows.push(HistoryRow {
+                    id,
+                    when,
+                    mode: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                    language: row.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                    preview: preview(&output),
+                    favorited: row.get::<_, i64>(4)? != 0,
+                });
+                last = Some(Cursor { timestamp, id });
             }
-            Ok(out)
+            Ok(page)
         })
     }
 
@@ -567,6 +660,53 @@ fn make_private(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// The first words of `text`, enough for the two lines of a list row.
+fn preview(text: &str) -> String {
+    const CHARS: usize = 160;
+    let mut out = String::new();
+    for word in text.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        // A word can be a whole text, for example in Japanese.
+        out.extend(word.chars().take(CHARS + 1));
+        if let Some((end, _)) = out.char_indices().nth(CHARS) {
+            out.truncate(end);
+            out.push('…');
+            break;
+        }
+    }
+    out
+}
+
+/// A local time ("2026-03-09 16:12") in words, given its weekday (0 is Sunday)
+/// and the dates of today and yesterday.
+fn when(local: &str, weekday: &str, today: &str, yesterday: &str) -> String {
+    const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const MONTHS: &str = "January February March April May June July August \
+                          September October November December";
+    let Some((date, time)) = local.split_once(' ') else {
+        return String::new();
+    };
+    if date == today {
+        return format!("Today, {time}");
+    }
+    if date == yesterday {
+        return format!("Yesterday, {time}");
+    }
+    let number = |at: std::ops::Range<usize>| date.get(at)?.parse::<usize>().ok();
+    let day = number(8..10).unwrap_or_default();
+    let month = number(5..7).and_then(|n| MONTHS.split(' ').nth(n.checked_sub(1)?));
+    let month = month.unwrap_or_default();
+    let year = date.get(..4).unwrap_or_default();
+    if today.starts_with(year) {
+        let weekday = weekday.parse().ok().and_then(|n: usize| DAYS.get(n));
+        format!("{} {day} {month}, {time}", weekday.unwrap_or(&""))
+    } else {
+        format!("{day} {month} {year}, {time}")
+    }
+}
+
 fn row_to_entry(r: &rusqlite::Row) -> rusqlite::Result<HistoryEntry> {
     Ok(HistoryEntry {
         id: r.get("id")?,
@@ -604,6 +744,75 @@ impl TestDir {
 impl Drop for TestDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// What the public functions work on in tests: nothing, unless the test opens a
+/// store of its own. The real `~/.quill` is never touched.
+#[cfg(test)]
+pub(crate) mod test_store {
+    use super::*;
+    use std::sync::MutexGuard;
+
+    static OFF: AtomicBool = AtomicBool::new(false);
+    static ON: AtomicBool = AtomicBool::new(true);
+    static CURRENT: Mutex<Option<&'static Store>> = Mutex::new(None);
+
+    pub(super) fn store() -> &'static Store {
+        static NONE: OnceLock<Store> = OnceLock::new();
+        let current = *CURRENT.lock().unwrap_or_else(PoisonError::into_inner);
+        current.unwrap_or_else(|| NONE.get_or_init(|| Store::new(PathBuf::new(), &OFF)))
+    }
+
+    /// An empty history, for one test at a time.
+    pub(crate) struct Opened {
+        pub(crate) dir: TestDir,
+        _turn: Turn,
+    }
+
+    /// Keeps other tests from opening one.
+    pub(crate) struct Turn(#[allow(dead_code)] MutexGuard<'static, ()>);
+
+    /// No history, while no other test has one.
+    pub(crate) fn none() -> Turn {
+        static TURN: Mutex<()> = Mutex::new(());
+        Turn(TURN.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    pub(crate) fn open() -> Opened {
+        let turn = none();
+        let dir = TestDir::new();
+        let store = Store::new(dir.0.join("history.db"), &ON);
+        store.init().unwrap();
+        *CURRENT.lock().unwrap() = Some(Box::leak(Box::new(store)));
+        Opened { dir, _turn: turn }
+    }
+
+    impl Opened {
+        pub(crate) fn save(&self, output: &str) -> i64 {
+            save_entry("original", output, "rewrite", "en", "", "", 0).unwrap()
+        }
+
+        /// Adds entries of about 450 characters in each text, one per minute.
+        pub(crate) fn fill(&self, count: usize) {
+            let text =
+                "We were hoping to confirm it by Friday, but the invoice is late. ".repeat(7);
+            let sql = format!(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {count})
+                 INSERT INTO history (timestamp, mode, language, original_text, output_text)
+                 SELECT datetime('now', '-' || i || ' minutes'), 'rewrite', 'en',
+                        'o' || i || ' {text}', 'r' || i || ' {text}' FROM n"
+            );
+            store().with(|c| Ok(c.execute_batch(&sql)?)).unwrap();
+        }
+    }
+
+    impl Drop for Opened {
+        fn drop(&mut self) {
+            let store = CURRENT.lock().unwrap().take();
+            // The store itself is leaked, but not its open file.
+            drop(store.and_then(|s| s.conn.lock().unwrap().take()));
+        }
     }
 }
 
@@ -659,6 +868,14 @@ mod tests {
         entries.into_iter().map(|e| e.id).collect()
     }
 
+    fn rows(rows: Vec<HistoryRow>) -> Vec<i64> {
+        rows.into_iter().map(|r| r.id).collect()
+    }
+
+    fn get_recent(store: &Store, limit: usize) -> Result<Vec<HistoryRow>> {
+        store.search("", None, limit, &|| true).map(|p| p.rows)
+    }
+
     fn exec(store: &Store, sql: &str) {
         store.with(|c| Ok(c.execute_batch(sql)?)).unwrap();
     }
@@ -703,7 +920,7 @@ mod tests {
         let dir = TestDir::new();
         let store = Store::new(dir.0.join("sub").join("history.db"), &OFF);
         assert_eq!(
-            store.get_recent(1).unwrap_err().to_string(),
+            get_recent(&store, 1).unwrap_err().to_string(),
             "history unavailable: init_db failed earlier in this session"
         );
         assert!(!dir.0.join("sub").exists());
@@ -802,7 +1019,7 @@ mod tests {
             assert!(sub.join("history.db").exists(), "{deleted} deleted");
             assert_eq!(texts_on_disk(&sub.join("history.db")), ["new"]);
             store.save_lesson("day", "# L", "en").unwrap();
-            assert_eq!(ids(store.get_recent(9).unwrap()), [id]);
+            assert_eq!(rows(get_recent(&store, 9).unwrap()), [id]);
         }
     }
 
@@ -821,9 +1038,10 @@ mod tests {
         let path = dir.0.join("history.db");
         std::fs::rename(other.0.join("history.db"), &path).unwrap();
 
-        let recent = store.get_recent(9).unwrap();
+        let recent = get_recent(&store, 9).unwrap();
         assert_eq!(recent.len(), 1);
-        assert_eq!(recent[0].original_text, "restored");
+        let restored = store.get_entry(recent[0].id).unwrap();
+        assert_eq!(restored.original_text, "restored");
         save(&store, "new");
         assert_eq!(texts_on_disk(&path), ["new", "restored"]);
     }
@@ -886,7 +1104,7 @@ mod tests {
 
         for _ in 0..2 {
             assert_eq!(
-                store.get_recent(9).unwrap_err().to_string(),
+                get_recent(&store, 9).unwrap_err().to_string(),
                 "history.db was replaced while another program was using it"
             );
         }
@@ -938,7 +1156,7 @@ mod tests {
             let store = new_store(&dir);
             assert_eq!(files(&dir.0).map(|f| mode(&f)), [0o600; 3]);
             assert_eq!((mode(&dir.0), mode(&notes)), (0o755, 0o644));
-            assert_eq!(store.get_recent(9).unwrap().len(), 1);
+            assert_eq!(get_recent(&store, 9).unwrap().len(), 1);
         }
 
         #[test]
@@ -953,7 +1171,7 @@ mod tests {
                 .unwrap();
             let store = new_store(&dir);
             assert_eq!(files(&real.0).map(|f| mode(&f)), [0o600; 3]);
-            assert_eq!(store.get_recent(9).unwrap().len(), 1);
+            assert_eq!(get_recent(&store, 9).unwrap().len(), 1);
         }
 
         #[test]
@@ -964,7 +1182,7 @@ mod tests {
             store.restrict = |_| Err(io::Error::other("not the owner"));
             store.init().unwrap();
             save(&store, "a");
-            assert_eq!(store.get_recent(9).unwrap().len(), 1);
+            assert_eq!(get_recent(&store, 9).unwrap().len(), 1);
             let log = test_log();
             let path = dir.0.file_name().unwrap().to_str().unwrap();
             assert!(
@@ -985,7 +1203,7 @@ mod tests {
         expected.reverse();
         exec(&store, "UPDATE history SET timestamp = datetime('now')");
 
-        assert_eq!(ids(store.get_recent(3).unwrap()), expected[..3]);
+        assert_eq!(rows(get_recent(&store, 3).unwrap()), expected[..3]);
         assert_eq!(ids(store.get_all_entries().unwrap()), expected);
         assert_eq!(
             store.get_stats(7).unwrap().sample_originals,
@@ -1005,7 +1223,7 @@ mod tests {
             &store,
             "UPDATE history SET timestamp = datetime('now'); DROP INDEX idx_history_ts",
         );
-        let recent = ids(store.get_recent(3).unwrap());
+        let recent = rows(get_recent(&store, 3).unwrap());
         let all = ids(store.get_all_entries().unwrap());
         assert_eq!((&recent[..], all), (&expected[..3], expected.clone()));
     }
@@ -1019,7 +1237,7 @@ mod tests {
             &store,
             "UPDATE history SET timestamp = datetime('now', '-1 day') WHERE original_text = 'b'",
         );
-        assert_eq!(ids(store.get_recent(10).unwrap()), [a, b]);
+        assert_eq!(rows(get_recent(&store, 10).unwrap()), [a, b]);
         assert_eq!(ids(store.get_all_entries().unwrap()), [a, b]);
         assert_eq!(store.get_stats(7).unwrap().sample_originals, ["a", "b"]);
     }
@@ -1035,6 +1253,196 @@ mod tests {
             ids(store.get_all_entries().unwrap()),
             [all[4], all[3], all[2]]
         );
+    }
+
+    // ── search ──────────────────────────────────────────────────────────────
+
+    /// Saves (original, output) pairs, oldest first.
+    fn save_all(store: &Store, texts: &[(&str, &str)]) -> Vec<i64> {
+        let save = |(original, output): &(&str, &str)| {
+            store.save_entry(original, output, "shorter", "fr", "", "", 0)
+        };
+        texts.iter().map(|t| save(t).unwrap()).collect()
+    }
+
+    fn find(store: &Store, query: &str) -> Vec<i64> {
+        rows(store.search(query, None, 100, &|| true).unwrap().rows)
+    }
+
+    #[test]
+    fn search_reads_the_text_literally() {
+        let dir = TestDir::new();
+        let store = new_store(&dir);
+        let id = save_all(
+            &store,
+            &[
+                ("", "100% sure"),
+                ("", "100 sure"),
+                ("", "snake_case"),
+                ("", "snakeXcase"),
+                ("", r"C:\temp and it's [a-z]*?"),
+                ("", "\"quoted\""),
+            ],
+        );
+        for (query, expected) in [
+            ("100%", vec![id[0]]),
+            ("%", vec![id[0]]),
+            ("_", vec![id[2]]),
+            ("e_c", vec![id[2]]),
+            ("\\", vec![id[4]]),
+            ("it's", vec![id[4]]),
+            ("[a-z]*?", vec![id[4]]),
+            ("\"", vec![id[5]]),
+            ("sure ", vec![]),
+            ("100", vec![id[1], id[0]]),
+        ] {
+            assert_eq!(find(&store, query), expected, "{query:?}");
+        }
+    }
+
+    #[test]
+    fn search_finds_both_texts_in_any_case_and_script() {
+        let dir = TestDir::new();
+        let store = new_store(&dir);
+        let id = save_all(
+            &store,
+            &[
+                ("the Original", "x"),
+                ("x", "L'Été à Paris"),
+                ("x", "会議は三時に始まります"),
+            ],
+        );
+        for (query, expected) in [
+            ("ORIGINAL", vec![id[0]]),
+            ("ÉTÉ", vec![id[1]]),
+            ("été", vec![id[1]]),
+            ("paris", vec![id[1]]),
+            ("三時", vec![id[2]]),
+            ("nowhere", vec![]),
+        ] {
+            assert_eq!(find(&store, query), expected, "{query:?}");
+        }
+        for query in ["", "  "] {
+            assert_eq!(find(&store, query), [id[2], id[1], id[0]], "{query:?}");
+        }
+    }
+
+    #[test]
+    fn search_covers_the_whole_history_page_by_page() {
+        let dir = TestDir::new();
+        let store = new_store(&dir);
+        let texts: Vec<_> = (0..25).map(|i| ("", ["even", "odd"][i % 2])).collect();
+        let mut all = save_all(&store, &texts);
+        exec(&store, "UPDATE history SET timestamp = datetime('now')");
+        all.reverse();
+        let odd: Vec<i64> = all.iter().skip(1).step_by(2).copied().collect();
+        for (query, expected) in [("", all), ("odd", odd)] {
+            let (mut seen, mut after, mut pages) = (Vec::new(), None, 0);
+            loop {
+                let page = store.search(query, after.as_ref(), 4, &|| true).unwrap();
+                assert!(page.rows.len() <= 4);
+                seen.extend(rows(page.rows));
+                pages += 1;
+                // A new entry must neither repeat nor hide an older one.
+                save_all(&store, &[("", "odd even")]);
+                after = page.next;
+                if after.is_none() {
+                    break;
+                }
+            }
+            assert_eq!(seen, expected, "{query:?}");
+            assert_eq!(pages, expected.len().div_ceil(4), "{query:?}");
+            exec(&store, "DELETE FROM history WHERE output_text = 'odd even'");
+        }
+    }
+
+    #[test]
+    fn a_search_nobody_waits_for_ends_early() {
+        let dir = TestDir::new();
+        let store = new_store(&dir);
+        save_all(&store, &[("", "x"); 50]);
+        let looked_at = std::cell::Cell::new(0);
+        let page = store.search("no match", None, 100, &|| {
+            looked_at.set(looked_at.get() + 1);
+            looked_at.get() < 5
+        });
+        assert!(page.unwrap().rows.is_empty());
+        assert_eq!(looked_at.get(), 5);
+    }
+
+    #[test]
+    fn a_row_carries_a_preview_and_not_the_text() {
+        let dir = TestDir::new();
+        let store = new_store(&dir);
+        let id = save_all(
+            &store,
+            &[
+                ("the original", " First\n\n  second\tthird "),
+                ("", &"word ".repeat(10_000)),
+                ("", &"語".repeat(10_000)),
+            ],
+        );
+        store.toggle_favorite(id[0]).unwrap();
+        let found = get_recent(&store, 9).unwrap();
+        let oldest = &found[2];
+        assert_eq!(oldest.preview, "First second third");
+        assert_eq!((&*oldest.mode, &*oldest.language), ("shorter", "fr"));
+        assert!(oldest.favorited && !found[1].favorited);
+        assert_eq!(found[1].preview.chars().count(), 161);
+        assert_eq!(found[0].preview, "語".repeat(160) + "…");
+    }
+
+    // ── time ────────────────────────────────────────────────────────────────
+
+    #[test]
+    fn a_time_is_written_in_words() {
+        let words = |local, weekday| when(local, weekday, "2026-03-12", "2026-03-11");
+        assert_eq!(words("2026-03-12 14:32", "4"), "Today, 14:32");
+        assert_eq!(words("2026-03-11 00:05", "3"), "Yesterday, 00:05");
+        assert_eq!(words("2026-03-09 16:12", "1"), "Mon 9 March, 16:12");
+        assert_eq!(words("2025-12-31 23:59", "3"), "31 December 2025, 23:59");
+        assert_eq!(words("", ""), "");
+        assert_eq!(
+            when("2025-12-31 23:59", "3", "2026-01-01", "2025-12-31"),
+            "Yesterday, 23:59"
+        );
+    }
+
+    /// Compared with `date`, once in winter and once in summer. The entries
+    /// are stored in UTC, so this only says something on a computer that is
+    /// set to another time zone.
+    #[cfg(unix)]
+    #[test]
+    fn times_are_those_of_the_clock_on_the_wall() {
+        let dir = TestDir::new();
+        let store = new_store(&dir);
+        save_all(&store, &[("", "winter"), ("", "summer"), ("", "now")]);
+        exec(
+            &store,
+            "UPDATE history SET timestamp = '2024-01-02 20:30:00' WHERE id = 1;
+             UPDATE history SET timestamp = '2024-07-02 20:30:00' WHERE id = 2;",
+        );
+        let date = |seconds: &str| {
+            let at = match cfg!(target_os = "macos") {
+                true => ["-r".to_string(), seconds.to_string()],
+                false => ["-d".to_string(), format!("@{seconds}")],
+            };
+            let out = std::process::Command::new("date")
+                .args(at)
+                .arg("+%Y-%m-%d %H:%M")
+                .output()
+                .unwrap();
+            when(
+                String::from_utf8(out.stdout).unwrap().trim(),
+                "",
+                "2026",
+                "",
+            )
+        };
+        let found = get_recent(&store, 9).unwrap();
+        assert!(found[0].when.starts_with("Today, "), "{}", found[0].when);
+        assert_eq!(found[1].when, date("1719952200"));
+        assert_eq!(found[2].when, date("1704227400"));
     }
 
     // ── favourites ──────────────────────────────────────────────────────────

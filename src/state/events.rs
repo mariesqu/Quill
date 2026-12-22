@@ -5,6 +5,7 @@
 //! These two enums are the ONLY communication surface between the two sides.
 #![allow(dead_code)] // Some UiEvent / UiCommand variants are fired only by optional flows
 
+use crate::core::history::{HistoryEntry, HistoryRow};
 use crate::platform::context::AppContext;
 
 #[derive(Debug, Clone)]
@@ -72,7 +73,22 @@ pub enum UiEvent {
         message: String,
     },
 
-    HistoryLoaded(Vec<crate::core::history::HistoryEntry>),
+    /// A page of the latest search: the start of the list, or the entries to
+    /// `append`. `more` of them can be asked for.
+    HistoryPage {
+        rows: Vec<HistoryRow>,
+        more: bool,
+        append: bool,
+    },
+    /// The latest search failed.
+    HistoryFailed {
+        message: String,
+    },
+    /// An entry in full, or why it cannot be shown.
+    HistoryEntryOpened {
+        id: i64,
+        entry: Result<Box<HistoryEntry>, String>,
+    },
     HistoryEntryUpdated {
         id: i64,
         favorited: bool,
@@ -136,13 +152,28 @@ pub enum UiCommand {
     /// can be reopened any time without losing the buffer).
     DismissWorkspace,
 
+    /// Read the newest entries at start, before any search.
     LoadHistory {
         limit: usize,
+    },
+    /// Find entries by their text. The caller counts `request` up, so that an
+    /// older search can never replace the answer to a newer one.
+    SearchHistory {
+        request: u64,
+        query: String,
+        limit: usize,
+    },
+    /// The next page of the latest search.
+    MoreHistory,
+    OpenHistoryEntry {
+        entry_id: i64,
     },
     ToggleFavorite {
         entry_id: i64,
     },
     ExportHistory {
+        /// All entries if `None`.
+        entry_id: Option<i64>,
         format: String,
         path: std::path::PathBuf,
     },
@@ -154,9 +185,6 @@ pub enum UiCommand {
     /// bridge mirrors the new code across every window's AppBridge.
     SetLanguage {
         code: String,
-    },
-    SwitchTab {
-        tab: String,
     },
     /// Surface a validation error (e.g. unparseable hotkey spec) to the UI
     /// without going through any I/O. The engine translates this into a
