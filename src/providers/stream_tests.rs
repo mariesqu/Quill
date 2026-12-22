@@ -394,6 +394,32 @@ async fn a_server_that_never_answers_is_an_error() {
 }
 
 #[tokio::test]
+async fn an_error_response_whose_body_stalls_is_still_reported() {
+    for (kind, expected) in [
+        ("openai", "(HTTP 503)"),
+        ("ollama", "Ollama error (HTTP 503): model is lo"),
+    ] {
+        let (listener, url) = listen().await;
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            read_request(&mut socket).await;
+            let head = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 100\r\n\r\n";
+            socket.write_all(head.as_bytes()).await.unwrap();
+            socket.write_all(b"model is lo").await.unwrap();
+            // The rest never comes, and the connection stays open.
+            std::future::pending::<()>().await;
+        });
+        let limits = Limits {
+            finished: Duration::from_millis(300),
+            ..SHORT
+        };
+        let result = within("the error", ask(kind, &url, limits)).await;
+        let error = result.err().expect("an error status is an error");
+        assert!(error.contains(expected), "{kind}: {error}");
+    }
+}
+
+#[tokio::test]
 async fn slow_headers_are_waited_for_and_can_be_cancelled() {
     for kind in ["generic", "ollama"] {
         let (listener, url) = listen().await;
@@ -554,6 +580,7 @@ async fn reuses_connection(keep: Duration, gap: Duration) -> bool {
         let (mut first, _) = listener.accept().await.unwrap();
         read_request(&mut first).await;
         first.write_all(EMPTY).await.unwrap();
+        let mut byte = [0; 1];
         // The first connection stays open and silent, as behind a router that
         // has forgotten it.
         tokio::select! {
@@ -563,10 +590,9 @@ async fn reuses_connection(keep: Duration, gap: Duration) -> bool {
                 second.write_all(EMPTY).await.unwrap();
                 false
             }
-            n = first.readable() => {
-                n.unwrap();
-                let closed = first.try_read(&mut [0; 16]);
-                if matches!(closed, Ok(0) | Err(_)) {
+            // Not `readable`, which may wake up without anything to read.
+            next = first.read(&mut byte) => {
+                if matches!(next, Ok(0) | Err(_)) {
                     let (mut second, _) = listener.accept().await.unwrap();
                     read_request(&mut second).await;
                     second.write_all(EMPTY).await.unwrap();

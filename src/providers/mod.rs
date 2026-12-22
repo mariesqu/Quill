@@ -81,7 +81,7 @@ pub fn build_provider(cfg: &Config) -> Arc<dyn Provider> {
 use reqwest::Response;
 use serde_json::Value;
 
-use line_stream::{line_stream, send, stream_error, End, Limits, Line, LIMITS};
+use line_stream::{error_body, line_stream, send, stream_error, End, Limits, Line, LIMITS};
 
 /// Stream the text of an OpenAI-compatible SSE response. The answer is
 /// complete at `[DONE]`, or when the server closes after a `finish_reason`.
@@ -158,7 +158,7 @@ async fn post_openai_chat_within(
     let resp = send(req, limits, |e| format!("Network error: {e}")).await?;
     if !resp.status().is_success() {
         let status = resp.status().as_u16();
-        let body = resp.text().await.unwrap_or_default();
+        let body = error_body(resp, limits).await;
         return Err(friendly_error(status, &body));
     }
     Ok(openai_sse_stream(resp, limits))

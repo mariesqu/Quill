@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
-use super::line_stream::{line_stream, send, stream_error, End, Limits, Line, LIMITS};
+use super::line_stream::{error_body, line_stream, send, stream_error, End, Limits, Line, LIMITS};
 use super::{ChunkStream, Provider, HTTP_CLIENT};
 use crate::core::config::Config;
 
@@ -43,7 +43,7 @@ impl Provider for OllamaProvider {
 
         if !resp.status().is_success() {
             let status = resp.status().as_u16();
-            let body = resp.text().await.unwrap_or_default();
+            let body = error_body(resp, self.limits).await;
             return Err(format!("Ollama error (HTTP {status}): {body}"));
         }
 

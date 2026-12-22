@@ -57,6 +57,22 @@ pub(super) async fn send(
 /// How long to wait in the background for the end of a finished body.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// The body of an error response, or as much of it as arrives: the status is
+/// already known, so a server that stalls here must not keep it from the user.
+pub(super) async fn error_body(mut response: Response, limits: Limits) -> String {
+    /// More than any message worth showing.
+    const MAX: usize = 64 * 1024;
+
+    let mut body = Vec::new();
+    while body.len() < MAX {
+        match tokio::time::timeout(limits.finished, response.chunk()).await {
+            Ok(Ok(Some(bytes))) => body.extend_from_slice(&bytes),
+            _ => break,
+        }
+    }
+    String::from_utf8_lossy(&body).into_owned()
+}
+
 /// What one line of the body means.
 #[derive(Default)]
 pub(super) struct Line {
