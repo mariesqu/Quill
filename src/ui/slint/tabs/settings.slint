@@ -43,6 +43,7 @@ export component SettingsTab inherits Rectangle {
                     has-error: WorkspaceBridge.problems.server != "";
                     edited => {
                         WorkspaceBridge.problems.server = "";
+                        WorkspaceBridge.server-edited();
                         root.edited();
                     }
                 }

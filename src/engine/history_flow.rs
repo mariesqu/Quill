@@ -35,7 +35,7 @@ pub(super) async fn search(engine: &Engine, request: u64, query: String, limit: 
         };
     }
     let page = look_up(engine, request, query, None, limit).await;
-    publish(engine, request, page, |page| match page {
+    publish(engine, request, page, None, |page| match page {
         Ok(page) => UiEvent::HistoryPage {
             more: page.next.is_some(),
             rows: page.rows,
@@ -56,15 +56,15 @@ pub(super) async fn more(engine: &Engine, limit: usize) {
         };
         (s.history.request, s.history.query.clone(), next)
     };
-    let page = look_up(engine, request, query, Some(next), limit).await;
-    publish(engine, request, page, |page| match page {
+    let page = look_up(engine, request, query, Some(next.clone()), limit).await;
+    publish(engine, request, page, Some(next), |page| match page {
         Ok(page) => UiEvent::HistoryPage {
             more: page.next.is_some(),
             rows: page.rows,
             append: true,
         },
         // What is already in the list stays there.
-        Err(e) => UiEvent::Error {
+        Err(e) => UiEvent::HistoryPageFailed {
             message: format!("Older entries could not be read: {e}"),
         },
     });
@@ -85,16 +85,18 @@ async fn look_up(
     blocking(move || history::search(&query, after.as_ref(), limit, &wanted)).await
 }
 
-/// Emit the answer to `request` if nothing newer was asked for.
+/// Emit the answer to `request` if nothing newer was asked for. After a failure
+/// the next page starts at `retry`.
 fn publish(
     engine: &Engine,
     request: u64,
     page: Result<HistoryPage>,
+    retry: Option<history::Cursor>,
     event: impl FnOnce(Result<HistoryPage>) -> UiEvent,
 ) {
     let mut s = engine.state().lock().unwrap();
     if s.history.request == request {
-        s.history.next = page.as_ref().ok().and_then(|p| p.next.clone());
+        s.history.next = page.as_ref().map_or(retry, |page| page.next.clone());
         engine.emit(event(page));
     }
 }

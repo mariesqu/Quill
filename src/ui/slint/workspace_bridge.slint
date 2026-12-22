@@ -114,6 +114,7 @@ export global WorkspaceBridge {
     in property <bool> explaining;
     in property <bool> teaching;
     in property <string> explained;     // what the explanation is about
+    in property <int> explained-entry;  // the same, or the one that is awaited
     in property <string> explanation;
     in property <string> lesson;
     in property <int> last-entry;       // what “the last answer” is, or 0
@@ -136,7 +137,7 @@ export global WorkspaceBridge {
     in property <int> provider-row;
     in property <bool> needs-key;
     in property <bool> needs-server;
-    in property <bool> has-key;         // a saved one, for this provider
+    in property <bool> has-key;         // a saved one, for this provider and server
     in property <string> model-example;
     in-out property <string> model;
     in-out property <string> server;
@@ -148,9 +149,11 @@ export global WorkspaceBridge {
     in-out property <int> translate-b-row;
     in property <[Choice]> themes;
     in-out property <int> theme-row;
+    in property <string> saved-theme;   // of the last save that worked
     in-out property <Problems> problems;
     in-out property <SaveResult> settings-saved;
     callback choose-provider(row: int);
+    callback server-edited();
     callback save-settings();
 
     // The engine has answered: nothing, or why it failed.

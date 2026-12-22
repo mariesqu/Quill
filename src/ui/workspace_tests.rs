@@ -698,6 +698,33 @@ fn older_entries_are_added_when_the_list_is_scrolled_to_its_end() {
 }
 
 #[test]
+fn scrolling_asks_again_for_a_page_that_could_not_be_read() {
+    let mut ui = Workspace::on("history");
+    ui.found(rows((101..=200).rev()), true, false);
+    ui.opened(200);
+    scroll(&ui.workspace, 260.0, 300.0, -100_000.0);
+    ui.look();
+    settle();
+    ui.sent();
+    // At the very end the list cannot move, and just above it, it can.
+    for distance in [-50.0, 50.0] {
+        let message = "database is locked".to_string();
+        ui.apply(UiEvent::HistoryPageFailed { message });
+        ui.look();
+        settle();
+        assert_eq!(ui.bridge().get_toast().message, "database is locked");
+        assert_eq!(ui.bridge().get_history().row_count(), 100);
+        assert!(ui.sent().is_empty(), "not by itself");
+        scroll(&ui.workspace, 260.0, 300.0, distance);
+        ui.look();
+        settle();
+        assert_eq!(ui.sent(), ["MoreHistory"], "{distance}");
+    }
+    ui.found(rows((1..=100).rev()), false, true);
+    assert_eq!(ui.bridge().get_history().row_count(), 200);
+}
+
+#[test]
 fn the_list_works_with_the_keyboard_and_builds_only_what_it_shows() {
     let mut ui = Workspace::on("history");
     ui.found(rows((1..=10_000).rev()), false, false);
@@ -865,6 +892,95 @@ fn a_saved_theme_changes_both_windows_at_once() {
     );
 }
 
+#[test]
+fn what_is_changed_while_settings_are_saved_stays_and_is_not_saved() {
+    use super::ThemeChoice;
+    let mut ui = Workspace::with_config("settings", config());
+    let shown_theme = |ui: &Ui| {
+        let card = ui.overlay.global::<super::Theme>().get_choice();
+        (ui.workspace.global::<super::Theme>().get_choice(), card)
+    };
+    let theme = |ui: &Workspace, id: &str| {
+        let row = row(&ui.bridge().get_themes(), id);
+        ui.bridge().set_theme_row(row);
+    };
+    ui.bridge().set_model("sent".into());
+    ui.bridge().set_api_key("key 1".into());
+    theme(&ui, "dark");
+    ui.bridge().invoke_save_settings();
+    let updates = ui.saving(Form::Settings);
+    assert_eq!(
+        (&updates["model"], &updates["ui"]["theme"]),
+        (&"sent".into(), &"dark".into())
+    );
+
+    ui.bridge().set_model("edited".into());
+    theme(&ui, "light");
+    ui.bridge().invoke_save_settings();
+    assert!(ui.sent().is_empty(), "one at a time");
+    let result = ui.bridge().get_settings_saved();
+    assert!(result.failed && result.text.contains("still running"));
+
+    ui.answered(Form::Settings, None);
+    let both = (ThemeChoice::Dark, ThemeChoice::Dark);
+    assert_eq!(shown_theme(&ui), both, "the one in user.yaml");
+    let result = ui.bridge().get_settings_saved();
+    assert!(result.text.starts_with("Saved. Restart Quill"));
+    assert!(result.text.ends_with("since then is not saved yet."));
+    assert_eq!(ui.bridge().get_model(), "edited");
+    assert_eq!(ui.bridge().get_api_key(), "", "that one is saved");
+    ui.bridge().invoke_save_settings();
+    let expected = serde_json::json!({ "model": "edited", "ui": { "theme": "light" } });
+    assert_eq!(ui.saving(Form::Settings), expected);
+
+    // Refused: nothing of it counts as saved, and nothing is lost.
+    ui.bridge().set_model("newer".into());
+    ui.answered(Form::Settings, Some("disk full"));
+    assert!(ui.bridge().get_settings_saved().failed);
+    assert_eq!(shown_theme(&ui), both);
+    ui.bridge().set_model("edited".into());
+    ui.bridge().invoke_save_settings();
+    assert_eq!(ui.saving(Form::Settings), expected);
+    ui.answered(Form::Settings, None);
+    assert_eq!(shown_theme(&ui).0, ThemeChoice::Light);
+    assert!(!ui.bridge().get_settings_saved().text.contains("since then"));
+}
+
+#[test]
+fn choosing_a_provider_keeps_the_problem_of_the_shortcut() {
+    let mut ui = Workspace::with_config("settings", config());
+    ui.bridge().set_shortcut("A".into());
+    ui.bridge().set_model("".into());
+    ui.bridge().invoke_save_settings();
+    assert!(ui.sent().is_empty());
+    let shortcut = ui.bridge().get_problems().shortcut;
+    assert_ne!(shortcut, "");
+    ui.choose_provider("generic");
+    let problems = ui.bridge().get_problems();
+    assert_eq!((problems.model, problems.shortcut), ("".into(), shortcut));
+}
+
+#[test]
+fn a_saved_key_is_offered_only_for_its_server() {
+    let mut config = config();
+    config.provider = "generic".into();
+    config.base_url = Some("https://a.example/v1".into());
+    let mut ui = Workspace::with_config("settings", config);
+    assert!(ui.bridge().get_has_key());
+    ui.bridge().set_server("https://a.example/v2".into());
+    ui.bridge().invoke_server_edited();
+    assert!(ui.bridge().get_has_key(), "the same server");
+    ui.tab(NAV + 2); // the server
+    ui.command("a");
+    ui.press("h");
+    assert_eq!(ui.bridge().get_server(), "h");
+    assert!(!ui.bridge().get_has_key());
+    ui.bridge().set_server("https://b.example/v1".into());
+    ui.bridge().invoke_save_settings();
+    assert!(ui.sent().is_empty());
+    assert_ne!(ui.bridge().get_problems().api_key, "");
+}
+
 /// No window is ever drawn in another theme than the chosen one.
 #[test]
 fn both_windows_start_in_the_chosen_theme() {
@@ -994,6 +1110,19 @@ fn the_voice_is_edited_and_saved() {
     ui.look();
     assert_eq!(ui.bridge().get_voice_saved().text, "", "changed since");
 
+    // Edited while it is being saved.
+    ui.bridge().invoke_save_voice();
+    assert_eq!(ui.saving(Form::Voice)["persona"]["style"], "S\nTU");
+    ui.press("V");
+    ui.look();
+    ui.bridge().invoke_save_voice();
+    assert!(ui.sent().is_empty(), "one at a time");
+    assert!(ui.bridge().get_voice_saved().failed);
+    ui.answered(Form::Voice, None);
+    let text = ui.bridge().get_voice_saved().text;
+    assert!(text.ends_with("since then is not saved yet."), "{text}");
+    assert_eq!(ui.bridge().get_voice_style(), "S\nTUV");
+
     let before = ui.look();
     ui.bridge().set_voice_style("set later".into());
     assert!(ui.look() != before, "the field still follows its value");
@@ -1040,12 +1169,76 @@ fn the_tutor_says_that_it_works_and_can_be_stopped() {
     assert_eq!(ui.bridge().get_toast().message, "network down");
 
     // Without anyone asking, after an answer.
-    ui.done("answer");
+    ui.answered_as(Some(8));
     ui.apply(UiEvent::TutorExplanation {
         entry_id: 8,
         text: "By itself.".into(),
     });
     assert_eq!(ui.bridge().get_explained(), "The last answer");
+}
+
+impl Workspace {
+    /// An answer arrives, which is this entry of the history.
+    fn answered_as(&self, entry_id: Option<i64>) {
+        let full_text = "answer".into();
+        self.apply(UiEvent::StreamDone {
+            full_text,
+            entry_id,
+        });
+    }
+
+    fn explained(&self, entry_id: i64) -> (String, String) {
+        self.apply(UiEvent::TutorExplanation {
+            entry_id,
+            text: format!("About {entry_id}."),
+        });
+        let b = self.bridge();
+        (b.get_explained().into(), b.get_explanation().into())
+    }
+}
+
+#[test]
+fn the_last_answer_is_never_an_older_one() {
+    let mut ui = Workspace::with_config("tutor", config());
+    ui.answered_as(Some(7));
+    ui.bridge().invoke_explain_last();
+    assert_eq!(ui.sent(), ["RequestTutorExplain { entry_id: 7 }"]);
+    ui.explained(7);
+    // This one could not be saved.
+    ui.answered_as(None);
+    assert_eq!(ui.bridge().get_last_entry(), 0, "the button is off");
+    ui.bridge().invoke_explain_last();
+    assert!(ui.sent().is_empty() && !ui.bridge().get_explaining());
+}
+
+#[test]
+fn an_explanation_is_shown_under_its_own_entry() {
+    let ui = Workspace::with_config("history", config());
+    let pair = |about: &str, text: &str| (about.to_string(), text.to_string());
+    let seven = "Translate to French. Today, 14:32";
+    ui.found(rows([7]), false, false);
+    ui.opened(7);
+    ui.answered_as(Some(8));
+    assert_eq!(ui.explained(8), pair("The last answer", "About 8."));
+    // It is not the last one any more.
+    ui.answered_as(Some(9));
+    assert_eq!(ui.bridge().get_explained(), "An earlier answer");
+
+    // One that was on its way when the user asked for another entry.
+    ui.bridge().invoke_explain();
+    assert_eq!(ui.explained(9), pair(seven, ""));
+    assert!(ui.bridge().get_explaining(), "still waiting");
+    assert_eq!(ui.explained(7), pair(seven, "About 7."));
+    // Without anyone asking.
+    assert_eq!(ui.explained(9), pair("The last answer", "About 9."));
+    assert_eq!(ui.explained(7), pair(seven, "About 7."));
+
+    // A new run ends the request; what follows is named after its entry.
+    ui.bridge().invoke_explain();
+    ui.start();
+    assert_eq!(ui.bridge().get_explained(), "");
+    ui.answered_as(Some(10));
+    assert_eq!(ui.explained(10), pair("The last answer", "About 10."));
 }
 
 #[test]

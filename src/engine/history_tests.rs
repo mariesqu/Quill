@@ -96,6 +96,29 @@ async fn a_search_is_answered_page_by_page() {
     assert_eq!(page(&mut rx), (vec![], false, false));
 }
 
+#[tokio::test]
+async fn a_page_that_could_not_be_read_is_asked_for_again() {
+    let db = test_store::open();
+    for text in ["1", "2", "3"] {
+        db.save(text);
+    }
+    let (engine, mut rx) = engine(Config::default());
+    engine.handle_command(find(1, "")).await;
+    page(&mut rx);
+    db.set_broken(true);
+    for _ in 0..2 {
+        engine.handle_command(UiCommand::MoreHistory).await;
+        let event = rx.try_recv();
+        assert!(
+            matches!(event, Ok(UiEvent::HistoryPageFailed { .. })),
+            "{event:?}"
+        );
+    }
+    db.set_broken(false);
+    engine.handle_command(UiCommand::MoreHistory).await;
+    assert_eq!(page(&mut rx), (vec!["1".to_string()], false, true));
+}
+
 /// Every command runs in a task of its own, so they may overtake each other.
 #[tokio::test]
 async fn an_older_search_never_follows_a_newer_one() {
@@ -258,6 +281,24 @@ async fn a_result_is_explained_by_itself_when_the_user_wants_that() {
     assert_eq!(text, "answer");
     let entry = history::get_entry(id).unwrap();
     assert_eq!(entry.tutor_explanation.as_deref(), Some("answer"));
+}
+
+/// The user asked for that one, and waits for it.
+#[tokio::test]
+async fn an_automatic_explanation_does_not_replace_the_one_the_user_asked_for() {
+    let _db = test_store::open();
+    let mut config = Config::default();
+    config.tutor.enabled = true;
+    config.tutor.auto_explain = true;
+    let (engine, _rx) = engine(config);
+    engine.state().lock().unwrap().selected_text = "question".into();
+    let op = engine.start_primary("rewrite", "auto", &Source::Card);
+    let asked_for = engine.state().lock().unwrap().tutor.start();
+    super::streaming::finalize_result(&engine, &op, "question", "answer", "rewrite", "auto")
+        .await
+        .unwrap();
+    let state = engine.state().lock().unwrap();
+    assert!(state.is_done && state.tutor.is_current(&asked_for));
 }
 
 /// What the user undoes in the card is for the other app only.

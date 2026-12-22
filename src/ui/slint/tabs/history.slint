@@ -105,7 +105,11 @@ component EntryList inherits Rectangle {
     changed tabs => { root.with-keys = scope.has-focus; }
 
     property <bool> near-end: root.last >= 0 && self.height > 0px && -list.content-y > root.range - 400px;
-    changed near-end => {
+    changed near-end => { root.ask-for-more(); }
+    // Also while the end stays near: the last page may not have been readable.
+    property <length> position: list.content-y;
+    changed position => { root.ask-for-more(); }
+    function ask-for-more() {
         if (root.near-end && WorkspaceBridge.history-has-more) {
             WorkspaceBridge.more-history();
         }
@@ -120,6 +124,7 @@ component EntryList inherits Rectangle {
         if (root.last >= 0) {
             WorkspaceBridge.open-entry(clamp(row, 0, root.last));
             list.ensure-row-visible(root.chosen, ScrollBehavior.instant);
+            root.ask-for-more();
         }
     }
 
@@ -149,19 +154,26 @@ component EntryList inherits Rectangle {
             return accept;
         }
     }
-    // Builds only the rows in view, however many there are.
-    list := ListView {
-        x: 0;
-        width: parent.width - 10px;
-        vertical-scrollbar-policy: ScrollBarPolicy.always-off;
-        horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
-        for entry[row] in WorkspaceBridge.history: Row {
-            entry: entry;
-            chosen: row == root.chosen;
-            clicked => {
-                scope.focus();
-                root.with-keys = false;
-                WorkspaceBridge.open-entry(row);
+    // The wheel at the very end, where the list has nowhere to go.
+    TouchArea {
+        scroll-event(event) => {
+            root.ask-for-more();
+            return reject;
+        }
+        // Builds only the rows in view, however many there are.
+        list := ListView {
+            x: 0;
+            width: parent.width - 10px;
+            vertical-scrollbar-policy: ScrollBarPolicy.always-off;
+            horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+            for entry[row] in WorkspaceBridge.history: Row {
+                entry: entry;
+                chosen: row == root.chosen;
+                clicked => {
+                    scope.focus();
+                    root.with-keys = false;
+                    WorkspaceBridge.open-entry(row);
+                }
             }
         }
     }

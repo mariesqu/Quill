@@ -401,7 +401,7 @@ pub(super) fn apply_event_on_ui_thread(
         UiEvent::ConfigSaved {
             form: Form::Settings,
             error: None,
-        } => show_theme(workspace, overlay, workspace::chosen_theme(workspace)),
+        } => show_theme(workspace, overlay, workspace::saved_theme(workspace)),
         UiEvent::ReplaceFailed { result, .. } => {
             // Undo what DismissOverlay cleared: the result is still there.
             app.set_last_result(result.into());
@@ -424,6 +424,7 @@ pub(super) fn apply_event_on_ui_thread(
         | UiEvent::TutorLesson { .. }
         | UiEvent::ConfigSaved { .. }
         | UiEvent::HistoryPage { .. }
+        | UiEvent::HistoryPageFailed { .. }
         | UiEvent::HistoryFailed { .. }
         | UiEvent::HistoryEntryOpened { .. }
         | UiEvent::HistoryEntryUpdated { .. }

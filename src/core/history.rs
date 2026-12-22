@@ -5,7 +5,7 @@ use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
@@ -18,6 +18,10 @@ fn db_path() -> PathBuf {
 
 /// How long a statement waits for another process holding the write lock.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How many entries a search looks at before it lets others use the connection.
+/// That takes well under a millisecond with usual texts.
+const SEARCH_BATCH: usize = 64;
 
 /// Creates what is missing and leaves the rest alone.
 const SCHEMA: &str = "
@@ -61,6 +65,8 @@ struct Store {
     /// Callers run on tokio's blocking pool, so they queue here. `None` until
     /// the first call and after a failure that made the connection suspect.
     conn: Mutex<Option<Connection>>,
+    /// Callers that wait for `conn`.
+    waiting: AtomicUsize,
     /// Takes other users' access to a file away. Replaced in tests.
     restrict: fn(&Path) -> io::Result<()>,
 }
@@ -205,6 +211,7 @@ impl Store {
             path,
             usable,
             conn: Mutex::new(None),
+            waiting: AtomicUsize::new(0),
             restrict: make_private,
         }
     }
@@ -277,7 +284,9 @@ impl Store {
                 "history unavailable: init_db failed earlier in this session"
             ));
         }
+        self.waiting.fetch_add(1, Ordering::SeqCst);
         let mut slot = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
+        self.waiting.fetch_sub(1, Ordering::SeqCst);
         // Taken out while in use: if `op` panics, the connection is closed,
         // which rolls back whatever it had started.
         let mut conn = match slot.take() {
@@ -304,6 +313,14 @@ impl Store {
             *slot = Some(conn);
         }
         result
+    }
+
+    /// Let everybody who waits for the connection have it first. A mutex does
+    /// not: whoever has just let go of it usually gets it again.
+    fn give_way(&self) {
+        while self.waiting.load(Ordering::SeqCst) > 0 {
+            std::thread::sleep(Duration::from_micros(50));
+        }
     }
 
     fn init(&self) -> Result<()> {
@@ -418,58 +435,85 @@ impl Store {
             _ => query.to_lowercase(),
         };
         let contains = |text: &str| needle.is_empty() || text.to_lowercase().contains(&needle);
-        self.with(|conn| {
-            let mut local = conn.prepare(
-                "SELECT strftime('%Y-%m-%d %H:%M', ?1, 'localtime'),
-                        strftime('%w', ?1, 'localtime'),
-                        date('now', 'localtime'), date('now', 'localtime', '-1 day')",
-            )?;
-            let mut stmt = conn.prepare(
-                "SELECT id, timestamp, mode, language, favorited, output_text, original_text
-                 FROM history
-                 WHERE timestamp <= ?1 AND (timestamp < ?1 OR id < ?2)
-                 ORDER BY timestamp DESC, id DESC",
-            )?;
-            let (timestamp, id) = match after {
-                Some(cursor) => (cursor.timestamp.as_str(), cursor.id),
-                None => ("9999-12-31", 0),
-            };
-            let mut found = stmt.query(params![timestamp, id])?;
-            let mut page = HistoryPage::default();
-            let mut last = None;
-            while let Some(row) = found.next()? {
-                if !wanted() {
-                    break;
-                }
-                let text = |column| -> Result<_> {
-                    let bytes = row.get_ref(column)?.as_bytes()?;
-                    Ok(String::from_utf8_lossy(bytes))
+        let mut page = HistoryPage::default();
+        // The last entry in the page, and the last one looked at.
+        let mut last = None;
+        let mut position = after.cloned();
+        // An answer must not wait for a search through everything before it can
+        // be saved, so the connection is given back after every batch.
+        loop {
+            let is_finished = self.with(|conn| {
+                let mut local = conn.prepare_cached(
+                    "SELECT strftime('%Y-%m-%d %H:%M', ?1, 'localtime'),
+                            strftime('%w', ?1, 'localtime'),
+                            date('now', 'localtime'), date('now', 'localtime', '-1 day')",
+                )?;
+                let mut stmt = conn.prepare_cached(
+                    "SELECT id, timestamp, mode, language, favorited, output_text, original_text
+                     FROM history
+                     WHERE timestamp <= ?1 AND (timestamp < ?1 OR id < ?2)
+                     ORDER BY timestamp DESC, id DESC",
+                )?;
+                let (timestamp, id) = match &position {
+                    Some(cursor) => (cursor.timestamp.as_str(), cursor.id),
+                    None => ("9999-12-31", 0),
                 };
-                let output = text(5)?;
-                if !contains(&output) && !contains(&text(6)?) {
-                    continue;
+                let mut found = stmt.query(params![timestamp, id])?;
+                for looked_at in 1.. {
+                    let Some(row) = found.next()? else {
+                        break;
+                    };
+                    if !wanted() {
+                        break;
+                    }
+                    let text = |column| -> Result<_> {
+                        let bytes = row.get_ref(column)?.as_bytes()?;
+                        Ok(String::from_utf8_lossy(bytes))
+                    };
+                    let output = text(5)?;
+                    let is_match = contains(&output) || contains(&text(6)?);
+                    if is_match && page.rows.len() == limit {
+                        page.next = last.take();
+                        break;
+                    }
+                    let is_last = looked_at == SEARCH_BATCH;
+                    if !is_match && !is_last {
+                        continue;
+                    }
+                    let (id, timestamp): (i64, String) = (row.get(0)?, row.get(1)?);
+                    if is_match {
+                        let when = local.query_row(params![timestamp], |r| {
+                            let part =
+                                |i| r.get::<_, Option<String>>(i).map(Option::unwrap_or_default);
+                            Ok(when(&part(0)?, &part(1)?, &part(2)?, &part(3)?))
+                        })?;
+                        page.rows.push(HistoryRow {
+                            id,
+                            when,
+                            mode: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                            language: row.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                            preview: preview(&output),
+                            favorited: row.get::<_, i64>(4)? != 0,
+                        });
+                    }
+                    let here = Cursor { timestamp, id };
+                    if is_last {
+                        position = Some(here.clone());
+                    }
+                    if is_match {
+                        last = Some(here);
+                    }
+                    if is_last {
+                        return Ok(false);
+                    }
                 }
-                if page.rows.len() == limit {
-                    page.next = last;
-                    break;
-                }
-                let (id, timestamp): (i64, String) = (row.get(0)?, row.get(1)?);
-                let when = local.query_row(params![timestamp], |r| {
-                    let part = |i| r.get::<_, Option<String>>(i).map(Option::unwrap_or_default);
-                    Ok(when(&part(0)?, &part(1)?, &part(2)?, &part(3)?))
-                })?;
-                page.rows.push(HistoryRow {
-                    id,
-                    when,
-                    mode: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
-                    language: row.get::<_, Option<String>>(3)?.unwrap_or_default(),
-                    preview: preview(&output),
-                    favorited: row.get::<_, i64>(4)? != 0,
-                });
-                last = Some(Cursor { timestamp, id });
+                Ok(true)
+            })?;
+            if is_finished {
+                return Ok(page);
             }
-            Ok(page)
-        })
+            self.give_way();
+        }
     }
 
     fn get_by_id(&self, id: i64) -> Result<Option<HistoryEntry>> {
@@ -793,6 +837,11 @@ pub(crate) mod test_store {
             save_entry("original", output, "rewrite", "en", "", "", 0).unwrap()
         }
 
+        /// Makes every call fail, or work again.
+        pub(crate) fn set_broken(&self, broken: bool) {
+            ON.store(!broken, Ordering::Release);
+        }
+
         /// Adds entries of about 450 characters in each text, one per minute.
         pub(crate) fn fill(&self, count: usize) {
             let text =
@@ -809,6 +858,7 @@ pub(crate) mod test_store {
 
     impl Drop for Opened {
         fn drop(&mut self) {
+            self.set_broken(false);
             let store = CURRENT.lock().unwrap().take();
             // The store itself is leaked, but not its open file.
             drop(store.and_then(|s| s.conn.lock().unwrap().take()));
@@ -1368,6 +1418,59 @@ mod tests {
         });
         assert!(page.unwrap().rows.is_empty());
         assert_eq!(looked_at.get(), 5);
+    }
+
+    #[test]
+    fn an_entry_is_saved_while_a_search_is_still_running() {
+        let dir = TestDir::new();
+        let store = new_store(&dir);
+        let count = 3 * SEARCH_BATCH;
+        save_all(&store, &vec![("", "x"); count]);
+        std::thread::scope(|scope| {
+            let (saved, is_saved) = std::sync::mpsc::channel();
+            let looked_at = std::cell::Cell::new(0);
+            let store = &store;
+            let page = store.search("no match", None, 9, &|| {
+                looked_at.set(looked_at.get() + 1);
+                if looked_at.get() == 1 {
+                    let saved = saved.clone();
+                    scope.spawn(move || saved.send(save(store, "new")).unwrap());
+                    while store.waiting.load(Ordering::SeqCst) == 0 {
+                        std::thread::yield_now();
+                    }
+                }
+                if looked_at.get() == SEARCH_BATCH + 1 {
+                    // Within the search, which has the connection again.
+                    let wait = Duration::from_secs(5);
+                    is_saved.recv_timeout(wait).expect("the save had its turn");
+                }
+                true
+            });
+            assert!(page.unwrap().rows.is_empty());
+            assert_eq!(looked_at.get(), count, "every entry once");
+        });
+    }
+
+    #[test]
+    fn pages_do_not_depend_on_the_batches() {
+        let dir = TestDir::new();
+        let store = new_store(&dir);
+        let texts: Vec<_> = (0..200).map(|i| ("", ["a", "b", "c"][i % 3])).collect();
+        let all = save_all(&store, &texts);
+        exec(&store, "UPDATE history SET timestamp = datetime('now')");
+        let expected: Vec<i64> = all.iter().step_by(3).rev().copied().collect();
+        for limit in [1, 21, 22, 64, 67, 68] {
+            let (mut seen, mut after) = (Vec::new(), None);
+            loop {
+                let page = store.search("a", after.as_ref(), limit, &|| true).unwrap();
+                seen.extend(rows(page.rows));
+                after = page.next;
+                if after.is_none() {
+                    break;
+                }
+            }
+            assert_eq!(seen, expected, "{limit} at a time");
+        }
     }
 
     #[test]

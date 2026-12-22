@@ -162,6 +162,9 @@ pub(super) fn apply(window: &WorkspaceWindow, card: &Card, event: &UiEvent) {
         ..
     } = event
     {
+        if b.get_explaining() && b.get_explanation().is_empty() {
+            b.set_explained("".into()); // nothing will be shown below it
+        }
         b.set_explaining(false);
         b.set_teaching(false);
     }
@@ -204,9 +207,14 @@ pub(super) fn apply(window: &WorkspaceWindow, card: &Card, event: &UiEvent) {
                 }
             }
         }
-        UiEvent::TutorExplanation { text, .. } => {
-            if !b.get_explaining() {
-                b.set_explained("The last answer".into()); // nobody asked for it
+        UiEvent::TutorExplanation { entry_id, text } => {
+            let is_awaited = i64::from(b.get_explained_entry()) == *entry_id;
+            if b.get_explaining() && !is_awaited {
+                return; // the user has asked for another one since
+            }
+            if !is_awaited || b.get_explained().is_empty() {
+                b.set_explained(describe_entry(&b, *entry_id));
+                b.set_explained_entry(*entry_id as i32);
             }
             b.set_explaining(false);
             b.set_explanation(text.trim().into());
@@ -253,11 +261,16 @@ pub(super) fn apply(window: &WorkspaceWindow, card: &Card, event: &UiEvent) {
         } => {
             // The tab reads the history when it is opened. If it is open, the
             // new entry goes on top of what it shows.
-            if let Some(id) = entry_id {
-                b.set_last_entry(*id as i32);
-                if window.global::<AppBridge>().get_current_tab() == "history" {
-                    b.invoke_search();
-                }
+            // Without an entry, it could not be saved and there is nothing to
+            // explain, least of all an older one.
+            let last = entry_id.map_or(0, |id| id as i32);
+            if b.get_explained() == LAST_ANSWER && b.get_explained_entry() != last {
+                b.set_explained(EARLIER_ANSWER.into());
+            }
+            b.set_last_entry(last);
+            let is_open = window.global::<AppBridge>().get_current_tab() == "history";
+            if entry_id.is_some() && is_open {
+                b.invoke_search();
             }
             if b.get_write_phase() == CardPhase::Streaming {
                 b.set_write_result(full_text.into());
@@ -287,6 +300,11 @@ pub(super) fn apply(window: &WorkspaceWindow, card: &Card, event: &UiEvent) {
         UiEvent::HistoryPage { rows, more, append } => {
             let rows: Vec<_> = rows.iter().map(|r| history_row(card, r)).collect();
             show_history(window, rows, *more, *append);
+        }
+        UiEvent::HistoryPageFailed { message } => {
+            // Scrolling on asks again.
+            b.set_history_has_more(true);
+            toast(window, ToastKind::Error, message);
         }
         UiEvent::HistoryFailed { message } => {
             show_history(window, Vec::new(), false, false);
@@ -403,10 +421,27 @@ fn export(what: &str, entry: i32) -> Option<UiCommand> {
 
 // ── Tutor and Voice ───────────────────────────────────────────────────────────
 
+const LAST_ANSWER: &str = "The last answer";
+const EARLIER_ANSWER: &str = "An earlier answer";
+
+/// What to call an entry above its explanation.
+fn describe_entry(b: &WorkspaceBridge<'_>, id: i64) -> SharedString {
+    if i64::from(b.get_last_entry()) == id {
+        return LAST_ANSWER.into();
+    }
+    let history = b.get_history();
+    let entry = history.iter().find(|entry| i64::from(entry.id) == id);
+    entry.map_or_else(
+        || EARLIER_ANSWER.into(),
+        |entry| format!("{}. {}", entry.name, entry.when).into(),
+    )
+}
+
 fn explain(b: &WorkspaceBridge<'_>, entry: i32, about: &str) -> Option<UiCommand> {
-    if !b.get_tutor_on() {
+    if !b.get_tutor_on() || entry == 0 {
         return None; // the tab says so, and how to change it
     }
+    b.set_explained_entry(entry);
     b.set_explaining(true);
     b.set_explained(about.into());
     b.set_explanation("".into());
@@ -445,7 +480,14 @@ fn voice(b: &WorkspaceBridge<'_>) -> PersonaConfig {
 
 // ── Settings ──────────────────────────────────────────────────────────────────
 
-fn saved(text: &str) -> SaveResult {
+/// `is_current` is whether the form still has the values that were sent.
+fn saved(text: &str, is_current: bool) -> SaveResult {
+    let text = if is_current {
+        text.into()
+    } else {
+        format!("{text} What you have changed since then is not saved yet.")
+    };
+
     SaveResult {
         text: text.into(),
         failed: false,
@@ -458,6 +500,8 @@ fn not_saved(why: &str) -> SaveResult {
         failed: true,
     }
 }
+
+const STILL_SAVING: &str = "the last save is still running. Try again in a moment.";
 
 /// Show what is saved.
 fn show_settings(b: &WorkspaceBridge<'_>, settings: &Settings) {
@@ -491,10 +535,9 @@ fn show_settings(b: &WorkspaceBridge<'_>, settings: &Settings) {
     b.set_themes(themes);
 }
 
-/// The theme in the menu. Right after a save, that is the saved one.
-pub(super) fn chosen_theme(window: &WorkspaceWindow) -> ThemeChoice {
-    let b = window.global::<WorkspaceBridge>();
-    ThemeChoice::from_id(&id_at(&b.get_themes(), b.get_theme_row()))
+/// The theme that is in user.yaml. The menu may have another one by now.
+pub(super) fn saved_theme(window: &WorkspaceWindow) -> ThemeChoice {
+    ThemeChoice::from_id(&window.global::<WorkspaceBridge>().get_saved_theme())
 }
 
 fn choose_provider(b: &WorkspaceBridge<'_>, settings: &Settings, row: i32) {
@@ -502,12 +545,17 @@ fn choose_provider(b: &WorkspaceBridge<'_>, settings: &Settings, row: i32) {
     b.set_provider_row(row);
     b.set_needs_key(settings::needs_key(&provider));
     b.set_needs_server(settings::needs_server(&provider));
-    b.set_has_key(settings.has_key_for(&provider));
     b.set_model_example(settings::model_example(&provider).into());
     b.set_model(settings.model_of(&provider).into());
     b.set_server(settings.server_of(&provider).into());
     b.set_api_key("".into());
-    show_problems(b, &settings::Problems::default());
+    b.set_has_key(settings.has_key_for(&values(b)));
+    // Nothing else belongs to the provider.
+    let shortcut = b.get_problems().shortcut;
+    b.set_problems(Problems {
+        shortcut,
+        ..Problems::default()
+    });
 }
 
 fn show_problems(b: &WorkspaceBridge<'_>, problems: &settings::Problems) {
@@ -628,7 +676,7 @@ pub(super) fn install(
     on!(on_explain_last, |b| explain(
         &b,
         b.get_last_entry(),
-        "The last answer"
+        LAST_ANSWER
     ));
     on!(on_teach, |b, period| {
         b.set_teaching(true);
@@ -646,22 +694,38 @@ pub(super) fn install(
         Some(UiCommand::CancelStream)
     });
 
+    // An answer is about the values that were sent, whatever the form has by
+    // then. Commands may overtake each other, so there is one save at a time.
+
     // ── Voice ──
-    let running = config.persona.clone();
+    let running = json!(config.persona);
+    let sent = Rc::new(RefCell::new(None));
+    let to_send = sent.clone();
     on!(on_save_voice, |b| {
-        let voice = voice(&b);
+        let mut sent = to_send.borrow_mut();
+        if sent.is_some() {
+            b.set_voice_saved(not_saved(STILL_SAVING));
+            return;
+        }
+        let voice = json!(voice(&b));
+        *sent = Some(voice.clone());
         Some(UiCommand::SaveConfig {
             form: Form::Voice,
             updates: json!({ "persona": voice }),
         })
     });
     on!(on_voice_answered, |b, error| {
-        let is_running = json!(voice(&b)) == json!(running);
-        b.set_voice_saved(match error.as_str() {
-            "" if is_running => saved("Saved."),
-            "" => saved("Saved. Restart Quill to use it."),
-            _ => not_saved(&error),
-        });
+        let sent = sent.take();
+        if !error.is_empty() {
+            b.set_voice_saved(not_saved(&error));
+        } else if let Some(sent) = sent {
+            let text = if sent == running {
+                "Saved."
+            } else {
+                "Saved. Restart Quill to use it."
+            };
+            b.set_voice_saved(saved(text, json!(voice(&b)) == sent));
+        }
         None
     });
 
@@ -673,18 +737,27 @@ pub(super) fn install(
         choose_provider(&b, &form.borrow(), row);
         None
     });
-    let sent = Rc::new(RefCell::new(Values::default()));
+    let form = settings.clone();
+    on!(on_server_edited, |b| {
+        b.set_has_key(form.borrow().has_key_for(&values(&b)));
+        None
+    });
+    let sent = Rc::new(RefCell::new(None));
     let (form, to_send) = (settings.clone(), sent.clone());
     on!(on_save_settings, |b| {
+        if to_send.borrow().is_some() {
+            b.set_settings_saved(not_saved(STILL_SAVING));
+            return;
+        }
         let values = values(&b);
         let problems = form.borrow().check(&values);
         show_problems(&b, &problems);
-        let updates = form.borrow().updates(&values);
-        *to_send.borrow_mut() = values;
         if problems != settings::Problems::default() {
             b.set_settings_saved(not_saved("check the marked fields."));
             return;
         }
+        let updates = form.borrow().updates(&values);
+        *to_send.borrow_mut() = Some(values);
         if updates.is_none() {
             b.invoke_settings_answered("".into());
         }
@@ -694,12 +767,23 @@ pub(super) fn install(
         })
     });
     on!(on_settings_answered, |b, error| {
-        if error.is_empty() {
-            let text = settings.borrow_mut().was_saved(&sent.borrow());
-            show_settings(&b, &settings.borrow());
-            b.set_settings_saved(saved(&text));
-        } else {
+        let sent: Option<Values> = sent.take();
+        if !error.is_empty() {
             b.set_settings_saved(not_saved(&error));
+        } else if let Some(sent) = sent {
+            let text = settings.borrow_mut().was_saved(&sent);
+            b.set_saved_theme(sent.theme.id().into());
+            let now = values(&b);
+            if now == sent {
+                show_settings(&b, &settings.borrow());
+            } else {
+                // Everything that was edited meanwhile stays.
+                if now.api_key == sent.api_key {
+                    b.set_api_key("".into());
+                }
+                b.set_has_key(settings.borrow().has_key_for(&now));
+            }
+            b.set_settings_saved(saved(&text, now == sent));
         }
         None
     });

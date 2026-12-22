@@ -96,7 +96,8 @@ pub(crate) async fn finalize_result(
     };
 
     // Start the tutor under the same lock, so an operation that supersedes
-    // this one from here on also stops its explanation.
+    // this one from here on also stops its explanation. A tutor that runs now
+    // was asked for by the user during this run, and goes on.
     let auto_explain = engine.tutor_enabled() && engine.config().tutor.auto_explain;
     let explain = engine.if_current(op, |s| {
         s.finish_stream(output, entry_id);
@@ -105,7 +106,7 @@ pub(crate) async fn finalize_result(
             entry_id,
         });
         entry_id
-            .filter(|_| auto_explain)
+            .filter(|_| auto_explain && !s.tutor.is_running())
             .map(|id| (id, s.tutor.start()))
     })?;
 

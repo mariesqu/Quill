@@ -82,6 +82,7 @@ pub enum UiEvent {
     },
 
     TutorExplanation {
+        /// The entry it is about.
         entry_id: i64,
         text: String,
     },
@@ -100,6 +101,11 @@ pub enum UiEvent {
         rows: Vec<HistoryRow>,
         more: bool,
         append: bool,
+    },
+    /// The entries after those in the list could not be read. They can be asked
+    /// for again.
+    HistoryPageFailed {
+        message: String,
     },
     /// The latest search failed.
     HistoryFailed {

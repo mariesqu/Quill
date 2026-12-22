@@ -6,7 +6,7 @@
 
 use serde_json::{json, Map, Value};
 
-use crate::core::config::{Config, ThemeChoice};
+use crate::core::config::{default_address, key_owner, provider_id, Config, ThemeChoice};
 
 /// The ids of the providers, and their names.
 pub const PROVIDERS: [(&str, &str); 5] = [
@@ -19,7 +19,6 @@ pub const PROVIDERS: [(&str, &str); 5] = [
 
 /// What `main` registers when no shortcut is set.
 const DEFAULT_SHORTCUT: &str = "Ctrl+Shift+Space";
-const OPENROUTER: &str = "https://openrouter.ai/api/v1";
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Values {
@@ -47,9 +46,11 @@ pub struct Settings {
     running: Values,
     /// What user.yaml has. The key itself is never kept here.
     saved: Values,
-    has_key: bool,
-    /// The provider the saved key was made by, as far as that is known.
+    /// The [`key_owner`] of the saved key, if there is one.
     key_owner: Option<String>,
+    /// QUILL_API_KEY is set. It is used for every provider, and instead of any
+    /// saved key.
+    key_from_env: bool,
     new_key: bool,
 }
 
@@ -72,24 +73,9 @@ pub fn model_example(provider: &str) -> &'static str {
     }
 }
 
-fn default_server(provider: &str) -> &'static str {
-    match provider {
-        "openrouter" => OPENROUTER,
-        "openai" => "https://api.openai.com/v1",
-        "ollama" => "http://localhost:11434",
-        _ => "http://localhost:1234/v1",
-    }
-}
-
 impl Settings {
     pub fn new(config: &Config) -> Self {
-        // `build_provider` knows these other names, and takes any other one
-        // for an OpenAI-compatible server.
-        let provider = match config.provider.as_str() {
-            "claude" | "claude_cli" => "claude-cli",
-            known if PROVIDERS.iter().any(|(id, _)| *id == known) => known,
-            _ => "generic",
-        };
+        let provider = provider_id(&config.provider);
         let shortcut = config.hotkey.as_deref().unwrap_or_default().trim();
         let pinned = &config.ui.overlay.pinned_translate;
         let values = Values {
@@ -106,11 +92,14 @@ impl Settings {
             api_key: String::new(),
         };
         let has_key = config.api_key.as_ref().is_some_and(|k| !k.is_empty());
+        let owner_here = || key_owner(provider, &values.server);
+        let owner = config.api_key_for.clone();
+        let owner = owner.or_else(|| (has_key && !config.api_key_from_env).then(owner_here));
         Self {
             running: values.clone(),
             saved: values,
-            has_key,
-            key_owner: needs_key(provider).then(|| provider.into()),
+            key_owner: owner,
+            key_from_env: has_key && config.api_key_from_env,
             new_key: false,
         }
     }
@@ -130,11 +119,12 @@ impl Settings {
     /// copies of it still do.
     pub fn server_of(&self, provider: &str) -> String {
         let saved = self.saved.server.as_str();
-        let is_builtin = saved.trim_end_matches('/') == OPENROUTER && provider != "openrouter";
+        let is_builtin = saved.trim_end_matches('/') == default_address("openrouter")
+            && provider != "openrouter";
         if provider == self.saved.provider && !saved.is_empty() && !is_builtin {
             saved.into()
         } else {
-            default_server(provider).into()
+            default_address(provider).into()
         }
     }
 
@@ -148,9 +138,15 @@ impl Settings {
         }
     }
 
-    /// Whether the saved key can be used for `provider`.
-    pub fn has_key_for(&self, provider: &str) -> bool {
-        self.has_key && self.key_owner.as_deref().is_none_or(|p| p == provider)
+    /// Whether the saved key can be used for the provider and server of `form`.
+    pub fn has_key_for(&self, form: &Values) -> bool {
+        self.key_from_env || self.key_owner.as_ref() == Some(&self.owner_for(form))
+    }
+
+    /// Whom a key entered in `form` belongs to.
+    fn owner_for(&self, form: &Values) -> String {
+        let clean = self.clean(form);
+        key_owner(&clean.provider, &clean.server)
     }
 
     pub fn check(&self, form: &Values) -> Problems {
@@ -162,10 +158,12 @@ impl Settings {
         if needs_server(&form.provider) && !is_address(form.server.trim()) {
             problems.server = "Enter an address that starts with http:// or https://.".into();
         }
-        if needs_key(&form.provider)
-            && form.api_key.trim().is_empty()
-            && !self.has_key_for(&form.provider)
-        {
+        let new_key = !form.api_key.trim().is_empty();
+        if !needs_key(&form.provider) {
+        } else if new_key && self.key_from_env {
+            // It would neither be saved nor used.
+            problems.api_key = "QUILL_API_KEY is set and is used instead. Leave this empty.".into();
+        } else if !new_key && !self.has_key_for(form) {
             problems.api_key = if form.provider == "generic" {
                 "Enter a key. If your server needs none, any word will do.".into()
             } else {
@@ -181,6 +179,7 @@ impl Settings {
     /// What to write to user.yaml for a form without problems. Nothing if
     /// nothing was changed.
     pub fn updates(&self, form: &Values) -> Option<Value> {
+        let owner = self.owner_for(form);
         let form = self.clean(form);
         let mut updates = Map::new();
         let mut set = |name: &str, new: &str, old: &str| {
@@ -193,6 +192,9 @@ impl Settings {
         set("base_url", &form.server, &self.saved.server);
         set("hotkey", &form.shortcut, &self.saved.shortcut);
         set("api_key", &form.api_key, "");
+        if !form.api_key.is_empty() {
+            set("api_key_for", &owner, "");
+        }
         let mut ui = Map::new();
         if form.theme != self.saved.theme {
             ui.insert("theme".into(), form.theme.id().into());
@@ -212,7 +214,7 @@ impl Settings {
     /// provider.
     fn address(values: &Values) -> &str {
         match values.server.as_str() {
-            "" => default_server(&values.provider),
+            "" => default_address(&values.provider),
             server => server,
         }
     }
@@ -252,9 +254,8 @@ impl Settings {
     pub fn was_saved(&mut self, form: &Values) -> String {
         let mut saved = self.clean(form);
         if !std::mem::take(&mut saved.api_key).is_empty() {
-            self.has_key = true;
             self.new_key = true;
-            self.key_owner = Some(saved.provider.clone());
+            self.key_owner = Some(key_owner(&saved.provider, &saved.server));
         }
         self.saved = saved;
         let (new, old) = (&self.saved, &self.running);
@@ -393,7 +394,7 @@ mod tests {
         };
         assert_eq!(s.check(&form), Problems::default());
         // Without an address in the file, each provider uses its own.
-        let updates = json!({ "provider": "openai", "api_key": "sk-new" });
+        let updates = json!({ "provider": "openai", "api_key": "sk-new", "api_key_for": "openai" });
         assert_eq!(s.updates(&form), Some(updates));
 
         // One that is there would be used for every provider.
@@ -407,6 +408,7 @@ mod tests {
         });
         let updates = s.updates(&form).unwrap();
         assert_eq!(updates["base_url"], "https://api.openai.com/v1");
+        assert_eq!(updates["api_key_for"], "openai");
     }
 
     /// The built-in configuration used to have the address of OpenRouter, and
@@ -414,7 +416,7 @@ mod tests {
     #[test]
     fn the_address_of_openrouter_is_replaced_for_other_providers() {
         let mut config = config("ollama", None);
-        config.base_url = Some(OPENROUTER.into());
+        config.base_url = Some(default_address("openrouter").into());
         let s = Settings::new(&config);
         assert_eq!(s.values().server, "http://localhost:11434");
         let updates = json!({ "base_url": "http://localhost:11434" });
@@ -461,12 +463,50 @@ mod tests {
         assert_ne!(s.check(&to(&s, "openai")).api_key, "");
         assert!(s.check(&to(&s, "generic")).api_key.contains("any word"));
 
-        // Which provider this key is for is not known.
+        // Which provider this key is for is not known, so nobody gets it.
         let s = settings("claude_cli");
         assert_eq!(s.values().provider, "claude-cli");
-        assert_eq!(s.check(&to(&s, "openai")).api_key, "");
+        assert_ne!(s.check(&to(&s, "openai")).api_key, "");
         let without = Settings::new(&config("ollama", None));
         assert_ne!(without.check(&to(&without, "openai")).api_key, "");
+    }
+
+    /// What `load_config` gives when the saved key is for somebody else.
+    #[test]
+    fn after_a_restart_the_saved_key_is_offered_to_its_owner_only() {
+        let config = Config {
+            api_key_for: Some("generic https://a.example".into()),
+            ..config("openai", None)
+        };
+        let s = Settings::new(&config);
+        assert_ne!(s.check(&s.values()).api_key, "");
+        let at = |server: &str| {
+            let form = with(&s, |f| {
+                f.provider = "generic".into();
+                f.server = server.into();
+            });
+            s.check(&form).api_key
+        };
+        assert_eq!(at(" https://a.example/v1 "), "");
+        assert_eq!(at("https://a.example/v2"), "", "the same server");
+        assert_ne!(at("https://b.example/v1"), "");
+        assert_ne!(at("http://a.example/v1"), "", "not without encryption");
+    }
+
+    #[test]
+    fn a_key_from_the_environment_is_for_every_provider() {
+        let config = Config {
+            api_key_from_env: true,
+            ..config("openrouter", Some("env"))
+        };
+        let s = Settings::new(&config);
+        let mut form = with(&s, |f| {
+            f.provider = "openai".into();
+            f.server = s.server_of("openai");
+        });
+        assert_eq!(s.check(&form).api_key, "");
+        form.api_key = "typed".into();
+        assert!(s.check(&form).api_key.contains("QUILL_API_KEY"));
     }
 
     #[test]
