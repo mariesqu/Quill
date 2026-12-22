@@ -13,6 +13,13 @@ pub struct Suggestion {
     pub mode_id: String,
 }
 
+/// The part of the workspace that saves settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Form {
+    Settings,
+    Voice,
+}
+
 /// Where a run was started, and with it the text it works on.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Source {
@@ -106,6 +113,11 @@ pub enum UiEvent {
         id: i64,
         favorited: bool,
     },
+    ConfigSaved {
+        form: Form,
+        /// Why it failed.
+        error: Option<String>,
+    },
     /// Active language picker was changed (on any window). The bridge
     /// mirrors this across every AppBridge so the pickers stay in
     /// sync. Persisted to user.yaml by the engine handler.
@@ -190,7 +202,9 @@ pub enum UiCommand {
         format: String,
         path: std::path::PathBuf,
     },
+    /// Merge `updates` into user.yaml. Answered by `ConfigSaved`.
     SaveConfig {
+        form: Form,
         updates: serde_json::Value,
     },
     /// User changed the active language (via any window's LangRow). Engine
@@ -198,18 +212,6 @@ pub enum UiCommand {
     /// bridge mirrors the new code across every window's AppBridge.
     SetLanguage {
         code: String,
-    },
-    /// Surface a validation error (e.g. unparseable hotkey spec) to the UI
-    /// without going through any I/O. The engine translates this into a
-    /// `UiEvent::Error` which the bridge displays as an error toast.
-    EmitError {
-        message: String,
-    },
-    /// Surface an informational toast (e.g. "Restart Quill for hotkey
-    /// change to take effect"). Translated by the engine into
-    /// `UiEvent::Toast { kind: Info, message }`.
-    EmitInfo {
-        message: String,
     },
 }
 

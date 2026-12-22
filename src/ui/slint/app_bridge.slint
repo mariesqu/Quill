@@ -28,12 +28,6 @@ export global AppBridge {
     in-out property <string> last-tutor-explanation;
     in-out property <string> last-tutor-lesson;
 
-    // Settings mirror — seeded at startup, edited in-place, flushed via save-config
-    in-out property <string> settings-provider;
-    in-out property <string> settings-api-key;
-    in-out property <string> settings-model;
-    in-out property <string> settings-hotkey;
-
     // Persona mirror (My Voice tab) — seeded at startup, edited in-place,
     // flushed via save-persona. `persona-tone` is one of:
     //   natural | casual | professional | witty | direct | warm
@@ -45,6 +39,5 @@ export global AppBridge {
     // Callbacks — Rust registers handlers in ui/bridge.rs.
     callback request-tutor-explain(int);
     callback generate-lesson(string /*daily|weekly*/);
-    callback save-settings();
     callback save-persona();
 }

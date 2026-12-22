@@ -109,10 +109,7 @@ export component WorkspaceWindow inherits Window {
                         padding: 24px;
                         VoiceTab { }
                     }
-                    if AppBridge.current-tab == "settings": VerticalLayout {
-                        padding: 24px;
-                        SettingsTab { }
-                    }
+                    if AppBridge.current-tab == "settings": SettingsTab { }
                 }
                 if WorkspaceBridge.toast.visible: VerticalLayout {
                     padding: 12px;

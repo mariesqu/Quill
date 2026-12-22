@@ -442,31 +442,19 @@ impl Engine {
             } => {
                 history_flow::export(self, entry_id, format, path).await;
             }
-            SaveConfig { updates } => {
+            SaveConfig { form, updates } => {
                 let _w = self.inner.config_write_lock.lock().await;
                 // save_user_config does sync file I/O — run on blocking pool.
                 let result = tokio::task::spawn_blocking(move || {
                     crate::core::config::save_user_config(updates)
                 })
                 .await;
-                match result {
-                    Ok(Ok(())) => {
-                        self.emit(crate::state::UiEvent::Toast {
-                            kind: crate::state::app_state::ToastKind::Success,
-                            message: "Settings saved".into(),
-                        });
-                    }
-                    Ok(Err(e)) => {
-                        self.emit(crate::state::UiEvent::Error {
-                            message: format!("Save config failed: {e}"),
-                        });
-                    }
-                    Err(e) => {
-                        self.emit(crate::state::UiEvent::Error {
-                            message: format!("Save config task failed: {e}"),
-                        });
-                    }
-                }
+                let error = match result {
+                    Ok(Ok(())) => None,
+                    Ok(Err(e)) => Some(format!("{e:#}")),
+                    Err(e) => Some(e.to_string()),
+                };
+                self.emit(crate::state::UiEvent::ConfigSaved { form, error });
             }
             SetLanguage { code } => {
                 // Broadcast to every window's AppBridge — the picker on
@@ -492,15 +480,6 @@ impl Engine {
                         message: format!("Save language task failed: {e}"),
                     }),
                 }
-            }
-            EmitError { message } => {
-                self.emit(crate::state::UiEvent::Error { message });
-            }
-            EmitInfo { message } => {
-                self.emit(crate::state::UiEvent::Toast {
-                    kind: crate::state::app_state::ToastKind::Info,
-                    message,
-                });
             }
         }
     }

@@ -37,6 +37,20 @@ export struct HistoryEntry {
     original: string,
 }
 
+// What to say below a form, if anything.
+export struct SaveResult {
+    text: string,
+    failed: bool,
+}
+
+// What is wrong with the fields of the settings.
+export struct Problems {
+    model: string,
+    server: string,
+    api-key: string,
+    shortcut: string,
+}
+
 export global WorkspaceBridge {
     in property <Toast> toast;
     // Command and Enter, as this system writes them.
@@ -92,6 +106,29 @@ export global WorkspaceBridge {
     // One of the choices in history.slint.
     callback export(what: string);
     callback explain();
+
+    // ── Settings ─────────────────────────────────────────────────────────
+    in property <[Choice]> providers;
+    in property <int> provider-row;
+    in property <bool> needs-key;
+    in property <bool> needs-server;
+    in property <bool> has-key;         // a saved one, for this provider
+    in property <string> model-example;
+    in-out property <string> model;
+    in-out property <string> server;
+    in-out property <string> api-key;   // a new one only
+    in-out property <string> shortcut;
+    in property <[Choice]> translations-a;
+    in property <[Choice]> translations-b;
+    in-out property <int> translate-a-row;
+    in-out property <int> translate-b-row;
+    in-out property <Problems> problems;
+    in-out property <SaveResult> settings-saved;
+    callback choose-provider(row: int);
+    callback save-settings();
+
+    // The engine has answered: nothing, or why it failed.
+    callback settings-answered(error: string);
 
     // Something was put on the clipboard.
     callback copied();

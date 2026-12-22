@@ -3,7 +3,7 @@
 import { Theme } from "../theme.slint";
 import { AppBridge, Choice } from "../app_bridge.slint";
 import { CardPhase } from "../card_bridge.slint";
-import { WorkspaceBridge } from "../workspace_bridge.slint";
+import { SaveResult, WorkspaceBridge } from "../workspace_bridge.slint";
 import { ButtonKind, CardButton, FocusRing, Icon, ScrollBar } from "./card_controls.slint";
 import { ChoiceMenu } from "./action_menu.slint";
 
@@ -99,13 +99,17 @@ export component MenuButton inherits Rectangle {
     in property <ButtonKind> kind: ButtonKind.outline;
     // Of a menu of commands, where nothing stays chosen.
     in property <string> label;
+    // As wide as there is room for, instead of as wide as its label.
+    in property <bool> fills;
     out property <bool> is-open: popup.is-open;
+    out property <bool> has-focus: button.focused;
     callback chosen(row: int);
 
     height: 34px;
     min-width: root.label != "" ? button.natural-width : min(72px, button.natural-width);
     preferred-width: button.natural-width;
-    max-width: button.natural-width;
+    max-width: root.fills ? 100000px : button.natural-width;
+    horizontal-stretch: root.fills ? 1 : 0;
     forward-focus: button;
 
     button := CardButton {
@@ -203,6 +207,8 @@ export component TextBox inherits Rectangle {
     in property <bool> fits;
     // The text grows at its end, which stays in view until the user scrolls up.
     in property <bool> grows;
+
+    out property <bool> has-focus: input.has-focus;
 
     // For tests.
     out property <length> position: -view.content-y;
@@ -348,6 +354,9 @@ export component LineField inherits Rectangle {
     in property <string> label;
     in property <string> placeholder;
     in property <image> icon;
+    in property <bool> is-password;
+    in property <bool> has-error;
+    out property <bool> has-focus: input.has-focus;
     callback edited();
     // The keyboard goes on to what is below the field.
     callback left-down();
@@ -356,7 +365,7 @@ export component LineField inherits Rectangle {
 
     height: 34px;
     border-width: Theme.hairline;
-    border-color: Theme.edge;
+    border-color: root.has-error ? Theme.error : Theme.edge;
     border-radius: Theme.radius-control;
     forward-focus: input;
 
@@ -386,6 +395,7 @@ export component LineField inherits Rectangle {
             selection-background-color: Theme.selection;
             selection-foreground-color: Theme.text;
             accessible-label: root.label;
+            input-type: root.is-password ? InputType.password : InputType.text;
             edited => { root.edited(); }
             key-pressed(event) => {
                 if (event.text == Key.DownArrow) {
@@ -397,4 +407,130 @@ export component LineField inherits Rectangle {
         }
     }
     if input.has-focus: FocusRing { offset: 1px; }
+}
+
+// Contents that scroll when they do not fit.
+export component ScrollArea inherits Rectangle {
+    property <length> range: max(0px, view.content-height - view.height);
+
+    // Bring something at this height of the window into view.
+    public function reveal(top: length, height: length) {
+        if (top < root.absolute-position.y + 8px) {
+            root.scroll-by(top - root.absolute-position.y - 8px);
+        } else if (top + height > root.absolute-position.y + root.height - 8px) {
+            root.scroll-by(top + height - root.absolute-position.y - root.height + 8px);
+        }
+    }
+    function scroll-by(distance: length) {
+        view.content-y = clamp(view.content-y - distance, -root.range, 0px);
+    }
+
+    vertical-stretch: 1;
+    min-height: 80px;
+    preferred-height: 100px;
+
+    // A little wider than the area, so that no focus ring is cut off.
+    view := Flickable {
+        x: -4px;
+        width: root.width + 8px;
+        interactive: false;
+        content-width: self.width;
+        content-height: max(self.height, contents.preferred-height);
+        contents := VerticalLayout {
+            // A child never gets more than it needs.
+            alignment: start;
+            padding: 4px;
+            @children
+        }
+    }
+    ScrollBar {
+        x: parent.width - 10px;
+        range: root.range;
+        position: -view.content-y;
+        scrolled(distance) => { root.scroll-by(distance); }
+    }
+}
+
+// A setting: its name, the control, and what there is to say about it.
+export component Field inherits HorizontalLayout {
+    in property <string> label;
+    in property <string> hint;
+    in property <string> problem;
+    // The keyboard is on the control, which must then be in view.
+    in property <bool> has-focus;
+    callback reveal(top: length, height: length);
+    changed has-focus => {
+        if (self.has-focus) {
+            root.reveal(root.absolute-position.y, root.height);
+        }
+    }
+    changed problem => {
+        if (self.problem != "") {
+            root.reveal(root.absolute-position.y, root.height);
+        }
+    }
+
+    padding-top: 5px;
+    padding-bottom: 5px;
+    alignment: start;
+    VerticalLayout {
+        width: 150px;
+        alignment: start;
+        Text {
+            height: 34px;
+            text: root.label;
+            color: Theme.text;
+            font-size: Theme.size-name;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+    VerticalLayout {
+        width: 340px;
+        alignment: start;
+        spacing: 3px;
+        @children
+        if root.problem != "": Text {
+            text: root.problem;
+            color: Theme.error;
+            font-size: Theme.size-hint;
+            wrap: word-wrap;
+            line-height-factor: Theme.line-height;
+        }
+        if root.problem == "" && root.hint != "": Text {
+            text: root.hint;
+            color: Theme.text-secondary;
+            font-size: Theme.size-hint;
+            wrap: word-wrap;
+            line-height-factor: Theme.line-height;
+        }
+    }
+}
+
+// The row below a form.
+export component SaveRow inherits HorizontalLayout {
+    in property <string> hint;
+    in property <SaveResult> result;
+    in property <string> label;
+    callback save();
+
+    spacing: 16px;
+    vertical-stretch: 0;
+    Text {
+        text: root.result.text != "" ? root.result.text : root.hint;
+        color: root.result.failed ? Theme.error : root.result.text != "" ? Theme.text : Theme.text-secondary;
+        font-size: root.result.text != "" ? Theme.size-control : Theme.size-hint;
+        vertical-alignment: center;
+        horizontal-stretch: 1;
+        wrap: word-wrap;
+        line-height-factor: Theme.line-height;
+    }
+    VerticalLayout {
+        alignment: center;
+        CardButton {
+            kind: ButtonKind.primary;
+            label: root.label;
+            clicked => { root.save(); }
+        }
+    }
 }

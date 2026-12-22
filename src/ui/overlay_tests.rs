@@ -25,10 +25,13 @@ pub(super) struct Ui {
 
 impl Ui {
     pub(super) fn new() -> Self {
+        Self::with_config(Config::default())
+    }
+
+    pub(super) fn with_config(config: Config) -> Self {
         init();
         let workspace = WorkspaceWindow::new().unwrap();
         let overlay = super::overlay_window::build().unwrap();
-        let config = Config::default();
         let (modes, chains) = load_modes(&config);
         let card = bridge::seed_bridge(&workspace, &overlay, &config, &modes, &chains);
         let state = Arc::new(Mutex::new(AppState::new()));

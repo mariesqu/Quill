@@ -8,8 +8,9 @@ use slint::{ComponentHandle, Model, ModelRc, SharedString};
 use super::headless::*;
 use super::overlay_tests::Ui;
 use super::{AppBridge, CardPhase, Choice, WorkspaceBridge};
+use crate::core::config::Config;
 use crate::core::history::{HistoryEntry, HistoryRow};
-use crate::state::{Source, ToastKind, UiCommand, UiEvent};
+use crate::state::{Form, Source, ToastKind, UiCommand, UiEvent};
 
 /// The workspace on one of its tabs, visible, next to a hidden card.
 struct Workspace(Ui);
@@ -28,7 +29,11 @@ impl std::ops::DerefMut for Workspace {
 
 impl Workspace {
     fn on(tab: &str) -> Self {
-        let mut ui = Self(Ui::new());
+        Self::with_config(tab, Config::default())
+    }
+
+    fn with_config(tab: &str, config: Config) -> Self {
+        let mut ui = Self(Ui::with_config(config));
         ui.workspace.show().unwrap();
         ui.bridge().invoke_open_tab(tab.into());
         ui.look();
@@ -162,6 +167,10 @@ fn the_keyboard_reaches_every_control_with_a_visible_ring() {
         ui.found(rows([2, 1]), false, false);
         ui.opened(2);
         assert_eq!(count_stops(&ui, size), NAV + 8);
+
+        // Provider, model, key, shortcut, both languages and Save.
+        let ui = Workspace::with_config("settings", config());
+        assert_eq!(count_stops(&ui, size), NAV + 7);
     }
 }
 
@@ -704,7 +713,7 @@ fn the_list_works_with_the_keyboard_and_builds_only_what_it_shows() {
 
 #[test]
 fn an_entry_can_be_copied_and_explained() {
-    let mut ui = Workspace::on("history");
+    let mut ui = Workspace::with_config("history", config());
     ui.found(rows([2, 1]), false, false);
     ui.opened(2);
     ui.look();
@@ -738,6 +747,210 @@ fn hiding_the_window_ends_its_cursor_and_its_notes() {
     ui.workspace.show().unwrap();
     super::workspace_window::bring_to_front(&ui.workspace);
     assert_eq!(ui.searches().len(), 1);
+}
+
+// ── Settings ────────────────────────────────────────────────────────────────
+
+/// As it is loaded for a user who has set up OpenRouter.
+fn config() -> Config {
+    Config {
+        api_key: Some("sk-secret-1234".into()),
+        ..Config::default()
+    }
+}
+
+impl Workspace {
+    /// The updates of the one save that was sent.
+    fn saving(&mut self, form: Form) -> serde_json::Value {
+        let mut commands = self.all_commands();
+        assert_eq!(commands.len(), 1, "{commands:?}");
+        match commands.remove(0) {
+            UiCommand::SaveConfig { form: f, updates } if f == form => updates,
+            other => panic!("expected a save, got {other:?}"),
+        }
+    }
+
+    fn answered(&self, form: Form, error: Option<&str>) {
+        let error = error.map(Into::into);
+        self.apply(UiEvent::ConfigSaved { form, error });
+        self.look();
+    }
+
+    fn choose_provider(&self, id: &str) {
+        let row = row(&self.bridge().get_providers(), id);
+        self.bridge().invoke_choose_provider(row);
+        self.look();
+    }
+}
+
+#[test]
+fn settings_are_changed_with_the_keyboard_and_saved() {
+    let mut ui = Workspace::with_config("settings", config());
+    assert_eq!(ui.bridge().get_model(), "google/gemma-3-27b-it");
+    ui.tab(NAV + 2);
+    ui.command("a");
+    ui.press("m");
+    assert_eq!(ui.bridge().get_model(), "m");
+    ui.bridge().invoke_save_settings();
+    let updates = ui.saving(Form::Settings);
+    assert_eq!(updates, serde_json::json!({ "model": "m" }));
+    assert_eq!(ui.bridge().get_settings_saved().text, "", "not yet");
+    ui.answered(Form::Settings, None);
+    let result = ui.bridge().get_settings_saved();
+    assert_eq!(result.text, "Saved. Restart Quill to use the new model.");
+    assert!(!result.failed && !ui.bridge().get_toast().visible);
+
+    // The field follows what is set after the user typed in it.
+    ui.choose_provider("openai");
+    ui.press("n");
+    assert_eq!(
+        ui.bridge().get_model(),
+        "n",
+        "nothing of the old text is left"
+    );
+    ui.choose_provider("openrouter");
+    assert_eq!(ui.bridge().get_model(), "m");
+}
+
+#[test]
+fn a_failed_save_says_why_and_can_be_repeated() {
+    let mut ui = Workspace::with_config("settings", config());
+    ui.bridge().set_model("m".into());
+    ui.bridge().invoke_save_settings();
+    ui.saving(Form::Settings);
+    ui.answered(Form::Settings, Some("disk full"));
+    let result = ui.bridge().get_settings_saved();
+    assert!(result.failed);
+    assert_eq!(result.text, "Not saved: disk full");
+    assert_eq!(
+        ui.bridge().get_model(),
+        "m",
+        "what was typed is still there"
+    );
+    ui.bridge().invoke_save_settings();
+    assert_eq!(
+        ui.saving(Form::Settings),
+        serde_json::json!({ "model": "m" })
+    );
+}
+
+#[test]
+fn problems_are_shown_next_to_their_fields_and_nothing_is_saved() {
+    let mut ui = Workspace::with_config("settings", config());
+    let fine = ui.look();
+    ui.bridge().set_shortcut("A".into());
+    ui.bridge().set_model("".into());
+    ui.bridge().invoke_save_settings();
+    assert!(ui.sent().is_empty());
+    let problems = ui.bridge().get_problems();
+    assert_eq!(problems.model, "Enter the name of a model.");
+    assert_ne!(problems.shortcut, "");
+    assert_eq!((&*problems.server, &*problems.api_key), ("", ""));
+    assert!(ui.bridge().get_settings_saved().failed);
+    assert!(ui.look() != fine);
+    // Typing takes the mark away.
+    ui.tab(NAV + 2);
+    ui.press("m");
+    assert_eq!(ui.bridge().get_problems().model, "");
+    assert_ne!(ui.bridge().get_problems().shortcut, "");
+    assert_eq!(ui.bridge().get_settings_saved().text, "");
+}
+
+#[test]
+fn the_key_is_hidden_where_it_is_not_needed_and_never_shown() {
+    let mut ui = Workspace::with_config("settings", config());
+    assert!(ui.bridge().get_needs_key() && ui.bridge().get_has_key());
+    assert_eq!(ui.bridge().get_api_key(), "", "the window does not get it");
+    for (provider, needs_key, needs_server) in [
+        ("openai", true, false),
+        ("ollama", false, true),
+        ("claude-cli", false, false),
+        ("generic", true, true),
+    ] {
+        ui.choose_provider(provider);
+        let b = ui.bridge();
+        assert_eq!(b.get_needs_key(), needs_key, "{provider}");
+        assert_eq!(b.get_needs_server(), needs_server, "{provider}");
+    }
+
+    // What is typed is masked: other letters look the same.
+    ui.choose_provider("openai");
+    let look_of = |key: &str| {
+        ui.bridge().set_api_key(key.into());
+        ui.look()
+    };
+    assert!(look_of("aaaa") == look_of("WXYZ"));
+    assert!(look_of("aaaa") != look_of("aa"));
+    // It cannot be copied out of the field either.
+    ui.tab(NAV + 3);
+    ui.command("a");
+    ui.command("c");
+    assert_eq!(clipboard(), "");
+
+    ui.bridge().set_model("gpt".into());
+    ui.bridge().invoke_save_settings();
+    let updates = ui.saving(Form::Settings);
+    assert_eq!(updates["api_key"], "aa");
+    assert_eq!(updates["provider"], "openai");
+    ui.answered(Form::Settings, None);
+    assert_eq!(ui.bridge().get_api_key(), "", "forgotten once it is saved");
+    assert!(ui.bridge().get_has_key());
+}
+
+/// Everything on these tabs is within the window, or can be scrolled to.
+#[test]
+fn a_form_scrolls_to_the_field_that_has_the_keyboard() {
+    let ui = Workspace::with_config("settings", config());
+    ui.choose_provider("generic");
+    let top = ui.look_at(720, 480);
+    ui.tab(NAV + 6); // the first translation
+    let bottom = ui.look_at(720, 480);
+    let changed = |a: &[u8], b: &[u8]| {
+        // The heading stays, the form below it moves.
+        let form = 60 * 720 * 3..200 * 720 * 3;
+        a[form.clone()] != b[form]
+    };
+    assert!(changed(&top, &bottom));
+}
+
+/// How long the window is busy or waits with 10,000 entries. The work of the
+/// engine is included, the pause before a search is not.
+#[test]
+#[ignore = "a measurement, not a check"]
+fn measure_history() {
+    use crate::core::history::{get_by_id, search, test_store};
+    let db = test_store::open();
+    db.fill(10_000);
+    let ui = Workspace::on("history");
+    let ms = |since: std::time::Instant| since.elapsed().as_secs_f64() * 1000.0;
+    for query in ["", "r", "r9", "r9999", "friday", "nowhere", "ÉTÉ"] {
+        let mut times: Vec<[f64; 3]> = (0..11)
+            .map(|_| {
+                ui.found(Vec::new(), false, false);
+                let start = std::time::Instant::now();
+                let page = search(query, None, 100, &|| true).unwrap();
+                let found = ms(start);
+                let first = page.rows.first().map(|r| r.id);
+                ui.apply(UiEvent::HistoryPage {
+                    rows: page.rows,
+                    more: page.next.is_some(),
+                    append: false,
+                });
+                if let Some(id) = first {
+                    let entry = Ok(Box::new(get_by_id(id).unwrap().unwrap()));
+                    ui.apply(UiEvent::HistoryEntryOpened { id, entry });
+                }
+                let shown = ms(start);
+                ui.look();
+                [found, shown, ms(start)]
+            })
+            .collect();
+        times.sort_by(|a, b| a[2].total_cmp(&b[2]));
+        let [found, shown, drawn] = times[5];
+        println!(
+            "{query:?}: found {found:.1} ms, in the window {shown:.1} ms, drawn {drawn:.1} ms"
+        );
+    }
 }
 
 /// Writes a picture of every tab to the directory in QUILL_PICTURES, drawn by
@@ -839,5 +1052,22 @@ fn pictures() {
             message: "Exported to /Users/dana/Documents/quill-history.md".into(),
         });
         save(&ui, "history-toast");
+
+        let ui = Workspace::with_config("settings", config());
+        save(&ui, "settings");
+        ui.bridge().set_model("日本語モデル".into());
+        ui.bridge().set_shortcut("Ctrl+Alt+Q".into());
+        ui.bridge().invoke_save_settings();
+        ui.answered(Form::Settings, None);
+        save(&ui, "settings-saved");
+        ui.choose_provider("generic");
+        ui.bridge().set_server("localhost".into());
+        ui.bridge().set_shortcut("A".into());
+        ui.bridge().invoke_save_settings();
+        settle();
+        save(&ui, "settings-problems");
+        ui.choose_provider("ollama");
+        ui.tab(NAV + 6);
+        save(&ui, "settings-ollama");
     }
 }

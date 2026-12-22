@@ -40,11 +40,6 @@ pub fn seed_bridge(
     chains: &std::collections::HashMap<String, crate::core::modes::ChainConfig>,
 ) -> SharedCard {
     let seed_one = |bridge: &AppBridge<'_>| {
-        bridge.set_settings_provider(config.provider.clone().into());
-        bridge.set_settings_api_key(config.api_key.clone().unwrap_or_default().into());
-        bridge.set_settings_model(config.model.clone().into());
-        bridge.set_settings_hotkey(config.hotkey.clone().unwrap_or_default().into());
-
         bridge.set_persona_enabled(config.persona.enabled);
         bridge.set_persona_tone(config.persona.tone.clone().into());
         bridge.set_persona_style(config.persona.style.clone().into());
@@ -359,6 +354,7 @@ pub(super) fn apply_event_on_ui_thread(
         | UiEvent::ChainProgress { .. }
         | UiEvent::ComparisonResult { .. }
         | UiEvent::LanguageChanged { .. }
+        | UiEvent::ConfigSaved { .. }
         | UiEvent::HistoryPage { .. }
         | UiEvent::HistoryFailed { .. }
         | UiEvent::HistoryEntryOpened { .. }
@@ -383,21 +379,12 @@ pub fn install_command_forwarder(
     tx: mpsc::UnboundedSender<UiCommand>,
     config: &crate::core::config::Config,
 ) {
-    // Snapshot the hotkey values at startup so the Save Settings handler
-    // can detect whether the user actually changed them. Previously the
-    // restart toast fired on EVERY save (including no-op saves from
-    // unrelated fields), training users to ignore it.
-    let original_hotkey = config.hotkey.clone().unwrap_or_default();
-    workspace::install(workspace, Arc::clone(&card), tx.clone());
-    install_on_workspace(workspace, tx.clone(), original_hotkey);
+    workspace::install(workspace, Arc::clone(&card), tx.clone(), config);
+    install_on_workspace(workspace, tx.clone());
     install_on_overlay(overlay, card, state, tx);
 }
 
-fn install_on_workspace(
-    window: &WorkspaceWindow,
-    tx: mpsc::UnboundedSender<UiCommand>,
-    original_hotkey: String,
-) {
+fn install_on_workspace(window: &WorkspaceWindow, tx: mpsc::UnboundedSender<UiCommand>) {
     let bridge = window.global::<AppBridge>();
 
     let tx_rte = tx.clone();
@@ -412,50 +399,6 @@ fn install_on_workspace(
         let _ = tx_gl.send(UiCommand::GenerateLesson {
             period: period.to_string(),
         });
-    });
-
-    let window_weak_ss = window.as_weak();
-    let tx_ss = tx.clone();
-    let tx_err = tx.clone();
-    bridge.on_save_settings(move || {
-        let Some(w) = window_weak_ss.upgrade() else {
-            return;
-        };
-        let b = w.global::<AppBridge>();
-        let hotkey = b.get_settings_hotkey().to_string();
-
-        // Validate hotkey specs BEFORE persisting — an unparseable spec
-        // would be saved, then on next boot `HotkeyService::register`
-        // would fail and the hotkey would silently not work. Empty is
-        // allowed — it means "disable this binding".
-        if let Err(e) = validate_hotkey_opt(&hotkey) {
-            let msg = format!("Invalid hotkey: {e}");
-            tracing::warn!("{msg}");
-            // Surface to the UI via the dedicated `EmitError` command
-            // so the user sees an error toast (not just a log line).
-            let _ = tx_err.send(UiCommand::EmitError { message: msg });
-            return;
-        }
-
-        let updates = serde_json::json!({
-            "provider":       b.get_settings_provider().as_str(),
-            "api_key":        b.get_settings_api_key().as_str(),
-            "model":          b.get_settings_model().as_str(),
-            "hotkey":         hotkey.clone(),
-        });
-        let _ = tx_ss.send(UiCommand::SaveConfig { updates });
-
-        // R2-32 / R3-6: hotkey changes don't take effect at runtime — the
-        // HotkeyService was built at startup and there's no live re-
-        // registration path. Nudge the user ONLY when the saved hotkey
-        // actually differs from what the current process booted with.
-        // Firing on every save (even no-op saves from unrelated fields)
-        // trained users to ignore the toast.
-        if hotkey != original_hotkey {
-            let _ = tx_ss.send(UiCommand::EmitInfo {
-                message: "Restart Quill for hotkey change to take effect".into(),
-            });
-        }
     });
 
     // ── Voice / Persona save handler ────────────────────────────────────
@@ -479,24 +422,11 @@ fn install_on_workspace(
                 "avoid":   b.get_persona_avoid().as_str(),
             }
         });
-        let _ = tx_vs.send(UiCommand::SaveConfig { updates });
-        let _ = tx_vs.send(UiCommand::EmitInfo {
-            message: "Voice saved — restart Quill to apply".into(),
+        let _ = tx_vs.send(UiCommand::SaveConfig {
+            form: crate::state::Form::Voice,
+            updates,
         });
     });
-}
-
-/// Validate an optional hotkey spec. An empty string is "unset" (disables
-/// the binding) — accepted. Anything else must round-trip through
-/// `parse_hotkey_spec` so the user isn't left with a silently-broken
-/// hotkey on next boot.
-fn validate_hotkey_opt(spec: &str) -> Result<(), String> {
-    if spec.trim().is_empty() {
-        return Ok(());
-    }
-    crate::platform::hotkey::parse_hotkey_spec(spec)
-        .map(|_| ())
-        .map_err(|e| e.to_string())
 }
 
 fn install_on_overlay(

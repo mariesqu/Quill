@@ -6,7 +6,7 @@
 //! the window it was started in, so neither the card nor these tabs ever show
 //! the answer of the other.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
@@ -15,12 +15,13 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::core::config::Config;
 use crate::core::modes::{modes_list, ModeConfig};
 use crate::engine::HISTORY_PAGE;
-use crate::state::{Source, ToastKind, UiCommand, UiEvent};
+use crate::state::{Form, Source, ToastKind, UiCommand, UiEvent};
 use crate::ui::bridge::{toast_kind, SharedCard};
 use crate::ui::card::{self, Card};
+use crate::ui::settings::{self, Settings, Values};
 use crate::ui::{
-    AppBridge, CardPhase, Choice, Compared, HistoryEntry, HistoryRow, Toast, WorkspaceBridge,
-    WorkspaceWindow,
+    AppBridge, CardPhase, Choice, Compared, HistoryEntry, HistoryRow, Problems, SaveResult, Toast,
+    WorkspaceBridge, WorkspaceWindow,
 };
 
 /// The languages of the pickers.
@@ -170,6 +171,17 @@ pub(super) fn apply(window: &WorkspaceWindow, card: &Card, event: &UiEvent) {
             b.set_write_status(format!("{}…", card::activity(mode)).into());
             b.set_write_error("".into());
             b.set_write_result("".into());
+        }
+        UiEvent::ConfigSaved { form, error } => {
+            let error = card::shorten(error.as_deref().unwrap_or_default());
+            match form {
+                Form::Settings => b.invoke_settings_answered(error.into()),
+                Form::Voice if error.is_empty() => {
+                    let message = "Voice saved. Restart Quill to use it.";
+                    toast(window, ToastKind::Success, message);
+                }
+                Form::Voice => toast(window, ToastKind::Error, &format!("Not saved: {error}")),
+            }
         }
         UiEvent::ShowOverlay { text, .. } => {
             end_run(&b, CardPhase::Ready, "Stopped", "");
@@ -354,9 +366,88 @@ fn export(what: &str, entry: i32) -> Option<UiCommand> {
     })
 }
 
+// ── Settings ──────────────────────────────────────────────────────────────────
+
+fn saved(text: &str) -> SaveResult {
+    SaveResult {
+        text: text.into(),
+        failed: false,
+    }
+}
+
+fn not_saved(why: &str) -> SaveResult {
+    SaveResult {
+        text: format!("Not saved: {why}").into(),
+        failed: true,
+    }
+}
+
+/// Show what is saved.
+fn show_settings(b: &WorkspaceBridge<'_>, settings: &Settings) {
+    let values = settings.values();
+    let providers: Vec<_> = settings::PROVIDERS
+        .iter()
+        .map(|(id, name)| choice(id, name))
+        .collect();
+    let providers = ModelRc::new(VecModel::from(providers));
+    let row = row_of(&providers, &values.provider).unwrap_or(0);
+    b.set_providers(providers);
+    choose_provider(b, settings, row);
+    b.set_shortcut(values.shortcut.into());
+    let [a, second] = &values.translate;
+    let (list, row) = languages(None, a);
+    b.set_translations_a(list);
+    b.set_translate_a_row(row);
+    let (list, row) = languages(None, second);
+    b.set_translations_b(list);
+    b.set_translate_b_row(row);
+}
+
+fn choose_provider(b: &WorkspaceBridge<'_>, settings: &Settings, row: i32) {
+    let provider = id_at(&b.get_providers(), row);
+    b.set_provider_row(row);
+    b.set_needs_key(settings::needs_key(&provider));
+    b.set_needs_server(settings::needs_server(&provider));
+    b.set_has_key(settings.has_key_for(&provider));
+    b.set_model_example(settings::model_example(&provider).into());
+    b.set_model(settings.model_of(&provider).into());
+    b.set_server(settings.server_of(&provider).into());
+    b.set_api_key("".into());
+    show_problems(b, &settings::Problems::default());
+}
+
+fn show_problems(b: &WorkspaceBridge<'_>, problems: &settings::Problems) {
+    b.set_problems(Problems {
+        model: problems.model.as_str().into(),
+        server: problems.server.as_str().into(),
+        api_key: problems.api_key.as_str().into(),
+        shortcut: problems.shortcut.as_str().into(),
+    });
+}
+
+/// What is in the form.
+fn values(b: &WorkspaceBridge<'_>) -> Values {
+    Values {
+        provider: id_at(&b.get_providers(), b.get_provider_row()).into(),
+        model: b.get_model().into(),
+        server: b.get_server().into(),
+        shortcut: b.get_shortcut().into(),
+        translate: [
+            id_at(&b.get_translations_a(), b.get_translate_a_row()).into(),
+            id_at(&b.get_translations_b(), b.get_translate_b_row()).into(),
+        ],
+        api_key: b.get_api_key().into(),
+    }
+}
+
 // ── Commands ──────────────────────────────────────────────────────────────────
 
-pub(super) fn install(window: &WorkspaceWindow, card: SharedCard, tx: UnboundedSender<UiCommand>) {
+pub(super) fn install(
+    window: &WorkspaceWindow,
+    card: SharedCard,
+    tx: UnboundedSender<UiCommand>,
+    config: &Config,
+) {
     let bridge = window.global::<WorkspaceBridge>();
 
     /// Register a callback that gets the bridge and may return a command.
@@ -440,6 +531,45 @@ pub(super) fn install(window: &WorkspaceWindow, card: SharedCard, tx: UnboundedS
         Some(UiCommand::RequestTutorExplain { entry_id })
     });
     on!(on_stop, |_b| Some(UiCommand::CancelStream));
+
+    // ── Settings ──
+    let settings = Rc::new(RefCell::new(Settings::new(config)));
+    show_settings(&bridge, &settings.borrow());
+    let form = settings.clone();
+    on!(on_choose_provider, |b, row| {
+        choose_provider(&b, &form.borrow(), row);
+        None
+    });
+    let sent = Rc::new(RefCell::new(Values::default()));
+    let (form, to_send) = (settings.clone(), sent.clone());
+    on!(on_save_settings, |b| {
+        let values = values(&b);
+        let problems = form.borrow().check(&values);
+        show_problems(&b, &problems);
+        let updates = form.borrow().updates(&values);
+        *to_send.borrow_mut() = values;
+        if problems != settings::Problems::default() {
+            b.set_settings_saved(not_saved("check the marked fields."));
+            return;
+        }
+        if updates.is_none() {
+            b.invoke_settings_answered("".into());
+        }
+        updates.map(|updates| UiCommand::SaveConfig {
+            form: Form::Settings,
+            updates,
+        })
+    });
+    on!(on_settings_answered, |b, error| {
+        if error.is_empty() {
+            let text = settings.borrow_mut().was_saved(&sent.borrow());
+            show_settings(&b, &settings.borrow());
+            b.set_settings_saved(saved(&text));
+        } else {
+            b.set_settings_saved(not_saved(&error));
+        }
+        None
+    });
     on!(on_close, |_b| Some(UiCommand::DismissWorkspace));
     on!(on_copied, |_b| {
         // The clipboard monitor must not offer Quill's own text.
