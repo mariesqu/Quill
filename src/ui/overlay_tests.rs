@@ -15,16 +15,16 @@ use crate::core::config::Config;
 use crate::core::modes::load_modes;
 use crate::state::{AppState, Suggestion, ToastKind, UiCommand, UiEvent};
 
-struct Ui {
-    overlay: OverlayWindow,
-    workspace: WorkspaceWindow,
+pub(super) struct Ui {
+    pub(super) overlay: OverlayWindow,
+    pub(super) workspace: WorkspaceWindow,
     card: SharedCard,
     state: Arc<Mutex<AppState>>,
     commands: mpsc::UnboundedReceiver<UiCommand>,
 }
 
 impl Ui {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         init();
         let workspace = WorkspaceWindow::new().unwrap();
         let overlay = super::overlay_window::build().unwrap();
@@ -63,12 +63,12 @@ impl Ui {
         ui
     }
 
-    fn apply(&self, event: UiEvent) {
+    pub(super) fn apply(&self, event: UiEvent) {
         bridge::apply_event_on_ui_thread(&self.workspace, &self.overlay, &self.card, event);
         settle();
     }
 
-    fn capture(&self, text: &str) {
+    pub(super) fn capture(&self, text: &str) {
         self.apply(UiEvent::ShowOverlay {
             text: text.into(),
             context: Default::default(),
@@ -79,7 +79,7 @@ impl Ui {
         });
     }
 
-    fn start(&self) {
+    pub(super) fn start(&self) {
         self.apply(UiEvent::StreamStart {
             mode: "rewrite".into(),
             language: "auto".into(),
@@ -87,28 +87,20 @@ impl Ui {
         });
     }
 
-    /// What the event pump does with streamed text.
-    fn stream(&self, text: &str) {
-        self.overlay
-            .global::<AppBridge>()
-            .set_stream_buffer(text.into());
-        settle();
-    }
-
     /// The answer arrives, and the user has had time to see it.
-    fn done(&self, text: &str) {
+    pub(super) fn done(&self, text: &str) {
         self.done_just_now(text);
         wait(Duration::from_millis(400));
     }
 
-    fn done_just_now(&self, text: &str) {
+    pub(super) fn done_just_now(&self, text: &str) {
         self.apply(UiEvent::StreamDone {
             full_text: text.into(),
             entry_id: None,
         });
     }
 
-    fn fail_just_now(&self) {
+    pub(super) fn fail_just_now(&self) {
         self.apply(UiEvent::StreamError {
             message: "lost".into(),
         });
@@ -129,8 +121,18 @@ impl Ui {
         press_command(&self.overlay, key);
     }
 
+    pub(super) fn next_command(&mut self) -> UiCommand {
+        self.commands.try_recv().expect("a command was sent")
+    }
+
+    /// What the event pump does with streamed text.
+    pub(super) fn stream_text(&self, text: &str) {
+        bridge::show_stream_text(&self.workspace, &self.overlay, text.into());
+        settle();
+    }
+
     /// The commands sent since the last call, as text.
-    fn sent(&mut self) -> Vec<String> {
+    pub(super) fn sent(&mut self) -> Vec<String> {
         let mut out = Vec::new();
         while let Ok(command) = self.commands.try_recv() {
             out.push(match command {
@@ -181,14 +183,17 @@ fn the_first_capture_after_the_start_survives_the_first_picture() {
         suggestion: None,
         anchor_rect: None,
     });
-    let first = picture(460, 212).as_bytes().to_vec();
+    let first = picture(&ui.overlay, 460, 212).as_bytes().to_vec();
     assert_eq!(ui.shown(), "captured");
     assert_eq!(
         ui.overlay.global::<AppBridge>().get_selected_text(),
         "captured"
     );
     ui.capture("captured");
-    assert!(picture(460, 212).as_bytes() == first, "it was not drawn");
+    assert!(
+        picture(&ui.overlay, 460, 212).as_bytes() == first,
+        "it was not drawn"
+    );
     ui.press(Key::Return);
     assert_eq!(ui.sent(), ["rewrite auto"]);
     assert_eq!(ui.state.lock().unwrap().selected_text, "captured");
@@ -211,7 +216,7 @@ fn the_result_takes_the_place_of_the_text() {
     assert_eq!(ui.shown(), "the original");
     ui.start();
     assert_eq!(ui.shown(), "");
-    ui.stream("The re");
+    ui.stream_text("The re");
     assert_eq!(ui.shown(), "The re");
     ui.done("The result");
     assert_eq!(ui.shown(), "The result");
@@ -583,7 +588,7 @@ fn the_window_is_resized_at_most_four_times_for_the_longest_answer() {
     ui.start();
     let mut heights = vec![ui.overlay.get_card_height()];
     for n in 1..200 {
-        ui.stream(&lines(n));
+        ui.stream_text(&lines(n));
         heights.push(ui.overlay.get_card_height());
     }
     ui.done(&lines(200));
@@ -598,18 +603,18 @@ fn the_card_follows_the_text_until_the_user_scrolls_up() {
     let ui = Ui::with_capture("text");
     let at_end = || (ui.overlay.get_scroll_range() - ui.overlay.get_scroll_position()).abs() < 1.0;
     ui.start();
-    ui.stream(&lines(50));
+    ui.stream_text(&lines(50));
     assert!(ui.overlay.get_scroll_range() > 0.0);
     assert!(at_end());
 
     scroll(&ui.overlay, 200.0, 200.0, 100.0);
     assert!(!at_end());
     let position = ui.overlay.get_scroll_position();
-    ui.stream(&lines(80));
+    ui.stream_text(&lines(80));
     assert_eq!(ui.overlay.get_scroll_position(), position);
 
     scroll(&ui.overlay, 200.0, 200.0, -10_000.0);
-    ui.stream(&lines(90));
+    ui.stream_text(&lines(90));
     assert!(at_end(), "following again");
 
     ui.press(Key::PageUp);
@@ -634,7 +639,7 @@ fn characters_of_other_scripts_are_drawn() {
     let ui = Ui::new();
     let picture_of = |text: &str| {
         ui.capture(text);
-        picture(460, 212).as_bytes().to_vec()
+        picture(&ui.overlay, 460, 212).as_bytes().to_vec()
     };
     for (script, a, b) in [
         ("kana", "あ", "の"),
@@ -733,20 +738,9 @@ fn pictures() {
         let save = |name: &str| {
             settle();
             let height = ui.overlay.get_window_height().round() as u32;
-            let image = picture(460, height);
+            let image = picture(&ui.overlay, 460, height);
             let name = format!("{name}-{}.png", if dark { "dark" } else { "light" });
-            let file = std::fs::File::create(dir.join(name)).unwrap();
-            let mut png = png::Encoder::new(file, 460, height);
-            png.set_color(png::ColorType::Rgb);
-            let bytes: Vec<u8> = image
-                .as_slice()
-                .iter()
-                .flat_map(|p| [p.r, p.g, p.b])
-                .collect();
-            png.write_header()
-                .unwrap()
-                .write_image_data(&bytes)
-                .unwrap();
+            save_picture(&image, &dir.join(name));
         };
         ui.apply(UiEvent::ShowOverlay {
             text: source.into(),
@@ -763,7 +757,7 @@ fn pictures() {
         });
         save("permission");
         ui.start();
-        ui.stream(&result[..102]);
+        ui.stream_text(&result[..102]);
         save("streaming");
         ui.done(result);
         save("finished");

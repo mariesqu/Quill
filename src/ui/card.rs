@@ -245,6 +245,13 @@ impl Card {
         Some(action.command(&self.language, Source::Card))
     }
 
+    /// The command that runs the action with `key` on a text of the workspace.
+    /// The card itself does not change.
+    pub fn command_for(&self, key: &str, text: String) -> Option<UiCommand> {
+        let action = self.actions.iter().find(|a| a.key == key)?;
+        Some(action.command(&self.language, Source::Workspace { text }))
+    }
+
     /// Whether to send a Replace now. True once per result.
     pub fn start_replace(&mut self) -> bool {
         self.phase == Phase::Finished && !std::mem::replace(&mut self.replacing, true)

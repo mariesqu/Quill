@@ -1,148 +1,119 @@
-// ── Workspace Window ────────────────────────────────────────────────────────
-// A standard taskbar window (frame + resizable + NOT always-on-top) that
-// hosts the five tabs: Write, History, Tutor, Compare, Settings. This is
-// the "deep work" surface — where the user pins results, browses history,
-// tunes settings, and reviews past lessons. Unlike the floating
-// card, this window behaves like a real application window: it lives in the taskbar, can be minimized, resized, and closed.
+// The workspace: a normal window with a side list, for everything that needs
+// more room than the card. Design: design/cleaner-quill/01-quiet-card.html.
 //
-// Closing the window HIDES it (close-to-tray). The tray menu's "Open
-// Workspace" item re-shows it. The app only truly quits from the tray
-// "Quit Quill" item.
-//
-// Like every Slint window in Quill, this window has its OWN per-window
-// AppBridge global instance. bridge.rs registers callbacks on it and
-// mirrors state writes into it.
+// Closing it only hides it; Quill quits from the menu of its tray icon.
 
-import { Theme }     from "./theme.slint";
-import { AppBridge } from "./app_bridge.slint";
-import { Plume }     from "./components/plume.slint";
-import { Toast }     from "./components/toast.slint";
-import { WriteTab }    from "./tabs/write.slint";
-import { HistoryTab }  from "./tabs/history.slint";
-import { TutorTab }    from "./tabs/tutor.slint";
-import { CompareTab }  from "./tabs/compare.slint";
-import { VoiceTab }    from "./tabs/voice.slint";
+import { Theme } from "./theme.slint";
+import { AppBridge, ToastKind } from "./app_bridge.slint";
+import { WorkspaceBridge } from "./workspace_bridge.slint";
+import { Keyboard, NavItem } from "./components/workspace_controls.slint";
+import { ToastMessage } from "./components/toast.slint";
+import { WriteTab } from "./tabs/write.slint";
+import { HistoryTab } from "./tabs/history.slint";
+import { TutorTab } from "./tabs/tutor.slint";
+import { CompareTab } from "./tabs/compare.slint";
+import { VoiceTab } from "./tabs/voice.slint";
 import { SettingsTab } from "./tabs/settings.slint";
 
-component TabButton inherits Rectangle {
-    in property <string> label;
-    in property <string> tab-id;
-    height: 36px;
-    min-width: 104px;
-    border-radius: Theme.radius-control;
-    background: AppBridge.current-tab == tab-id ? Theme.amber : transparent;
-    border-width: Theme.hairline;
-    border-color: AppBridge.current-tab == tab-id
-        ? Theme.mark
-        : (touch.has-hover ? Theme.edge : Theme.line);
-    animate background, border-color { duration: 120ms; }
-    Text {
-        text: label;
-        color: AppBridge.current-tab == tab-id
-            ? Theme.on-amber
-            : (touch.has-hover ? Theme.text : Theme.text-secondary);
-        horizontal-alignment: center;
-        vertical-alignment: center;
-        font-family: Theme.font;
-        font-size: Theme.size-hint;
-        letter-spacing: 1.5px;
-        font-weight: AppBridge.current-tab == tab-id ? 600 : 400;
-    }
-    touch := TouchArea {
-        clicked => { AppBridge.switch-tab(tab-id); }
-    }
-}
-
 export component WorkspaceWindow inherits Window {
-    title: "Quill — Workspace";
+    title: "Quill";
     icon: @image-url("../../../resources/icons/plume.svg");
     background: Theme.window;
     default-font-family: Theme.font;
-    default-font-size: Theme.size-reading;
-    // Real app window: has native chrome (title bar + taskbar), NOT always-
-    // on-top, resizable via the standard window frame handles.
-    always-on-top: false;
-    no-frame: false;
+    default-font-size: Theme.size-name;
 
-    // Preferred initial size — winit honors this on first show.
-    preferred-width:  960px;
+    preferred-width: 960px;
     preferred-height: 640px;
-    min-width:  720px;
+    min-width: 720px;
     min-height: 480px;
 
-    // Close on Escape (hides to tray — real close is only via the tray's Quit).
-    forward-focus: workspace-focus;
-    workspace-focus := FocusScope {
-        key-pressed(event) => {
+    // Problems stay until they are closed or replaced. The others go away by
+    // themselves, each after its full time.
+    property <int> note: WorkspaceBridge.toast.id;
+    changed note => {
+        if (fade.running) {
+            fade.restart();
+        }
+    }
+    fade := Timer {
+        interval: 6s;
+        running: WorkspaceBridge.toast.visible
+            && (WorkspaceBridge.toast.kind == ToastKind.info || WorkspaceBridge.toast.kind == ToastKind.success);
+        triggered => { WorkspaceBridge.dismiss-toast(); }
+    }
+
+    forward-focus: scope;
+    scope := FocusScope {
+        focus-on-tab-navigation: false;
+        capture-key-pressed(event) => {
             if (event.text == Key.Escape) {
-                AppBridge.dismiss();
+                WorkspaceBridge.close();
                 return accept;
+            }
+            if (event.text == Key.Tab || event.text == Key.Backtab) {
+                Keyboard.tabs += 1;
+            }
+            if (event.text == Key.Return && event.modifiers.control) {
+                if (!event.repeat) {
+                    Keyboard.runs += 1;
+                }
+                return accept;
+            }
+            if (event.text == "c" && event.modifiers.control) {
+                WorkspaceBridge.copied();
             }
             return reject;
         }
-    }
 
-    Rectangle {
-        background: Theme.window;
-
-        VerticalLayout {
-            padding: Theme.sp-5;
-            spacing: Theme.sp-4;
-
-            // ── Eyebrow + title row ──────────────────────────────────────
-            HorizontalLayout {
-                spacing: Theme.sp-3;
-                alignment: space-between;
-                HorizontalLayout {
-                    spacing: Theme.sp-2;
-                    alignment: start;
-                    Plume { width: 24px; height: 24px; }
-                    VerticalLayout {
-                        spacing: 2px;
-                        Text {
-                            text: "QUILL — WORKSPACE";
-                            color: Theme.mark;
-                            font-family: Theme.font;
-                            font-size: Theme.size-name;
-                            font-weight: Theme.semibold;
-                            letter-spacing: 3px;
-                            vertical-alignment: center;
-                        }
-                        Text {
-                            text: "DEEP WORK · HISTORY · TUNING";
-                            color: Theme.text-secondary;
-                            font-family: Theme.font;
-                            font-size: Theme.size-hint;
-                            letter-spacing: 2px;
-                        }
+        HorizontalLayout {
+            VerticalLayout {
+                width: 150px;
+                padding: 10px;
+                padding-top: 14px;
+                padding-bottom: 14px;
+                spacing: 2px;
+                accessible-role: tab-list;
+                NavItem { label: "Write"; tab: "write"; }
+                NavItem { label: "History"; tab: "history"; }
+                NavItem { label: "Tutor"; tab: "tutor"; }
+                NavItem { label: "Compare"; tab: "compare"; }
+                NavItem { label: "Voice"; tab: "voice"; }
+                Rectangle { vertical-stretch: 1; }
+                NavItem { label: "Settings"; tab: "settings"; }
+            }
+            Rectangle {
+                width: Theme.hairline;
+                background: Theme.line;
+            }
+            VerticalLayout {
+                Rectangle {
+                    vertical-stretch: 1;
+                    horizontal-stretch: 1;
+                    if AppBridge.current-tab == "write": WriteTab { }
+                    if AppBridge.current-tab == "history": VerticalLayout {
+                        padding: 24px;
+                        HistoryTab { }
+                    }
+                    if AppBridge.current-tab == "tutor": VerticalLayout {
+                        padding: 24px;
+                        TutorTab { }
+                    }
+                    if AppBridge.current-tab == "compare": CompareTab { }
+                    if AppBridge.current-tab == "voice": VerticalLayout {
+                        padding: 24px;
+                        VoiceTab { }
+                    }
+                    if AppBridge.current-tab == "settings": VerticalLayout {
+                        padding: 24px;
+                        SettingsTab { }
                     }
                 }
+                if WorkspaceBridge.toast.visible: VerticalLayout {
+                    padding: 12px;
+                    padding-top: 0px;
+                    ToastMessage { }
+                }
             }
-
-            // ── Tab bar ─────────────────────────────────────────────────
-            HorizontalLayout {
-                spacing: Theme.sp-1;
-                alignment: start;
-                TabButton { label: "WRITE";    tab-id: "write"; }
-                TabButton { label: "HISTORY";  tab-id: "history"; }
-                TabButton { label: "TUTOR";    tab-id: "tutor"; }
-                TabButton { label: "COMPARE";  tab-id: "compare"; }
-                TabButton { label: "VOICE";    tab-id: "voice"; }
-                TabButton { label: "SETTINGS"; tab-id: "settings"; }
-            }
-
-            // ── Tab content ─────────────────────────────────────────────
-            Rectangle {
-                vertical-stretch: 1;
-                if AppBridge.current-tab == "write":    WriteTab {}
-                if AppBridge.current-tab == "history":  HistoryTab {}
-                if AppBridge.current-tab == "tutor":    TutorTab {}
-                if AppBridge.current-tab == "compare":  CompareTab {}
-                if AppBridge.current-tab == "voice":    VoiceTab {}
-                if AppBridge.current-tab == "settings": SettingsTab {}
-            }
-
-            Toast {}
         }
     }
 }

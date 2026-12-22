@@ -11,8 +11,8 @@ use slint::{ComponentHandle, LogicalPosition, PhysicalSize, PlatformError};
 use slint::{Rgb8Pixel, SharedPixelBuffer};
 
 thread_local! {
-    /// The window created last on this thread.
-    static WINDOW: RefCell<Option<Rc<MinimalSoftwareWindow>>> = const { RefCell::new(None) };
+    /// The windows created on this thread, in that order.
+    static WINDOWS: RefCell<Vec<Rc<MinimalSoftwareWindow>>> = const { RefCell::new(Vec::new()) };
     static CLIPBOARD: RefCell<String> = const { RefCell::new(String::new()) };
     static NOW: Cell<Duration> = const { Cell::new(Duration::ZERO) };
 }
@@ -22,7 +22,7 @@ struct Headless;
 impl Platform for Headless {
     fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
         let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
-        WINDOW.set(Some(window.clone()));
+        WINDOWS.with_borrow_mut(|all| all.push(window.clone()));
         Ok(window)
     }
 
@@ -116,9 +116,16 @@ pub fn drag(component: &impl ComponentHandle, from: (f32, f32), to: (f32, f32)) 
     settle();
 }
 
-/// Draw the window created last on this thread.
-pub fn picture(width: u32, height: u32) -> SharedPixelBuffer<Rgb8Pixel> {
-    let window = WINDOW.with_borrow(|w| w.clone().expect("a window was created"));
+/// Draw a window at this size with Slint's software renderer. The app uses
+/// Skia, which may draw some things differently.
+pub fn picture(
+    component: &impl ComponentHandle,
+    width: u32,
+    height: u32,
+) -> SharedPixelBuffer<Rgb8Pixel> {
+    let is_it = |w: &&Rc<MinimalSoftwareWindow>| std::ptr::eq(w.window(), component.window());
+    let window = WINDOWS.with_borrow(|all| all.iter().find(is_it).cloned());
+    let window = window.expect("the window was created on this thread");
     window.set_size(PhysicalSize::new(width, height));
     window.request_redraw();
     settle();
@@ -127,4 +134,18 @@ pub fn picture(width: u32, height: u32) -> SharedPixelBuffer<Rgb8Pixel> {
         renderer.render(buffer.make_mut_slice(), width as usize);
     });
     buffer
+}
+
+pub fn save_picture(image: &SharedPixelBuffer<Rgb8Pixel>, path: &std::path::Path) {
+    let file = std::fs::File::create(path).unwrap();
+    let mut png = png::Encoder::new(file, image.width(), image.height());
+    png.set_color(png::ColorType::Rgb);
+    let mut writer = png.write_header().unwrap();
+    writer.write_image_data(image.as_bytes()).unwrap();
+}
+
+/// Whether a timer or an animation is running in this thread's windows.
+pub fn is_busy() -> bool {
+    slint::platform::duration_until_next_timer_update().is_some()
+        || WINDOWS.with_borrow(|all| all.iter().any(|w| w.has_active_animations()))
 }

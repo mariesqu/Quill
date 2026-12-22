@@ -1,76 +1,81 @@
-import { Theme }     from "../theme.slint";
-import { AppBridge } from "../app_bridge.slint";
-import { LangRow }   from "../components/lang_row.slint";
-import { ModeRow }   from "../components/mode_row.slint";
-import { ChainRow }  from "../components/chain_row.slint";
+// A text of the user's own, or the last captured one, with room for long
+// answers. Unlike the card it never changes another app: its results are copied.
+
+import { Theme } from "../theme.slint";
+import { ToastKind } from "../app_bridge.slint";
+import { CardPhase } from "../card_bridge.slint";
+import { WorkspaceBridge } from "../workspace_bridge.slint";
+import { Message } from "../components/card_controls.slint";
+import { CopyButton, Heading, Hint, Keyboard, MenuButton, RunButton, SectionTitle, TextBox } from "../components/workspace_controls.slint";
 
 export component WriteTab inherits Rectangle {
-    VerticalLayout {
-        spacing: Theme.sp-3;
+    property <bool> has-text: WorkspaceBridge.describe(WorkspaceBridge.text) != "";
 
-        // Selected text
-        Rectangle {
-            min-height: 60px;
-            background: Theme.inset;
-            border-radius: Theme.radius-control;
-            border-width: Theme.hairline;
-            border-color: Theme.line;
-            Text {
-                text: AppBridge.selected-text == "" ? "Select text and press the hotkey to begin." : AppBridge.selected-text;
-                color: AppBridge.selected-text == "" ? Theme.text-secondary : Theme.text;
-                font-family: Theme.font;
-                font-size: Theme.size-control;
-                wrap: word-wrap;
-                x: 10px;
-                width: parent.width - 20px;
+    property <int> runs: Keyboard.runs;
+    changed runs => { run.press(); }
+
+    VerticalLayout {
+        padding: root.width < 640px ? 20px : 32px;
+        padding-top: 16px;
+        padding-bottom: 20px;
+        spacing: 10px;
+
+        Heading { text: "Write"; }
+        TextBox {
+            text <=> WorkspaceBridge.text;
+            label: "Your text";
+            placeholder: "Type or paste a text here.";
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            MenuButton {
+                description: "Action";
+                is-name: true;
+                choices: WorkspaceBridge.actions;
+                current: WorkspaceBridge.action-row;
+                chosen(row) => { WorkspaceBridge.choose-action(row); }
+            }
+            MenuButton {
+                description: "Language of the answer";
+                choices: WorkspaceBridge.languages;
+                current: WorkspaceBridge.language-row;
+                chosen(row) => { WorkspaceBridge.choose-language(row); }
+            }
+            Hint {
+                horizontal-stretch: 1;
+                text: WorkspaceBridge.write-status != "" ? WorkspaceBridge.write-status
+                    : WorkspaceBridge.describe(WorkspaceBridge.text);
+            }
+            run := RunButton {
+                phase: WorkspaceBridge.write-phase;
+                name: WorkspaceBridge.actions[WorkspaceBridge.action-row].label;
+                can-run: root.has-text;
+                run => { WorkspaceBridge.write(); }
             }
         }
-
-        LangRow {}
-        ModeRow {}
-        ChainRow {}
-
-        // Stream output
-        Rectangle {
-            background: Theme.inset;
-            border-radius: Theme.radius-control;
-            border-width: Theme.hairline;
-            border-color: Theme.line;
-            min-height: 120px;
-            VerticalLayout {
-                padding: Theme.sp-3;
-                spacing: Theme.sp-2;
-                Text {
-                    text: AppBridge.stream-buffer == "" ? "Output will appear here." : AppBridge.stream-buffer;
-                    color: AppBridge.stream-buffer == "" ? Theme.text-secondary : Theme.text;
-                    font-family: Theme.font;
-                    font-size: Theme.size-control;
-                    wrap: word-wrap;
-                }
-                if AppBridge.is-done: HorizontalLayout {
-                    spacing: Theme.sp-1;
-                    alignment: end;
-                    Rectangle {
-                        width: 80px;
-                        height: 26px;
-                        border-radius: Theme.radius-control;
-                        background: replace-touch.has-hover ? Theme.amber-hover : Theme.amber;
-                        Text {
-                            text: "REPLACE";
-                            color: Theme.on-amber;
-                            font-family: Theme.font;
-                            font-size: Theme.size-hint;
-                            font-weight: Theme.semibold;
-                            letter-spacing: 1.5px;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
-                        }
-                        replace-touch := TouchArea {
-                            clicked => { AppBridge.confirm-replace(); }
-                        }
-                    }
-                }
+        if WorkspaceBridge.write-error != "": Message {
+            kind: ToastKind.error;
+            title: WorkspaceBridge.write-error;
+            closable: false;
+        }
+        HorizontalLayout {
+            height: 34px;
+            SectionTitle {
+                text: "Result";
+                horizontal-stretch: 1;
             }
+            CopyButton {
+                name: "Copy result";
+                enabled: WorkspaceBridge.write-result != "" && WorkspaceBridge.write-phase != CardPhase.streaming;
+                copy => { result.copy-all(); }
+            }
+        }
+        result := TextBox {
+            text: WorkspaceBridge.write-result;
+            label: "Result";
+            read-only: true;
+            grows: true;
+            placeholder: WorkspaceBridge.write-phase == CardPhase.streaming ? "" : "The answer appears here.";
         }
     }
 }

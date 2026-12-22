@@ -1,0 +1,337 @@
+// Controls of the workspace, next to those in card_controls.slint.
+
+import { Theme } from "../theme.slint";
+import { AppBridge, Choice } from "../app_bridge.slint";
+import { CardPhase } from "../card_bridge.slint";
+import { WorkspaceBridge } from "../workspace_bridge.slint";
+import { ButtonKind, CardButton, FocusRing, ScrollBar } from "./card_controls.slint";
+import { ChoiceMenu } from "./action_menu.slint";
+
+export global Keyboard {
+    // Counts the presses of Tab.
+    in-out property <int> tabs;
+    // And those of Command and Enter, which the open tab acts on.
+    in-out property <int> runs;
+}
+
+// The name of a tab, above its contents.
+export component Heading inherits Text {
+    color: Theme.text;
+    font-size: Theme.size-heading;
+    font-weight: Theme.semibold;
+    vertical-stretch: 0;
+    overflow: elide;
+}
+
+export component SectionTitle inherits Text {
+    color: Theme.text;
+    font-size: Theme.size-control;
+    font-weight: Theme.semibold;
+    vertical-alignment: center;
+    vertical-stretch: 0;
+    overflow: elide;
+}
+
+// Text that explains, in the smallest size there is.
+export component Hint inherits Text {
+    color: Theme.text-secondary;
+    font-size: Theme.size-hint;
+    vertical-alignment: center;
+    vertical-stretch: 0;
+    overflow: elide;
+}
+
+// An entry of the side list.
+export component NavItem inherits Rectangle {
+    in property <string> label;
+    in property <string> tab;
+    property <bool> is-open: AppBridge.current-tab == root.tab;
+
+    height: 34px;
+
+    accessible-role: AccessibleRole.tab;
+    accessible-label: root.label;
+    accessible-item-selected: root.is-open;
+    accessible-action-default => { WorkspaceBridge.open-tab(root.tab); }
+
+    scope := FocusScope {
+        focus-on-click: false;
+        key-pressed(event) => {
+            if (event.text == Key.Return || event.text == Key.Space) {
+                WorkspaceBridge.open-tab(root.tab);
+                return accept;
+            }
+            return reject;
+        }
+    }
+    Rectangle {
+        border-radius: Theme.radius-control;
+        clip: true;
+        background: root.is-open ? Theme.selection : touch.has-hover ? Theme.inset : transparent;
+        if root.is-open: Rectangle {
+            x: 0;
+            width: 3px;
+            background: Theme.mark;
+        }
+        Text {
+            x: 10px;
+            text: root.label;
+            color: root.is-open ? Theme.text : Theme.text-secondary;
+            font-size: Theme.size-name;
+            font-weight: root.is-open ? Theme.semibold : 400;
+            vertical-alignment: center;
+            accessible-role: none;
+        }
+    }
+    touch := TouchArea {
+        clicked => { WorkspaceBridge.open-tab(root.tab); }
+    }
+    if scope.has-focus: FocusRing { offset: 1px; }
+}
+
+// Shows what is chosen, and a menu to change it.
+export component MenuButton inherits Rectangle {
+    in property <string> description;
+    in property <[Choice]> choices;
+    in property <int> current: -1;
+    in property <bool> is-name;
+    in property <bool> enabled: true;
+    out property <bool> is-open: popup.is-open;
+    callback chosen(row: int);
+
+    height: 34px;
+    min-width: min(72px, button.natural-width);
+    preferred-width: button.natural-width;
+    max-width: button.natural-width;
+    forward-focus: button;
+
+    button := CardButton {
+        width: root.width;
+        kind: ButtonKind.outline;
+        is-name: root.is-name;
+        enabled: root.enabled;
+        label: root.choices[root.current].label;
+        icon: @image-url("../icons/chevron-down.svg");
+        description: root.description + ": " + self.label;
+        expandable: true;
+        expanded: popup.is-open;
+        clicked => { popup.show(); }
+    }
+
+    popup := PopupWindow {
+        x: 0;
+        y: root.height + 4px;
+        width: max(root.width, 210px);
+        height: min(menu.full-height, 340px);
+        close-policy: close-on-click-outside;
+        init => { menu.open(); }
+        menu := ChoiceMenu {
+            choices: root.choices;
+            chosen-row: root.current;
+            accessible-label: root.description;
+            chosen(id, row) => {
+                popup.close();
+                root.chosen(row);
+            }
+            closed => { popup.close(); }
+        }
+    }
+}
+
+// Says for a moment that it worked.
+export component CopyButton inherits CardButton {
+    in property <string> name;
+    callback copy();
+    property <bool> copied;
+
+    label: root.copied ? "Copied" : root.name;
+    clicked => {
+        root.copy();
+        root.copied = true;
+    }
+    Timer {
+        running: root.copied;
+        interval: 2s;
+        triggered => { root.copied = false; }
+    }
+}
+
+// Starts a run and stops it.
+export component RunButton inherits CardButton {
+    in property <CardPhase> phase;
+    in property <string> name;
+    in property <bool> can-run;
+    callback run();
+
+    property <bool> running: root.phase == CardPhase.streaming;
+    // A press right after the end was meant to stop the run, not to start
+    // another one. The card does the same; see `settling` there.
+    property <bool> settling;
+    changed running => { root.settling = !root.running; }
+    Timer {
+        running: root.settling;
+        interval: 400ms;
+        triggered => { root.settling = false; }
+    }
+
+    public function press() {
+        if (root.running) {
+            WorkspaceBridge.stop();
+        } else if (root.can-run && !root.settling) {
+            root.run();
+        }
+    }
+
+    kind: root.running ? ButtonKind.outline : ButtonKind.primary;
+    enabled: root.running || root.can-run;
+    label: root.running ? "Stop" : root.name;
+    hint: root.running ? "" : WorkspaceBridge.run-hint;
+    clicked => { root.press(); }
+}
+
+// A text that scrolls: to edit, or to read and select.
+export component TextBox inherits Rectangle {
+    in-out property <string> text <=> input.text;
+    in property <string> placeholder;
+    in property <string> label;
+    in property <bool> read-only;
+    in property <bool> is-secondary;
+    // The text grows at its end, which stays in view until the user scrolls up.
+    in property <bool> grows;
+
+    // For tests.
+    out property <length> position: -view.content-y;
+    out property <length> range: view.content-height - view.height;
+
+    public function copy-all() {
+        clipboard.select-all();
+        clipboard.copy();
+        WorkspaceBridge.copied();
+    }
+
+    property <length> side: root.read-only ? 0px : 10px;
+    property <length> top: root.read-only ? 0px : 7px;
+    property <bool> at-end: true;
+    // A text that is only read has no cursor, so it shows a ring instead, but
+    // only for the keyboard: see `reader-ring` of the card.
+    property <bool> tabbed-to;
+    property <int> tabs: Keyboard.tabs;
+    changed tabs => { root.tabbed-to = input.has-focus; }
+
+    changed range => {
+        if (root.grows && root.at-end) {
+            view.content-y = min(0px, -root.range);
+        }
+    }
+    changed text => {
+        if (root.text == "") {
+            root.at-end = true;
+        }
+        if (root.read-only && !root.grows) {
+            input.clear-selection();
+            view.content-y = 0px;
+        }
+    }
+    function user-scrolled() {
+        root.at-end = root.position >= root.range - 4px;
+    }
+    function scroll-by(distance: length) {
+        view.content-y = clamp(view.content-y - distance, min(0px, -root.range), 0px);
+        root.user-scrolled();
+    }
+
+    min-height: root.read-only ? 24px : 40px;
+    preferred-height: 100px;
+    min-width: 80px;
+    vertical-stretch: 1;
+    border-width: root.read-only ? 0px : Theme.hairline;
+    border-color: Theme.edge;
+    border-radius: Theme.radius-control;
+    forward-focus: input;
+
+    if root.text == "": Text {
+        x: root.side;
+        y: root.top;
+        width: view.width;
+        text: root.placeholder;
+        color: Theme.text-secondary;
+        font-size: Theme.size-reading;
+        line-height-factor: Theme.line-height;
+        wrap: word-wrap;
+        accessible-role: none;
+    }
+
+    view := Flickable {
+        x: root.side;
+        y: root.top;
+        width: root.width - root.side - 14px;
+        height: root.height - 2 * root.top;
+        content-width: self.width;
+        content-height: max(self.height, input.preferred-height);
+        // Dragging selects text. The wheel still scrolls.
+        interactive: false;
+        flicked => { root.user-scrolled(); }
+
+        input := TextInput {
+            width: view.width;
+            height: view.content-height;
+            read-only: root.read-only;
+            single-line: false;
+            wrap: word-wrap;
+            line-height-factor: Theme.line-height;
+            color: root.is-secondary ? Theme.text-secondary : Theme.text;
+            font-size: Theme.size-reading;
+            selection-background-color: Theme.selection;
+            selection-foreground-color: Theme.text;
+            page-height: view.height;
+            accessible-label: root.label;
+            accessible-read-only: root.read-only;
+            changed has-focus => { if (!self.has-focus) { root.tabbed-to = false; } }
+            cursor-position-changed(at) => {
+                if (!root.read-only) {
+                    view.content-y = clamp(view.content-y, min(0px, -at.y), min(0px, view.height - at.y - 24px));
+                }
+            }
+            key-pressed(event) => {
+                if (!root.read-only || event.modifiers.shift) {
+                    return reject;
+                }
+                if (event.text == Key.DownArrow) {
+                    root.scroll-by(24px);
+                } else if (event.text == Key.UpArrow) {
+                    root.scroll-by(-24px);
+                } else if (event.text == Key.PageDown || event.text == Key.Space) {
+                    root.scroll-by(max(24px, view.height - 24px));
+                } else if (event.text == Key.PageUp) {
+                    root.scroll-by(min(-24px, 24px - view.height));
+                } else if (event.text == Key.Home) {
+                    root.scroll-by(-root.range);
+                } else if (event.text == Key.End) {
+                    root.scroll-by(root.range);
+                } else {
+                    return reject;
+                }
+                return accept;
+            }
+        }
+    }
+    ScrollBar {
+        x: root.width - 12px;
+        y: root.top;
+        height: view.height;
+        range: root.range;
+        position: root.position;
+        scrolled(distance) => { root.scroll-by(distance); }
+    }
+
+    clipboard := TextInput {
+        visible: false;
+        width: 0px;
+        height: 0px;
+        read-only: true;
+        text: input.text;
+        accessible-role: none;
+    }
+
+    if input.has-focus && (!root.read-only || root.tabbed-to): FocusRing { offset: 1px; }
+}

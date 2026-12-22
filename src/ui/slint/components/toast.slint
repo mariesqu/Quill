@@ -1,62 +1,9 @@
-import { Theme } from "../theme.slint";
-import { AppBridge, ToastKind } from "../app_bridge.slint";
+import { WorkspaceBridge } from "../workspace_bridge.slint";
+import { Message } from "./card_controls.slint";
 
-// Message bar of the workspace. The floating card has its own, see `Notice`
-// in overlay.slint. Problems stay until they are clicked away or replaced;
-// other messages go away by themselves.
-export component Toast inherits Rectangle {
-    property <bool> is-error: AppBridge.toast.kind == ToastKind.error;
-    property <bool> stays: root.is-error || AppBridge.toast.kind == ToastKind.warning;
-
-    // Slint cannot assign one field of a struct property.
-    function dismiss() {
-        AppBridge.toast = {
-            kind: AppBridge.toast.kind,
-            message: AppBridge.toast.message,
-            visible: false,
-        };
-    }
-
-    visible: AppBridge.toast.visible && AppBridge.toast.message != "";
-    min-height: 34px;
-    border-radius: Theme.radius-control;
-    border-width: Theme.hairline;
-    border-color: root.is-error ? Theme.error : root.stays ? Theme.mark : Theme.edge;
-    background: root.is-error ? Theme.error-tint : Theme.window;
-
-    Timer {
-        interval: 4s;
-        running: root.visible && !root.stays;
-        triggered => { root.dismiss(); }
-    }
-    HorizontalLayout {
-        padding: Theme.sp-1;
-        padding-left: Theme.sp-3;
-        padding-right: Theme.sp-3;
-        spacing: Theme.sp-2;
-        Text {
-            text: AppBridge.toast.message;
-            color: root.is-error ? Theme.error : Theme.text;
-            font-size: Theme.size-control;
-            wrap: word-wrap;
-            line-height-factor: Theme.line-height;
-            vertical-alignment: center;
-        }
-        VerticalLayout {
-            alignment: center;
-            Image {
-                width: 16px;
-                height: 16px;
-                source: @image-url("../icons/close.svg");
-                colorize: Theme.text-secondary;
-                accessible-role: button;
-                accessible-label: "Dismiss message";
-                accessible-action-default => { root.dismiss(); }
-            }
-        }
-    }
-    TouchArea {
-        enabled: root.visible;
-        clicked => { root.dismiss(); }
-    }
+// The message at the bottom of the workspace.
+export component ToastMessage inherits Message {
+    kind: WorkspaceBridge.toast.kind;
+    title: WorkspaceBridge.toast.message;
+    closed => { WorkspaceBridge.dismiss-toast(); }
 }

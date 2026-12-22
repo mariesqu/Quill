@@ -22,4 +22,7 @@ mod overlay_tests;
 pub mod overlay_window;
 pub mod pencil_controller;
 pub mod pencil_window;
+mod workspace;
+#[cfg(test)]
+mod workspace_tests;
 pub mod workspace_window;

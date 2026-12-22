@@ -22,10 +22,10 @@ use tokio::sync::mpsc;
 
 use crate::platform::traits::ScreenRect;
 use crate::platform::{screen, window as native_window};
-use crate::state::{AppState, Source, UiCommand, UiEvent};
+use crate::state::{AppState, UiCommand, UiEvent};
 use crate::ui::card::{self, Card, Phase, Placement};
 use crate::ui::event_pump::{self, Work};
-use crate::ui::{AppBridge, CardBridge, OverlayWindow, WorkspaceWindow};
+use crate::ui::{workspace, AppBridge, CardBridge, OverlayWindow, WorkspaceWindow};
 
 // ── Seed ──────────────────────────────────────────────────────────────────────
 
@@ -39,35 +39,7 @@ pub fn seed_bridge(
     modes: &std::collections::HashMap<String, crate::core::modes::ModeConfig>,
     chains: &std::collections::HashMap<String, crate::core::modes::ChainConfig>,
 ) -> SharedCard {
-    use crate::core::modes::{chains_list, modes_list};
-
-    // Build the model vectors FRESH for each window. Slint's VecModel::from
-    // consumes its input, so we cannot share one Vec between two AppBridges.
-    let modes_list_cache = modes_list(modes);
-    let chains_list_cache = chains_list(chains);
-
     let seed_one = |bridge: &AppBridge<'_>| {
-        let mode_models: Vec<crate::ui::ModeInfo> = modes_list_cache
-            .iter()
-            .map(|m| crate::ui::ModeInfo {
-                id: m.id.clone().into(),
-                label: m.label.clone().into(),
-                icon: m.icon.clone().into(),
-            })
-            .collect();
-        bridge.set_modes(slint::ModelRc::new(slint::VecModel::from(mode_models)));
-
-        let chain_models: Vec<crate::ui::ChainInfo> = chains_list_cache
-            .iter()
-            .map(|c| crate::ui::ChainInfo {
-                id: c.id.clone().into(),
-                label: c.label.clone().into(),
-                icon: c.icon.clone().into(),
-                description: c.description.clone().into(),
-            })
-            .collect();
-        bridge.set_chains(slint::ModelRc::new(slint::VecModel::from(chain_models)));
-
         bridge.set_settings_provider(config.provider.clone().into());
         bridge.set_settings_api_key(config.api_key.clone().unwrap_or_default().into());
         bridge.set_settings_model(config.model.clone().into());
@@ -77,14 +49,10 @@ pub fn seed_bridge(
         bridge.set_persona_tone(config.persona.tone.clone().into());
         bridge.set_persona_style(config.persona.style.clone().into());
         bridge.set_persona_avoid(config.persona.avoid.clone().into());
-
-        // Seed active-language from the saved config so the picker and
-        // every bridge mirror in sync from boot.
-        bridge.set_active_language(config.language.clone().into());
     };
 
     seed_one(&workspace.global::<AppBridge>());
-    seed_one(&overlay.global::<AppBridge>());
+    workspace::seed(workspace, config, modes);
 
     let hints = card::key_hints(cfg!(target_os = "macos"));
     let bridge = overlay.global::<CardBridge>();
@@ -102,7 +70,7 @@ pub fn seed_bridge(
         &config.ui.overlay.pinned_translate,
         &config.language,
     );
-    show_actions(overlay, &card);
+    show_actions(workspace, overlay, &card);
     show_card(overlay, &card);
     Arc::new(Mutex::new(card))
 }
@@ -112,7 +80,7 @@ pub fn seed_bridge(
 /// Only used on the UI thread. The mutex lets the event pump carry it there.
 pub type SharedCard = Arc<Mutex<Card>>;
 
-fn show_actions(overlay: &OverlayWindow, card: &Card) {
+fn show_actions(workspace: &WorkspaceWindow, overlay: &OverlayWindow, card: &Card) {
     let first_chain = card.actions.iter().position(|a| a.is_chain);
     let actions: Vec<crate::ui::Choice> = card
         .actions
@@ -125,7 +93,8 @@ fn show_actions(overlay: &OverlayWindow, card: &Card) {
         })
         .collect();
     let model = slint::ModelRc::new(slint::VecModel::from(actions));
-    overlay.global::<CardBridge>().set_actions(model);
+    overlay.global::<CardBridge>().set_actions(model.clone());
+    workspace::show_actions(workspace, model);
 }
 
 /// Copy the state of the card to its window. Setting a property to the value
@@ -159,7 +128,7 @@ fn show_card(overlay: &OverlayWindow, card: &Card) {
     b.set_max_height(card.place.max_height());
 }
 
-fn toast_kind(kind: crate::state::ToastKind) -> crate::ui::ToastKind {
+pub(super) fn toast_kind(kind: crate::state::ToastKind) -> crate::ui::ToastKind {
     use crate::state::ToastKind::*;
     match kind {
         Info => crate::ui::ToastKind::Info,
@@ -265,21 +234,20 @@ pub fn spawn_event_pump(
     });
 }
 
-/// Show the streamed text in both windows.
+/// Show the streamed text in the window its run belongs to.
 ///
-/// Hidden windows are included so they are current whenever they are opened. It
-/// costs them only a shared pointer and a comparison: Slint lays out and paints
+/// That includes a hidden one, so that it is current whenever it is opened. It
+/// costs only a shared pointer and a comparison: Slint lays out and paints
 /// text when the window is drawn. The only hook for "about to be drawn" is a
 /// rendering notifier, which turns off Skia's partial rendering.
-fn show_stream_text(
+pub(super) fn show_stream_text(
     workspace: &WorkspaceWindow,
     overlay: &OverlayWindow,
     text: slint::SharedString,
 ) {
-    workspace
-        .global::<AppBridge>()
-        .set_stream_buffer(text.clone());
-    overlay.global::<AppBridge>().set_stream_buffer(text);
+    if workspace::show_text(workspace, &text) {
+        overlay.global::<AppBridge>().set_stream_buffer(text);
+    }
 }
 
 pub(super) fn apply_event_on_ui_thread(
@@ -290,10 +258,17 @@ pub(super) fn apply_event_on_ui_thread(
 ) {
     let mut card = card.lock().unwrap();
     let actions = card.actions.clone();
-    card.apply(&event);
-    if card.actions != actions {
-        show_actions(overlay, &card);
+    // Nobody sees a message in a hidden card. It would be gone when the card
+    // opens, and until then its timer would run for nothing.
+    let is_message = matches!(event, UiEvent::Error { .. } | UiEvent::Toast { .. });
+    if !is_message || overlay.window().is_visible() {
+        card.apply(&event);
     }
+    if card.actions != actions {
+        show_actions(workspace, overlay, &card);
+    }
+    workspace::apply(workspace, &event);
+    let app = overlay.global::<AppBridge>();
     match event {
         UiEvent::ShowOverlay {
             text,
@@ -311,16 +286,12 @@ pub(super) fn apply_event_on_ui_thread(
             choose_place(overlay, &mut card, anchor_rect);
             // Everything is set before show(), so that the first picture of
             // the window already has its text and size.
-            apply_to_all(workspace, overlay, |b| {
-                b.set_selected_text(text.clone().into());
-                b.set_stream_buffer("".into());
-                b.set_last_result("".into());
-                b.set_is_streaming(false);
-                b.set_is_done(false);
-            });
-            workspace
-                .global::<AppBridge>()
-                .set_toast(crate::ui::Toast::default());
+            app.set_selected_text(text.clone().into());
+            app.set_stream_buffer("".into());
+            app.set_last_result("".into());
+            // So that Write can tell a captured text from a typed one.
+            let captured = workspace.global::<AppBridge>();
+            captured.set_selected_text(text.into());
             show_card(overlay, &card);
             if open_card(overlay, &card) {
                 tracing::debug!(app = %context.app, "ShowOverlay applied");
@@ -331,92 +302,43 @@ pub(super) fn apply_event_on_ui_thread(
             // with its own close logic; users expect Replace/Esc on the
             // overlay to leave the workspace alone.
             let _ = overlay.hide();
-            // Clear any in-flight streaming state so the workspace doesn't
-            // linger with a half-filled buffer after the overlay disappears.
-            apply_to_all(workspace, overlay, |b| {
-                b.set_is_streaming(false);
-                b.set_is_done(false);
-                b.set_stream_buffer("".into());
-            });
+            app.set_stream_buffer("".into());
         }
         UiEvent::DismissWorkspace => {
             let _ = workspace.hide();
         }
-        UiEvent::StreamStart { .. } => {
-            // Do NOT write active-language back here — the picker's value
-            // IS the authoritative choice that fed this stream. Writing the
-            // resolved language back (especially after "auto" → concrete
-            // code resolution) clobbers the user's "Auto" selection and
-            // makes the picker jump unexpectedly.
-            apply_to_all(workspace, overlay, |b| {
-                b.set_is_streaming(true);
-                b.set_is_done(false);
-                b.set_stream_buffer("".into());
-            });
+        UiEvent::StreamStart { in_workspace, .. } => {
+            app.set_stream_buffer("".into());
+            if in_workspace {
+                // Quill does one thing at a time, and the result is not for
+                // the app the card was opened over.
+                let _ = overlay.hide();
+            }
         }
-        // The pump turns chunks into `Work::Text`.
-        UiEvent::StreamChunk { .. } => {}
         UiEvent::StreamDone {
             full_text,
             entry_id,
         } => {
+            if card.phase == Phase::Finished {
+                app.set_last_result(full_text.into());
+            }
             // Clamp to i32 (Slint int) — history ids are i64 in Rust but
             // never exceed i32::MAX in practice. Zero means "no entry"
             // (history disabled or save failed); the Tutor EXPLAIN handler
             // falls back to AppState.last_entry_id in that case.
-            let eid_i32 = entry_id.unwrap_or(0).min(i32::MAX as i64) as i32;
-            apply_to_all(workspace, overlay, |b| {
-                b.set_stream_buffer(full_text.clone().into());
-                b.set_last_result(full_text.clone().into());
-                b.set_is_streaming(false);
-                b.set_is_done(true);
-                b.set_last_entry_id(eid_i32);
-            });
+            let id = entry_id.unwrap_or(0).min(i32::MAX as i64) as i32;
+            workspace.global::<AppBridge>().set_last_entry_id(id);
         }
-        UiEvent::StreamError { message } => {
-            apply_to_all(workspace, overlay, |b| {
-                b.set_is_streaming(false);
-                b.set_is_done(false);
-                b.set_toast(crate::ui::Toast {
-                    kind: crate::ui::ToastKind::Error,
-                    message: message.clone().into(),
-                    visible: true,
-                });
-            });
-        }
-        // Only the card shows it.
-        UiEvent::ChainProgress { .. } => {}
-        UiEvent::ComparisonResult {
-            mode_a,
-            result_a,
-            mode_b,
-            result_b,
-        } => {
-            apply_to_all(workspace, overlay, |b| {
-                b.set_compare_mode_a(mode_a.clone().into());
-                b.set_compare_result_a(result_a.clone().into());
-                b.set_compare_mode_b(mode_b.clone().into());
-                b.set_compare_result_b(result_b.clone().into());
-            });
-        }
+        UiEvent::StreamCancelled => app.set_stream_buffer("".into()),
         UiEvent::TutorExplanation { entry_id: _, text } => {
-            apply_to_all(workspace, overlay, |b| {
-                b.set_last_tutor_explanation(text.clone().into());
-            });
+            workspace
+                .global::<AppBridge>()
+                .set_last_tutor_explanation(text.into());
         }
         UiEvent::TutorLesson { period: _, text } => {
-            apply_to_all(workspace, overlay, |b| {
-                b.set_last_tutor_lesson(text.clone().into());
-            });
-        }
-        UiEvent::Error { message } => {
-            apply_to_all(workspace, overlay, |b| {
-                b.set_toast(crate::ui::Toast {
-                    kind: crate::ui::ToastKind::Error,
-                    message: message.clone().into(),
-                    visible: true,
-                });
-            });
+            workspace
+                .global::<AppBridge>()
+                .set_last_tutor_lesson(text.into());
         }
         UiEvent::HistoryPage { rows, append, .. } => {
             let b = workspace.global::<AppBridge>();
@@ -431,12 +353,7 @@ pub(super) fn apply_event_on_ui_thread(
             b.set_history(slint::ModelRc::new(slint::VecModel::from(models)));
         }
         UiEvent::HistoryFailed { message } => {
-            let kind = crate::ui::ToastKind::Error;
-            workspace.global::<AppBridge>().set_toast(crate::ui::Toast {
-                kind,
-                message: message.into(),
-                visible: true,
-            });
+            workspace::toast(workspace, crate::state::ToastKind::Error, &message);
         }
         // The tab does not ask for it yet.
         UiEvent::HistoryEntryOpened { .. } => {}
@@ -459,33 +376,9 @@ pub(super) fn apply_event_on_ui_thread(
                 }
             }
         }
-        UiEvent::LanguageChanged { code } => {
-            // Broadcast so every window's language picker stays in sync.
-            apply_to_all(workspace, overlay, |b| {
-                b.set_active_language(code.clone().into());
-            });
-        }
-        UiEvent::Toast { kind, message } => {
-            apply_to_all(workspace, overlay, |b| {
-                b.set_toast(crate::ui::Toast {
-                    kind: toast_kind(kind),
-                    message: message.clone().into(),
-                    visible: true,
-                });
-            });
-        }
-        UiEvent::ReplaceFailed { result, message } => {
+        UiEvent::ReplaceFailed { result, .. } => {
             // Undo what DismissOverlay cleared: the result is still there.
-            apply_to_all(workspace, overlay, |b| {
-                b.set_stream_buffer(result.clone().into());
-                b.set_last_result(result.clone().into());
-                b.set_is_done(true);
-                b.set_toast(crate::ui::Toast {
-                    kind: crate::ui::ToastKind::Error,
-                    message: format!("Your text was not replaced: {message}").into(),
-                    visible: true,
-                });
-            });
+            app.set_last_result(result.into());
             show_card(overlay, &card);
             open_card(overlay, &card);
             // Replace has just put the user's app in front, and a window that
@@ -495,32 +388,16 @@ pub(super) fn apply_event_on_ui_thread(
                 tracing::debug!("overlay bring_to_front: {e:#}");
             }
         }
-        UiEvent::StreamCancelled => {
-            apply_to_all(workspace, overlay, |b| {
-                b.set_is_streaming(false);
-                b.set_is_done(false);
-                b.set_stream_buffer("".into());
-                b.set_toast(crate::ui::Toast {
-                    kind: crate::ui::ToastKind::Info,
-                    message: "Cancelled".into(),
-                    visible: true,
-                });
-            });
-        }
+        // The card has shown it already, or it is for the workspace only.
+        UiEvent::StreamChunk { .. }
+        | UiEvent::StreamError { .. }
+        | UiEvent::ChainProgress { .. }
+        | UiEvent::ComparisonResult { .. }
+        | UiEvent::LanguageChanged { .. }
+        | UiEvent::Error { .. }
+        | UiEvent::Toast { .. } => {}
     }
     show_card(overlay, &card);
-}
-
-/// Apply the same mutation to every window's `AppBridge` instance.
-/// The closure is invoked once per window — so every `set_*` call inside
-/// hits both the workspace and the overlay.
-fn apply_to_all(
-    workspace: &WorkspaceWindow,
-    overlay: &OverlayWindow,
-    mut f: impl FnMut(&AppBridge<'_>),
-) {
-    f(&workspace.global::<AppBridge>());
-    f(&overlay.global::<AppBridge>());
 }
 
 // ── Command forwarder ─────────────────────────────────────────────────────────
@@ -542,6 +419,7 @@ pub fn install_command_forwarder(
     // restart toast fired on EVERY save (including no-op saves from
     // unrelated fields), training users to ignore it.
     let original_hotkey = config.hotkey.clone().unwrap_or_default();
+    workspace::install(workspace, Arc::clone(&card), tx.clone());
     install_on_workspace(workspace, tx.clone(), original_hotkey);
     install_on_overlay(overlay, card, state, tx);
 }
@@ -551,55 +429,7 @@ fn install_on_workspace(
     tx: mpsc::UnboundedSender<UiCommand>,
     original_hotkey: String,
 ) {
-    // Workspace doesn't have an editable free-text input in the Write tab
-    // (only read-only preview of the captured selection) — the overlay is
-    // the single place the user can type a free-text prompt. So no
-    // AppState text sync is needed before dispatching commands from here.
     let bridge = window.global::<AppBridge>();
-
-    let tx_em = tx.clone();
-    bridge.on_execute_mode(move |mode, lang| {
-        let _ = tx_em.send(UiCommand::ExecuteMode {
-            mode: mode.to_string(),
-            language: lang.to_string(),
-            source: Source::Card,
-        });
-    });
-
-    let tx_ec = tx.clone();
-    bridge.on_execute_chain(move |chain_id, lang| {
-        let _ = tx_ec.send(UiCommand::ExecuteChain {
-            chain_id: chain_id.to_string(),
-            language: lang.to_string(),
-            source: Source::Card,
-        });
-    });
-
-    let tx_sl = tx.clone();
-    bridge.on_set_language(move |code| {
-        // Route through the engine so the change is persisted to
-        // user.yaml AND broadcast to both windows via
-        // UiEvent::LanguageChanged.
-        let _ = tx_sl.send(UiCommand::SetLanguage {
-            code: code.to_string(),
-        });
-    });
-
-    let tx_cr = tx.clone();
-    bridge.on_confirm_replace(move || {
-        let _ = tx_cr.send(UiCommand::ConfirmReplace);
-    });
-
-    let tx_dm = tx.clone();
-    bridge.on_dismiss(move || {
-        // Workspace dismiss targets ONLY the workspace — `UiCommand::Dismiss`
-        // would hide the overlay (and cancel any running stream), which is
-        // not what the user asked for when they hit Esc / X on the workspace.
-        // The engine handler for `DismissWorkspace` emits
-        // `UiEvent::DismissWorkspace`, which the event pump translates into
-        // `workspace.hide()` only.
-        let _ = tx_dm.send(UiCommand::DismissWorkspace);
-    });
 
     let tx_lh = tx.clone();
     let request = std::cell::Cell::new(0);
@@ -640,38 +470,6 @@ fn install_on_workspace(
                 path,
             });
         }
-    });
-
-    let window_weak = window.as_weak();
-    bridge.on_switch_tab(move |tab| {
-        if let Some(w) = window_weak.upgrade() {
-            let bridge = w.global::<AppBridge>();
-            bridge.set_current_tab(tab.clone());
-            if tab == "history" {
-                bridge.invoke_load_history();
-            }
-        }
-    });
-
-    let tx_rc = tx.clone();
-    let window_weak_rc = window.as_weak();
-    bridge.on_run_compare(move |a, b| {
-        // Read the user's currently-selected language from the workspace's
-        // AppBridge (the Language picker mirrors into AppBridge.active-
-        // language). Hardcoding "auto" was a bug — it ignored the picker
-        // and forced the model to detect input language every time, even
-        // when the user had explicitly selected a target.
-        let language = window_weak_rc
-            .upgrade()
-            .map(|w| w.global::<AppBridge>().get_active_language().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "auto".to_string());
-        let _ = tx_rc.send(UiCommand::CompareModes {
-            mode_a: a.to_string(),
-            mode_b: b.to_string(),
-            language,
-            source: Source::Card,
-        });
     });
 
     let tx_rte = tx.clone();

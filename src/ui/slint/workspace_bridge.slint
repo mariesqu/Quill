@@ -1,0 +1,61 @@
+// Everything the workspace shares with Rust, apart from the open tab, which is
+// in AppBridge. src/ui/workspace.rs keeps it up to date.
+
+import { Choice, ToastKind } from "./app_bridge.slint";
+import { CardPhase } from "./card_bridge.slint";
+
+export struct Toast {
+    visible: bool,
+    kind: ToastKind,
+    message: string,
+    // Different for every message, also when the text is the same.
+    id: int,
+}
+
+// One side of a comparison.
+export struct Compared {
+    name: string,
+    text: string,
+}
+
+export global WorkspaceBridge {
+    in property <Toast> toast;
+    // Command and Enter, as this system writes them.
+    in property <string> run-hint;
+
+    // ── Write and Compare ────────────────────────────────────────────────
+    // Both work on one text: the last captured one, until the user types.
+    in-out property <string> text;
+    in property <[Choice]> actions;
+    in property <[Choice]> modes;
+    in property <[Choice]> languages;
+    in property <int> action-row;
+    in property <int> language-row;
+    in-out property <int> mode-a-row;
+    in-out property <int> mode-b-row: 1;
+
+    in property <CardPhase> write-phase;
+    in property <string> write-status;
+    in property <string> write-error;
+    in property <string> write-result;
+
+    in property <CardPhase> compare-phase;
+    in property <string> compare-status;
+    in property <string> compare-error;
+    in property <Compared> compared-a;
+    in property <Compared> compared-b;
+
+    // How long the text is, or nothing for an empty one.
+    pure callback describe(text: string) -> string;
+    callback choose-action(row: int);
+    callback choose-language(row: int);
+    callback write();
+    callback compare();
+    callback stop();
+
+    // Something was put on the clipboard.
+    callback copied();
+    callback dismiss-toast();
+    callback open-tab(tab: string);
+    callback close();
+}
