@@ -57,6 +57,7 @@ component Notice inherits Rectangle {
                 font-size: Theme.size-control;
                 font-weight: Theme.semibold;
                 wrap: word-wrap;
+                line-height-factor: Theme.line-height;
                 accessible-role: none;
             }
             if CardBridge.notice.detail != "": Text {
@@ -64,6 +65,7 @@ component Notice inherits Rectangle {
                 color: Theme.text;
                 font-size: Theme.size-control;
                 wrap: word-wrap;
+                line-height-factor: Theme.line-height;
                 accessible-role: none;
             }
         }
@@ -138,8 +140,8 @@ export component OverlayWindow inherits Window {
     property <bool> with-tab;
     // The text on screen. For tests and for scrolling.
     out property <string> shown-text: root.editable ? editor.text : reader.text;
-    out property <length> scroll-position: -reading.viewport-y;
-    out property <length> scroll-range: reading.viewport-height - reading.height;
+    out property <length> scroll-position: -reading.content-y;
+    out property <length> scroll-range: reading.content-height - reading.height;
     out property <bool> main-focused: main.has-focus;
     out property <bool> original-focused: original.focused;
     out property <bool> menu-shown: root.menu-open;
@@ -154,14 +156,14 @@ export component OverlayWindow inherits Window {
     property <bool> following;
     changed scroll-range => {
         if (root.following) {
-            reading.viewport-y = min(0px, -root.scroll-range);
+            reading.content-y = min(0px, -root.scroll-range);
         }
     }
     function user-scrolled() {
         root.following = root.streaming && root.scroll-position >= root.scroll-range - 4px;
     }
     function scroll-by(distance: length) {
-        reading.viewport-y = clamp(reading.viewport-y - distance, min(0px, -root.scroll-range), 0px);
+        reading.content-y = clamp(reading.content-y - distance, min(0px, -root.scroll-range), 0px);
         root.user-scrolled();
     }
 
@@ -171,7 +173,7 @@ export component OverlayWindow inherits Window {
         if (root.streaming) {
             root.following = true;
         } else if (root.editable) {
-            reading.viewport-y = 0px;
+            reading.content-y = 0px;
         }
     }
     changed phase-id => { if (!root.menu-open) { root.focus-main(); } }
@@ -184,7 +186,7 @@ export component OverlayWindow inherits Window {
         root.menu-open = false;
         root.show-original = false;
         root.following = false;
-        reading.viewport-y = 0px;
+        reading.content-y = 0px;
         editor.set-selection-offsets(0, 0);
         root.focus-main();
     }
@@ -386,7 +388,7 @@ export component OverlayWindow inherits Window {
                 clicked => {
                     root.show-original = !root.show-original;
                     reader.clear-selection();
-                    reading.viewport-y = 0px;
+                    reading.content-y = 0px;
                     root.following = false;
                 }
             }
@@ -414,8 +416,8 @@ export component OverlayWindow inherits Window {
                 y: 51px + root.notice-height;
                 width: parent.width - 30px;
                 height: root.reading-height;
-                viewport-width: self.width;
-                viewport-height: max(self.height, root.text-height);
+                content-width: self.width;
+                content-height: max(self.height, root.text-height);
                 // Dragging selects text. The wheel still scrolls.
                 interactive: false;
                 flicked => { root.user-scrolled(); }
@@ -423,12 +425,13 @@ export component OverlayWindow inherits Window {
                 editor := TextInput {
                     visible: root.editable;
                     enabled: root.editable;
-                    height: reading.viewport-height;
+                    height: reading.content-height;
                     // Two-way: a one-way binding ends with the first edit,
                     // and the next captured text would never be shown.
                     text <=> AppBridge.selected-text;
                     single-line: false;
                     wrap: word-wrap;
+                    line-height-factor: Theme.line-height;
                     color: Theme.text;
                     font-size: Theme.size-reading;
                     selection-background-color: Theme.selection;
@@ -436,8 +439,8 @@ export component OverlayWindow inherits Window {
                     page-height: reading.height;
                     accessible-label: "Your text";
                     cursor-position-changed(position) => {
-                        reading.viewport-y = clamp(
-                            reading.viewport-y,
+                        reading.content-y = clamp(
+                            reading.content-y,
                             min(0px, -position.y),
                             min(0px, reading.height - position.y - 24px));
                     }
@@ -447,13 +450,14 @@ export component OverlayWindow inherits Window {
                     changed has-focus => { if (!self.has-focus) { root.with-tab = false; } }
                     visible: !root.editable;
                     enabled: !root.editable;
-                    height: reading.viewport-height;
+                    height: reading.content-height;
                     text: root.streaming ? AppBridge.stream-buffer
                         : root.show-original ? AppBridge.selected-text
                         : AppBridge.last-result;
                     read-only: true;
                     single-line: false;
                     wrap: word-wrap;
+                    line-height-factor: Theme.line-height;
                     color: Theme.text;
                     font-size: Theme.size-reading;
                     selection-background-color: Theme.selection;
@@ -481,6 +485,7 @@ export component OverlayWindow inherits Window {
                 color: Theme.text-secondary;
                 font-size: Theme.size-reading;
                 wrap: word-wrap;
+                line-height-factor: Theme.line-height;
             }
 
             // The whole result, for Copy: `reader` may show the original.
@@ -494,7 +499,7 @@ export component OverlayWindow inherits Window {
             }
 
             if root.scroll-range > 0px: Rectangle {
-                property <length> thumb-height: max(24px, reading.height * (reading.height / reading.viewport-height));
+                property <length> thumb-height: max(24px, reading.height * (reading.height / reading.content-height));
                 property <length> room: reading.height - self.thumb-height;
                 x: parent.width - 12px;
                 y: reading.y;

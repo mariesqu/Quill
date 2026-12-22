@@ -32,7 +32,6 @@ use crate::ui::{
 fn main() -> Result<()> {
     init_tracing();
     tracing::info!("Quill boot");
-    ui::fonts::add_han_font();
 
     crate::platform::screen::enable_dpi_awareness();
     crate::platform::window::init_event_loop().context("prepare the event loop")?;

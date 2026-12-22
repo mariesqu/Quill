@@ -458,6 +458,8 @@ fn the_card_follows_the_text_until_the_user_scrolls_up() {
 fn reading_text_has_24px_lines() {
     let ui = Ui::with_capture(&lines(10));
     assert_eq!(ui.overlay.get_card_height(), 116.0 + 240.0);
+    ui.capture(&["今日は良い天気です。"; 10].join("\n"));
+    assert_eq!(ui.overlay.get_card_height(), 116.0 + 240.0);
 }
 
 // ── Looks ───────────────────────────────────────────────────────────────────

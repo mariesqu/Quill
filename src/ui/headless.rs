@@ -42,8 +42,6 @@ impl Platform for Headless {
 /// Call before creating a window. Each test has its own thread, and with it
 /// its own platform.
 pub fn init() {
-    static FONTS: std::sync::Once = std::sync::Once::new();
-    FONTS.call_once(super::fonts::add_han_font);
     let _ = slint::platform::set_platform(Box::new(Headless));
 }
 

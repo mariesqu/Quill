@@ -61,7 +61,7 @@ export component HistoryTab inherits Rectangle {
                     // the bottom of the panel with no way to scroll.
                     Flickable {
                         vertical-stretch: 1;
-                        viewport-height: rows.preferred-height;
+                        content-height: rows.preferred-height;
                         rows := VerticalLayout {
                             spacing: 4px;
                             for entry in AppBridge.history: Rectangle {

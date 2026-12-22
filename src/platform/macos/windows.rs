@@ -107,7 +107,7 @@ fn finish_drag(window: &Window) {
             position: slint::LogicalPosition::new(-1.0, -1.0),
             button: slint::platform::PointerEventButton::Left,
         };
-        if let Err(e) = window.try_dispatch_event(release) {
+        if let Err(e) = window.dispatch_event_with_result(release) {
             tracing::debug!("release after drag: {e}");
         }
     }

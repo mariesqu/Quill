@@ -6,10 +6,8 @@
 // Follows the appearance of the system, also while Quill runs.
 import { Palette } from "std-widgets.slint";
 
-// Inter with a 24px line for 15px text, and named "Quill". build.rs makes the
-// two files from resources/fonts, see `write_ui_fonts` there.
-import "Quill-Regular.ttf";
-import "Quill-SemiBold.ttf";
+import "../../../resources/fonts/Inter-Regular.ttf";
+import "../../../resources/fonts/Inter-SemiBold.ttf";
 
 export global Theme {
     in property <bool> dark: Palette.color-scheme == ColorScheme.dark;
@@ -45,11 +43,13 @@ export global Theme {
 
     // ── Type ─────────────────────────────────────────────────────────────
     // Japanese, Chinese and other scripts come from the system's fonts.
-    out property <string> font: "Quill";
+    out property <string> font: "Inter";
     out property <length> size-hint:    12px;   // the smallest text there is
     out property <length> size-control: 13px;
     out property <length> size-name:    14px;
     out property <length> size-reading: 15px;   // on a 24px line
+    // Of texts that may wrap. A multiple of Inter's own 1.21, so 1.6 in all.
+    out property <float> line-height: 1.6 * 2048 / 2478;
     out property <length> size-heading: 18px;
     out property <int> semibold: 600;
 

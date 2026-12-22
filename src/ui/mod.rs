@@ -15,7 +15,6 @@ slint::include_modules!();
 pub mod bridge;
 mod card;
 mod event_pump;
-pub mod fonts;
 #[cfg(test)]
 mod headless;
 #[cfg(test)]

@@ -95,7 +95,7 @@ export component ActionMenu inherits Rectangle {
         root.with-keys = true;
         // Bring the row to the middle of a menu that scrolls. The separators
         // make this a few pixels off, which does not matter there.
-        view.viewport-y = clamp(root.height / 2 - row * 30px, min(0px, root.height - root.full-height), 0px);
+        view.content-y = clamp(root.height / 2 - row * 30px, min(0px, root.height - root.full-height), 0px);
     }
 
     background: Theme.window;
@@ -130,7 +130,7 @@ export component ActionMenu inherits Rectangle {
     }
 
     view := Flickable {
-        viewport-height: root.full-height;
+        content-height: root.full-height;
         list := VerticalLayout {
             padding: 5px;
             for action[row] in CardBridge.actions: VerticalLayout {
