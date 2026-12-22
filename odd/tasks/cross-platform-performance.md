@@ -11,19 +11,20 @@ Branch: `feat/cross-platform-performance`. Base: `b1af4fa`.
 - **S4** "take it to the next level"
 - **S5** "I would like a clean UI, so use the designer to propose at least 3 improved designs to make it better and cleaner."
 - **S6** "Also check if the font and the font are legible enough"
+- **S7** Design chosen by the user: "Quiet card + changes view for Fix grammar"
 
 ## Tasks
 
 - [x] **T1** (S2) Platform seam: OS-specific code lives behind `src/platform/`, the crate compiles and its tests run on macOS, and Windows still type-checks. Route: writer, independent verifier. Commit: 6e3230d
 - [x] **T2** (S1) Engine correctness: a superseded stream can never cancel its successor, cancel works while the provider is still connecting, chain steps do not append to each other's buffer, compare failures clear the streaming state. Route: test-first. Commit: 4518324
-- [ ] **T3** (S1) Provider correctness: a connection dropped mid-stream or an in-stream error is reported instead of being finalised as a result, `data:` without a space parses, `claude` CLI input starting with `-` is not read as a flag. Route: test-first. Commit: -
+- [x] **T3** (S1) Provider correctness: a connection dropped mid-stream or an in-stream error is reported instead of being finalised as a result, `data:` without a space parses, `claude` CLI input starting with `-` is not read as a flag. Route: test-first. Commit: 9cfd511
 - [ ] **T4** (S1, S3) Streaming performance: coalesce chunks into at most one UI update per frame, no full-buffer copy per token. Route: test-first plus measurement. Commit: -
 - [x] **T5** (S1, S3) Storage: reuse the SQLite connection, stable ordering for entries saved in the same second, `user.yaml` never readable by other users while being written. Route: test-first. Commit: bfa7315
 - [ ] **T6** (S2, S3) macOS backend: selection capture, paste-back, focus restore, active app, window placement, permission guidance. Design in L6. Route: writer after T1. Commit: -
 - [ ] **T7** (S2, S3) Linux backend: X11 capture, paste and focus, with an explicit, honest fallback on Wayland. Design in L7. Route: writer after T1. Commit: -
 - [ ] **T8** (S2) CI on the three systems, packaging, README and default config text. Route: inline. Commit: -
 - [ ] **T9** (S5, S6) Design proposals: at least three cleaner directions in `design/cleaner-quill/`, each fixing the measured legibility problems. The user picks one. Route: gentle-design. Commit: -
-- [ ] **T10** (S5, S6) Implement the chosen direction in Slint. Route: blocked on the user's choice. Commit: -
+- [ ] **T10** (S5, S6, S7) Implement Quiet card (`design/cleaner-quill/01-quiet-card.html`) in Slint, with the changes view of `03-inline-review.html` for Fix grammar only. Route: writer after T4 and T6, together with T11. Commit: -
 - [ ] **T11** (S1, S3) UI defects independent of the chosen design: text fields keep updating after the user has typed in them, long compare results scroll, history rows are virtualised and carry a preview instead of the full output, no Windows-only glyph font, and a failed Replace or unsupported capture is shown to the user. Route: test-first after T1. Commit: -
 
 ## Log
@@ -49,3 +50,5 @@ Branch: `feat/cross-platform-performance`. Base: `b1af4fa`.
 - **L13** T2 evidence: 18 of 32 engine tests failed on the old engine, all pass now; ten repeats clean. Each request owns an `Operation`; stale ones can neither write state nor emit. Compare now emits `StreamStart`, then `StreamError` or `ComparisonResult` + `StreamDone`. Chains emit `StreamStart` per step. A new capture ends a running stream. Risk: item 4 (concurrency) and item 5 of the writer's report is a UI effect to confirm in the real app.
 - **L14** T5 evidence: writer's medians at 10,000 rows, save 744-776 to 93-96 us, get_entry 234 to 4 us, get_recent(100) 379-385 to 101-109 us, toggle 437-462 to 12 us. `synchronous=NORMAL` under WAL can lose the last entries in a power cut, never the database. `history.db` keeps default permissions, so other local users may be able to read it: open question. Parent rerun for T2 + T5: 99 + 32 tests, clippy on macOS and Windows target, all exit 0; `~/.quill` never created.
 - **L15** T9: `design/cleaner-quill/` holds `01-quiet-card.html`, `02-command-bar.html` and `03-inline-review.html`. The parent looked at the floating window and History of each. Recommendation: Quiet card with Inter. None of the proposed fonts covers Japanese or Chinese, so the fallback font must be checked in Slint.
+- **L16** (user's choice, verbatim option) "Quiet card + changes view for Fix grammar". Handed off with `gentle_design implement`; chosen artboard `01-quiet-card.html`. `02-command-bar.html` stays an alternative; `03-inline-review.html` is the source for the changes view only.
+- **L17** T3 evidence: 22 new tests failed on the old behaviour and pass now. Parent rerun in an isolated copy (HEAD plus the T3 files only): 126 + 36 tests, fmt, clippy on macOS and Windows target, all exit 0. Not tried against a real provider or the real `claude` prompt; the CLI's system prompt is still an argument, which may misbehave through a `.cmd` shim on Windows. The writer ran the real `claude` with `--version` and `--help` against instructions; it reports that no prompt was sent. Risk: item 4 (stdin and stdout pipes of the CLI on Windows are untested).
