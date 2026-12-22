@@ -5,7 +5,8 @@ use anyhow::Result;
 use crate::state::FocusSnapshot;
 
 /// Snapshot the current foreground window, or `None` if this system has no
-/// backend for it yet. Cheap; callable from any thread.
+/// backend for it yet or Quill itself is in front on macOS. Cheap; callable
+/// from any thread.
 pub fn snapshot() -> Option<FocusSnapshot> {
     imp::snapshot()
 }
@@ -14,7 +15,9 @@ pub fn snapshot() -> Option<FocusSnapshot> {
 /// `Replace`'s Ctrl+V simulation so the paste lands in the original app.
 ///
 /// `Err` means the original window may not have the foreground, so the paste
-/// may land elsewhere.
+/// may land elsewhere. On macOS the next paste then refuses to run.
+///
+/// May block for up to a second on macOS.
 pub fn restore(snapshot: FocusSnapshot) -> Result<()> {
     imp::restore(snapshot)
 }
@@ -70,7 +73,35 @@ mod imp {
     }
 }
 
-#[cfg(not(windows))]
+/// The snapshot holds a process id: macOS activates apps, and an app keeps
+/// track of its own focused window.
+#[cfg(target_os = "macos")]
+mod imp {
+    use anyhow::{anyhow, Result};
+
+    use crate::platform::macos::apps;
+    use crate::state::FocusSnapshot;
+
+    pub fn snapshot() -> Option<FocusSnapshot> {
+        let pid = apps::frontmost_other_pid().unwrap_or_else(|e| {
+            tracing::debug!("frontmost app unavailable: {e:#}");
+            None
+        })?;
+        Some(FocusSnapshot {
+            window: pid as isize,
+        })
+    }
+
+    pub fn restore(snapshot: FocusSnapshot) -> Result<()> {
+        let pid = i32::try_from(snapshot.window)
+            .ok()
+            .filter(|pid| *pid > 0)
+            .ok_or_else(|| anyhow!("no app to return to"))?;
+        apps::restore(pid)
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 mod imp {
     use super::*;
 

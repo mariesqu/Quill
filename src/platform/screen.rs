@@ -1,4 +1,9 @@
-//! Screen geometry in physical pixels.
+//! Screen geometry.
+//!
+//! [`ScreenRect`] units are physical pixels on Windows. macOS has no global
+//! pixel space, so there they are points times the overlay window's scale.
+//! Convert window sizes with [`units_per_logical_pixel`] and positions with
+//! [`window_position`].
 
 use super::traits::ScreenRect;
 
@@ -17,6 +22,36 @@ pub fn work_area_for_foreground() -> Option<ScreenRect> {
 /// Mouse cursor position, or `None` if it can't be read.
 pub fn cursor_position() -> Option<(i32, i32)> {
     imp::cursor_position()
+}
+
+/// Report the overlay window's scale factor. Only macOS uses it.
+pub fn set_reference_scale(_scale: f32) {
+    #[cfg(target_os = "macos")]
+    imp::set_reference_scale(_scale);
+}
+
+/// `ScreenRect` units per logical pixel of a window with `window_scale`.
+pub fn units_per_logical_pixel(window_scale: f32) -> f32 {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = window_scale;
+        imp::reference_scale()
+    }
+    #[cfg(not(target_os = "macos"))]
+    window_scale
+}
+
+/// The position to give a Slint window for a point in `ScreenRect` units.
+pub fn window_position(x: i32, y: i32) -> slint::WindowPosition {
+    #[cfg(target_os = "macos")]
+    {
+        // Logical, because winit divides a physical position by the scale of
+        // the display the window is on now, not the one it moves to.
+        let scale = imp::reference_scale();
+        slint::LogicalPosition::new(x as f32 / scale, y as f32 / scale).into()
+    }
+    #[cfg(not(target_os = "macos"))]
+    slint::PhysicalPosition::new(x, y).into()
 }
 
 /// Opt the process into per-monitor DPI. Only Windows needs the opt-in; it is
@@ -120,7 +155,10 @@ mod imp {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+use crate::platform::macos::screens as imp;
+
+#[cfg(not(any(windows, target_os = "macos")))]
 mod imp {
     use super::ScreenRect;
 

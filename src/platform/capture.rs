@@ -1,10 +1,13 @@
+#[cfg(not(target_os = "macos"))]
 use std::time::Duration;
 
 use async_trait::async_trait;
 
+#[cfg(not(target_os = "macos"))]
 use super::input::simulate_copy;
 use super::selection::selected_text_and_bounds;
 use super::traits::{CaptureResult, CaptureSource, TextCapture};
+#[cfg(not(target_os = "macos"))]
 use crate::core::clipboard::mute_default;
 
 /// Maximum time to wait for the user's physical hotkey modifiers to be
@@ -29,6 +32,11 @@ const MODIFIER_POLL_INTERVAL: Duration = Duration::from_millis(5);
 ///      UIA returns nothing (element doesn't support Text pattern, or focus is
 ///      in a non-UIA control).
 pub fn capture_selection_blocking() -> CaptureResult {
+    if let Err(e) = super::permission::request() {
+        tracing::warn!("selection not captured: {e}");
+        return CaptureResult::default();
+    }
+
     // Step 1: wait for Ctrl/Shift/Alt modifiers to release before any
     // injection. See `wait_for_hotkey_modifiers_released` for details.
     wait_for_hotkey_modifiers_released();
@@ -75,6 +83,7 @@ pub fn capture_selection_blocking() -> CaptureResult {
 ///
 /// NOTE: `wait_for_hotkey_modifiers_released` is NOT called here; it is called
 /// once at the top of `capture_selection_blocking` before either path runs.
+#[cfg(not(target_os = "macos"))]
 fn clipboard_capture_fallback() -> Option<String> {
     tracing::debug!("clipboard_capture_fallback: starting");
     // Silence the clipboard monitor for the whole capture window.
@@ -168,14 +177,24 @@ fn clipboard_capture_fallback() -> Option<String> {
     }
 }
 
+/// Same idea on macOS, where the pasteboard's change count says when, and
+/// whether, the app has copied something.
+#[cfg(target_os = "macos")]
+fn clipboard_capture_fallback() -> Option<String> {
+    super::macos::clipboard::capture_selection().unwrap_or_else(|e| {
+        tracing::warn!("clipboard_capture_fallback: {e:#}");
+        None
+    })
+}
+
 /// Block until the user has physically released `Ctrl`, `Shift`, and `Alt`,
 /// or until `MODIFIER_WAIT_TIMEOUT` elapses.
 ///
 /// On Windows this uses `GetAsyncKeyState`, which reads the real physical
 /// key state — unaffected by synthetic `SendInput` releases from enigo or
-/// other injectors. On other platforms we fall back to a fixed short sleep
-/// because macOS/Linux don't exhibit the same enigo modifier-desync failure
-/// mode (their injection paths handle held real-user modifiers differently).
+/// other injectors. macOS reads the hardware state the same way. On Linux we
+/// fall back to a fixed short sleep because it doesn't exhibit the same enigo modifier-desync failure
+/// mode (its injection path handles held real-user modifiers differently).
 #[cfg(target_os = "windows")]
 fn wait_for_hotkey_modifiers_released() {
     use std::time::Instant;
@@ -203,10 +222,15 @@ fn wait_for_hotkey_modifiers_released() {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
+fn wait_for_hotkey_modifiers_released() {
+    super::macos::keys::wait_for_modifiers_released();
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
 fn wait_for_hotkey_modifiers_released() {
     // Give the user a brief window to release the hotkey before we inject.
-    // On macOS/Linux the enigo-vs-held-modifier desync hasn't been observed
+    // On Linux the enigo-vs-held-modifier desync hasn't been observed
     // in practice — the platform injection paths handle it — but a small
     // pause still helps avoid edge-case key-state flaps.
     std::thread::sleep(Duration::from_millis(30));

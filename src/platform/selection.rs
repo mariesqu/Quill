@@ -1,5 +1,6 @@
 //! Accessibility queries about the focused control: selected text, bounds,
-//! editability. Backed by UI Automation on Windows; no backend elsewhere yet.
+//! editability. Backed by UI Automation on Windows and the Accessibility API on
+//! macOS; no backend elsewhere yet.
 //!
 //! All functions are synchronous and may block on another process — call
 //! them from a blocking thread.
@@ -17,7 +18,7 @@ pub type CaretQuery = Result<Option<(ScreenRect, bool, bool)>>;
 ///
 /// Returns `Ok((None, None))` when the focused element doesn't expose its
 /// text or nothing is selected — NOT an error. Returns `Err` only when the
-/// accessibility service is unavailable.
+/// accessibility service is unavailable or its permission is missing.
 pub fn selected_text_and_bounds() -> Result<(Option<String>, Option<ScreenRect>)> {
     imp::selected_text_and_bounds()
 }
@@ -60,7 +61,35 @@ mod imp {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+mod imp {
+    use super::*;
+    use crate::platform::macos::{apps, ax, screens};
+    use crate::platform::permission;
+
+    pub fn selected_text_and_bounds() -> Result<(Option<String>, Option<ScreenRect>)> {
+        permission::check()?;
+        let Some(pid) = apps::frontmost_other_pid()? else {
+            return Ok((None, None));
+        };
+        let (text, bounds) = ax::selected_text_and_bounds(pid);
+        Ok((text, bounds.map(screens::to_screen)))
+    }
+
+    pub fn focused_element_bounds() -> Option<ScreenRect> {
+        permission::check().ok()?;
+        let pid = apps::frontmost_other_pid().ok().flatten()?;
+        ax::focused_element_bounds(pid).map(screens::to_screen)
+    }
+
+    /// Only the pencil asks, and it is disabled on macOS: following the caret
+    /// would mean polling, and Slint's `show()` takes the key focus.
+    pub fn editable_caret_or_element_bounds() -> Option<CaretQuery> {
+        None
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 mod imp {
     use super::*;
 

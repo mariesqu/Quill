@@ -33,6 +33,7 @@ static VISUAL_ONCE: Once = Once::new();
 /// deferred to `reapply_visual_treatment` after the first show.
 pub fn build() -> Result<WorkspaceWindow> {
     let window = WorkspaceWindow::new().context("WorkspaceWindow::new failed")?;
+    native_window::install_hooks(window.window(), false);
     install_close_to_tray(&window);
     Ok(window)
 }

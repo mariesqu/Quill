@@ -32,6 +32,7 @@ pub fn build(
     overlay_weak: slint::Weak<OverlayWindow>,
 ) -> Result<PaletteWindow> {
     let window = PaletteWindow::new().context("PaletteWindow::new failed")?;
+    native_window::install_hooks(window.window(), false);
 
     let catalog = build_catalog(modes, chains);
     let bridge = window.global::<PaletteBridge>();
@@ -189,12 +190,12 @@ fn summon_workspace(weak: &slint::Weak<WorkspaceWindow>, focus_tab: Option<&'sta
 
 /// Position the palette centered on the monitor under the current
 /// foreground window (fallback to primary). Multi-monitor + DPI-aware:
-/// the palette's logical dimensions (560×460) are scaled by
-/// `window().scale_factor()` before centering within the target monitor's
+/// the palette's logical dimensions (560×460) are scaled to
+/// screen units before centering within the target monitor's
 /// work area.
 pub fn center_on_screen(window: &PaletteWindow) {
     // Logical palette size, matching the Slint component.
-    let scale = window.window().scale_factor().max(0.1);
+    let scale = screen::units_per_logical_pixel(window.window().scale_factor()).max(0.1);
     let win_w_phys = (560.0 * scale).round() as i32;
     let win_h_phys = (460.0 * scale).round() as i32;
 
@@ -206,10 +207,9 @@ pub fn center_on_screen(window: &PaletteWindow) {
 
     let x = work.left + (work.width() - win_w_phys) / 2;
     let y = work.top + (work.height() - win_h_phys) / 2;
-    window.window().set_position(slint::PhysicalPosition::new(
-        x.max(work.left),
-        y.max(work.top),
-    ));
+    window
+        .window()
+        .set_position(screen::window_position(x.max(work.left), y.max(work.top)));
 }
 
 /// Raise the palette to the top of the Z-order and give it foreground

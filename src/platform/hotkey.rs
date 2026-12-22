@@ -11,18 +11,42 @@
 //! `HotkeyService` instances and matching incoming `event.id` against each
 //! service's `current_id()`.
 
+use std::sync::Arc;
+
 use anyhow::{anyhow, Context, Result};
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 
+/// A new manager per service, as each owns its hidden message window.
+#[cfg(not(target_os = "macos"))]
+fn manager() -> global_hotkey::Result<Arc<GlobalHotKeyManager>> {
+    GlobalHotKeyManager::new().map(Arc::new)
+}
+
+/// One manager for all services: macOS refuses to install the same event
+/// handler twice, so creating a second manager fails.
+#[cfg(target_os = "macos")]
+fn manager() -> global_hotkey::Result<Arc<GlobalHotKeyManager>> {
+    use std::sync::{Mutex, Weak};
+
+    static SHARED: Mutex<Weak<GlobalHotKeyManager>> = Mutex::new(Weak::new());
+    let mut shared = SHARED.lock().unwrap();
+    if let Some(manager) = shared.upgrade() {
+        return Ok(manager);
+    }
+    let manager = Arc::new(GlobalHotKeyManager::new()?);
+    *shared = Arc::downgrade(&manager);
+    Ok(manager)
+}
+
 pub struct HotkeyService {
-    manager: GlobalHotKeyManager,
+    manager: Arc<GlobalHotKeyManager>,
     current: Option<HotKey>,
 }
 
 impl HotkeyService {
     pub fn new() -> Result<Self> {
-        let manager = GlobalHotKeyManager::new().context("create GlobalHotKeyManager")?;
+        let manager = manager().context("create GlobalHotKeyManager")?;
         Ok(Self {
             manager,
             current: None,
@@ -59,10 +83,22 @@ impl HotkeyService {
     }
 }
 
+/// The shared manager may outlive this service, so it can't be left to
+/// release the hotkey.
+#[cfg(target_os = "macos")]
+impl Drop for HotkeyService {
+    fn drop(&mut self) {
+        if let Err(e) = self.unregister_current() {
+            tracing::debug!("release hotkey: {e:#}");
+        }
+    }
+}
+
 /// Parse a spec like `"Ctrl+Shift+Space"` into a `HotKey`.
 ///
 /// Accepted modifier tokens (case-insensitive): `ctrl`, `control`, `shift`,
-/// `alt`, `meta`, `super`, `win`, `windows`.
+/// `alt`, `option`, `opt`, `meta`, `super`, `win`, `windows`, `cmd`, `command`.
+/// On macOS `ctrl` is the Control key, never Command.
 /// Accepted key tokens: `Space`, `Enter/Return`, `Tab`, `Esc/Escape`,
 /// `Backspace`, `Delete/Del`, `Home`, `End`, `PageUp/PageDown`,
 /// arrow keys, function keys `F1..F12`, letters `A..Z`, digits `0..9`.
@@ -77,8 +113,10 @@ pub fn parse_hotkey_spec(spec: &str) -> Result<HotKey> {
         match token.to_ascii_lowercase().as_str() {
             "ctrl" | "control" => modifiers.insert(Modifiers::CONTROL),
             "shift" => modifiers.insert(Modifiers::SHIFT),
-            "alt" => modifiers.insert(Modifiers::ALT),
-            "meta" | "super" | "win" | "windows" => modifiers.insert(Modifiers::META),
+            "alt" | "option" | "opt" => modifiers.insert(Modifiers::ALT),
+            "meta" | "super" | "win" | "windows" | "cmd" | "command" => {
+                modifiers.insert(Modifiers::META)
+            }
             other => {
                 key =
                     Some(parse_key_token(other).ok_or_else(|| {
@@ -196,6 +234,19 @@ mod tests {
     fn parses_lowercase_alt_f12() {
         let h = parse_hotkey_spec("alt+f12").unwrap();
         assert!(h.matches(Modifiers::ALT, Code::F12));
+    }
+
+    #[test]
+    fn parses_mac_modifier_names() {
+        for spec in ["cmd+shift+space", "Command+Shift+Space"] {
+            let h = parse_hotkey_spec(spec).unwrap();
+            // `HotKey` stores META as SUPER.
+            assert!(h.matches(Modifiers::SUPER | Modifiers::SHIFT, Code::Space));
+        }
+        for spec in ["option+f12", "Opt+F12"] {
+            let h = parse_hotkey_spec(spec).unwrap();
+            assert!(h.matches(Modifiers::ALT, Code::F12));
+        }
     }
 
     #[test]

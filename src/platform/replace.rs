@@ -1,10 +1,3 @@
-use std::sync::atomic::Ordering;
-use std::time::Duration;
-
-use crate::core::clipboard::mute_default;
-use crate::platform::input::{ensure_supported, simulate_paste};
-use crate::platform::PASTE_GENERATION;
-
 /// Paste `text` into the currently focused application.
 /// Sets the clipboard to `text`, simulates Ctrl/Cmd+V, then restores the clipboard.
 ///
@@ -19,10 +12,14 @@ use crate::platform::PASTE_GENERATION;
 /// past its snapshot and skips the restore, leaving the second paste's
 /// state intact. Before this, both threads would race to set the
 /// clipboard and one might win with stale data.
+#[cfg(not(target_os = "macos"))]
 pub fn paste_text(text: &str) -> Result<(), String> {
-    // Before anything else: don't replace the user's clipboard when the
-    // keystroke that would consume it can't be sent.
-    ensure_supported().map_err(|e| format!("Paste simulation failed: {e}"))?;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    use crate::core::clipboard::mute_default;
+    use crate::platform::input::simulate_paste;
+    use crate::platform::PASTE_GENERATION;
 
     mute_default();
 
@@ -69,6 +66,18 @@ pub fn paste_text(text: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Paste `text` with Cmd+V into the app that `platform::focus::restore`
+/// brought back, then restore the clipboard with everything it held.
+///
+/// Fails without touching anything when the Accessibility permission is
+/// missing or that app is not in front.
+#[cfg(target_os = "macos")]
+pub fn paste_text(text: &str) -> Result<(), String> {
+    crate::platform::permission::request()
+        .and_then(|()| crate::platform::macos::clipboard::paste_text(text))
+        .map_err(|e| format!("{e:#}"))
+}
+
 // ---------------------------------------------------------------------------
 // Trait implementation
 // ---------------------------------------------------------------------------
@@ -78,7 +87,7 @@ use async_trait::async_trait;
 use super::traits::TextReplace;
 
 /// Production implementation of `TextReplace`. Wraps the existing `paste_text`
-/// function (enigo-based Ctrl+V simulation).
+/// function.
 #[derive(Default)]
 pub struct Replace;
 

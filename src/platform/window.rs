@@ -26,15 +26,49 @@ pub fn bring_to_front(window: &Window, raise: Raise) -> Result<()> {
     imp::bring_to_front(window, raise)
 }
 
+/// Give a window that was just shown the keyboard. Windows does this as part
+/// of `show()`; on macOS the app has to be activated too.
+pub fn focus_for_typing(_window: &Window) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    imp::bring_to_front(_window, Raise::Show)?;
+    Ok(())
+}
+
+/// Prepare the event loop. Call once, before creating any window. Only macOS
+/// needs it: Quill has no Dock icon there.
+pub fn init_event_loop() -> Result<()> {
+    #[cfg(target_os = "macos")]
+    imp::init_event_loop()?;
+    Ok(())
+}
+
+/// Follow a new window's native events. Only macOS needs it: to give the
+/// focus back when Quill's last window closes and, for the overlay
+/// (`is_reference`), to keep `platform::screen`'s scale current.
+pub fn install_hooks(_window: &Window, _is_reference: bool) {
+    #[cfg(target_os = "macos")]
+    imp::install_hooks(_window, _is_reference);
+}
+
 /// Start moving a frameless window with the mouse button currently held.
 pub fn begin_drag(window: &Window) -> Result<()> {
     imp::begin_drag(window)
 }
 
 /// Apply the pencil's native styles: never activated, absent from the
-/// taskbar, and — with `click_through` — transparent to the mouse.
+/// taskbar, and — with `click_through` — transparent to the mouse. Only
+/// Windows has a pencil so far.
 pub fn set_pencil_styles(window: &Window, click_through: bool) -> Result<()> {
-    imp::set_pencil_styles(window, click_through)
+    #[cfg(windows)]
+    return imp::set_pencil_styles(window, click_through);
+    #[cfg(not(windows))]
+    {
+        let _ = (window, click_through);
+        anyhow::bail!(
+            "the pencil window style is not supported on {} yet",
+            std::env::consts::OS
+        )
+    }
 }
 
 #[cfg(windows)]
@@ -116,7 +150,10 @@ mod imp {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+use crate::platform::macos::windows as imp;
+
+#[cfg(not(any(windows, target_os = "macos")))]
 mod imp {
     use anyhow::Result;
     use slint::Window;
@@ -134,9 +171,5 @@ mod imp {
 
     pub fn begin_drag(_window: &Window) -> Result<()> {
         Err(unsupported("dragging a frameless window"))
-    }
-
-    pub fn set_pencil_styles(_window: &Window, _click_through: bool) -> Result<()> {
-        Err(unsupported("the pencil window style"))
     }
 }

@@ -8,7 +8,7 @@ repository = "https://github.com/mariesqu/Quill"
 edition = "2021"
 
 [build-dependencies]
-slint-build = "1.8"
+slint-build = "~1.15"
 resvg       = "0.42"
 # Multi-size .ico generation for the Windows resource icon (Explorer,
 # taskbar, Alt-Tab). Without this the exe ships without an embedded
@@ -20,7 +20,9 @@ winresource = "0.1"
 
 [dependencies]
 # UI
-slint            = { version = "1.8", features = ["compat-1-2", "backend-winit", "renderer-winit-skia", "raw-window-handle-06"] }
+# Pinned to one minor version: `unstable-winit-030` (used by the macOS backend
+# for the activation policy and window events) may change in any minor release.
+slint            = { version = "~1.15", features = ["compat-1-2", "backend-winit", "renderer-winit-skia", "raw-window-handle-06", "unstable-winit-030"] }
 raw-window-handle = { version = "0.6", package = "raw-window-handle" }
 
 # Platform integration
@@ -58,6 +60,49 @@ tracing-appender    = "0.2"
 # its keycode lookup and calls main-thread-only APIs from other threads.
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 enigo            = "0.2"
+
+# Only `src/platform/macos/` may use these crates.
+[target.'cfg(target_os = "macos")'.dependencies]
+dispatch2             = "0.3"
+# Slint's own window backend, for the one switch `BackendSelector` lacks: no
+# default menu bar. Its muda version and tray-icon's define the same
+# Objective-C class, which aborts the process when both are used.
+i-slint-backend-winit = { version = "~1.15", default-features = false, features = ["muda"] }
+objc2                 = "0.6"
+objc2-foundation      = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSData", "NSObject", "NSString"] }
+objc2-app-kit         = { version = "0.3", default-features = false, features = [
+    "std",
+    "libc",
+    "NSApplication",
+    "NSPasteboard",
+    "NSPasteboardItem",
+    "NSResponder",
+    "NSRunningApplication",
+    "NSScreen",
+    "NSView",
+    "NSWindow",
+    "NSWorkspace",
+] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "CFArray",
+    "CFBase",
+    "CFCGTypes",
+    "CFData",
+    "CFDictionary",
+    "CFNumber",
+    "CFString",
+] }
+objc2-core-graphics   = { version = "0.3", default-features = false, features = [
+    "std",
+    "objc2",
+    "CGEvent",
+    "CGEventSource",
+    "CGEventTypes",
+    "CGGeometry",
+    "CGRemoteOperation",
+    "CGWindow",
+] }
 
 # Only `src/platform/` may use this crate; everything else goes through the
 # OS-neutral functions there.

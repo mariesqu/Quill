@@ -11,7 +11,11 @@ pub mod context;
 pub mod dwm_shadow;
 pub mod focus;
 pub mod hotkey;
+#[cfg(not(target_os = "macos"))]
 mod input;
+#[cfg(target_os = "macos")]
+mod macos;
+pub mod permission;
 pub mod replace;
 pub mod screen;
 pub mod selection;
@@ -27,6 +31,7 @@ pub use traits::{
     CaptureResult, CaptureSource, ContextProbe, ScreenRect, TextCapture, TextReplace,
 };
 
+#[cfg(not(target_os = "macos"))]
 use std::sync::atomic::AtomicU64;
 
 /// Paste-back generation counter. Incremented on every `paste_text` call
@@ -34,11 +39,13 @@ use std::sync::atomic::AtomicU64;
 /// captures the current generation and only restores if it still matches
 /// when the 500 ms delay elapses. Two pastes within the delay window
 /// cause the first's snapshot to be stale — it skips the restore and
-/// leaves the second paste's state on the clipboard.
+/// leaves the second paste's state on the clipboard. macOS compares the
+/// pasteboard's change count instead.
+#[cfg(not(target_os = "macos"))]
 pub(crate) static PASTE_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 /// Error returned by operations that have no backend on this system yet.
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub(crate) fn unsupported(operation: &str) -> anyhow::Error {
     anyhow::anyhow!(
         "{operation} is not supported on {} yet",
@@ -46,7 +53,7 @@ pub(crate) fn unsupported(operation: &str) -> anyhow::Error {
     )
 }
 
-#[cfg(all(test, not(windows)))]
+#[cfg(all(test, not(any(windows, target_os = "macos"))))]
 mod tests {
     use super::*;
 
@@ -79,6 +86,11 @@ mod tests {
         assert!(screen::work_area_for_foreground().is_none());
         assert!(screen::cursor_position().is_none());
     }
+}
+
+#[cfg(all(test, not(windows)))]
+mod caret_tests {
+    use super::*;
 
     #[test]
     fn caret_service_is_inert_and_disconnects_its_receiver() {
@@ -88,14 +100,5 @@ mod tests {
             rx.try_recv(),
             Err(std::sync::mpsc::TryRecvError::Disconnected)
         ));
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn simulated_keystrokes_report_missing_backend() {
-        let expected = "simulated copy/paste is not supported on macos yet";
-        assert_eq!(input::ensure_supported().unwrap_err(), expected);
-        assert_eq!(input::simulate_copy().unwrap_err(), expected);
-        assert_eq!(input::simulate_paste().unwrap_err(), expected);
     }
 }

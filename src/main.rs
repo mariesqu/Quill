@@ -35,6 +35,7 @@ fn main() -> Result<()> {
     tracing::info!("Quill boot");
 
     crate::platform::screen::enable_dpi_awareness();
+    crate::platform::window::init_event_loop().context("prepare the event loop")?;
 
     // Build an explicit multi-thread tokio runtime. We cannot use
     // `#[tokio::main]` because Slint takes ownership of the main thread via
@@ -283,12 +284,32 @@ fn main() -> Result<()> {
     // Tray — TrayService wraps tray_icon::TrayIcon which is !Send, so we keep
     // it on the event-loop thread and poll it via a slint::Timer every 75 ms.
     // The `_tray` binding keeps the TrayService alive for the event-loop lifetime.
-    let _tray = build_tray(
-        workspace.as_weak(),
-        palette.as_weak(),
-        engine.clone(),
-        Arc::clone(&state_for_bridge),
-    )?;
+    //
+    // macOS only accepts a status item once the app is running, so there the
+    // tray is built by the first turn of the event loop.
+    let _tray = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let tray_error = std::rc::Rc::new(std::cell::RefCell::new(None));
+    {
+        let slot = std::rc::Rc::clone(&_tray);
+        let tray_error = std::rc::Rc::clone(&tray_error);
+        let workspace = workspace.as_weak();
+        let palette = palette.as_weak();
+        let engine = engine.clone();
+        let state = Arc::clone(&state_for_bridge);
+        let build = move || build_tray(workspace, palette, engine, state);
+        if cfg!(target_os = "macos") {
+            slint::Timer::single_shot(std::time::Duration::ZERO, move || match build() {
+                Ok(tray) => *slot.borrow_mut() = Some(tray),
+                // The tray holds the only Quit command, so don't run without.
+                Err(e) => {
+                    *tray_error.borrow_mut() = Some(e);
+                    let _ = slint::quit_event_loop();
+                }
+            });
+        } else {
+            *slot.borrow_mut() = Some(build()?);
+        }
+    }
 
     // First-run convenience: if the loaded config isn't usable (no API
     // key, unknown provider, etc.), pop the workspace's Settings tab on
@@ -319,6 +340,9 @@ fn main() -> Result<()> {
     // every background subsystem stays alive.
     tracing::info!("Quill ready — entering Slint event loop (hidden, waiting for summon)");
     slint::run_event_loop_until_quit().context("Slint event loop returned an error")?;
+    if let Some(e) = tray_error.take() {
+        return Err(e);
+    }
 
     // Shutdown order matters, and this is the SPECIFIC real bug we fix:
     //
@@ -350,7 +374,7 @@ fn main() -> Result<()> {
     drop(_pencil_proximity_timer);
     drop(_caret_service);
     drop(_pencil_controller);
-    drop(_tray);
+    drop(_tray.take());
     drop(palette);
     drop(overlay);
     drop(workspace);
@@ -514,7 +538,14 @@ fn build_hotkey_listener(
                     let engine = engine.clone();
                     rt.spawn(async move {
                         tracing::debug!("dispatching handle_hotkey");
-                        crate::engine::hotkey_flow::handle_hotkey(engine).await;
+                        crate::engine::hotkey_flow::handle_hotkey(engine.clone()).await;
+                        // Without the permission nothing was captured, which
+                        // looks like an empty selection. Say so on the overlay.
+                        if let Err(e) = crate::platform::permission::check() {
+                            engine.emit(UiEvent::Error {
+                                message: e.to_string(),
+                            });
+                        }
                     });
                 }
             }
