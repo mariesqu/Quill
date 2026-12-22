@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::future::Future;
 use std::sync::{Arc, Mutex};
 
 // Note on `.lock().unwrap()` throughout this module: release builds set
@@ -9,8 +9,6 @@ use std::sync::{Arc, Mutex};
 // something to recover from. `parking_lot::Mutex` would also work here
 // but adds a dependency for a guarantee we already have from the abort
 // policy.
-
-use tokio::sync::oneshot;
 
 use crate::core::config::Config;
 use crate::core::modes::{ChainConfig, ModeConfig};
@@ -24,8 +22,10 @@ pub mod tutor_flow;
 
 use tokio::sync::mpsc;
 
+use crate::platform::context::AppContext;
 use crate::platform::traits::{ContextProbe, TextCapture, TextReplace};
 use crate::providers::Provider;
+use crate::state::app_state::{Operation, ToastKind};
 use crate::state::{AppState, UiEvent};
 
 /// Cheap-to-clone handle to the running engine. Internally an `Arc<EngineInner>`.
@@ -46,32 +46,6 @@ pub(crate) struct EngineInner {
     pub(crate) replace: Arc<dyn TextReplace>,
     pub(crate) context: Arc<dyn ContextProbe>,
     pub(crate) provider: Arc<dyn Provider>,
-
-    pub(crate) cancel_tx: Mutex<Option<oneshot::Sender<()>>>,
-    /// Dedicated cancel for the in-flight `compare_modes` operation.
-    /// Compare has its OWN cancellation lifecycle distinct from the
-    /// single-stream `cancel_tx` above: a compare runs two silent
-    /// streams concurrently via `tokio::join!`, and a user-initiated
-    /// cancel must terminate both arms simultaneously.
-    pub(crate) compare_cancel_tx: Mutex<Option<oneshot::Sender<()>>>,
-    /// Dedicated cancel for the in-flight tutor flow (explain / generate
-    /// lesson). Same lifecycle shape as `compare_cancel_tx`: one sender
-    /// per in-flight operation, taken by `cancel_stream` to terminate the
-    /// tutor's silent streams without affecting an unrelated single or
-    /// compare stream that might also be running.
-    pub(crate) tutor_cancel_tx: Mutex<Option<oneshot::Sender<()>>>,
-    /// Set by `cancel_stream_user` (CANCEL button in the overlay) and cleared
-    /// by the cancel arm of whichever stream observes it. Esc uses the silent
-    /// Dismiss path (`UiCommand::Dismiss` → engine-chained `cancel_stream()`),
-    /// which does NOT touch this flag. Differentiates a
-    /// user-initiated cancel — which must surface a "Cancelled" toast and
-    /// clear UI flags via `StreamCancelled` — from an engine-chained
-    /// cancel fired at the start of `execute_mode` / `execute_chain` /
-    /// `compare_modes` / `Dismiss` to abort the previous in-flight stream
-    /// before launching a new one (those must NOT emit StreamCancelled:
-    /// doing so would wipe the newly-starting stream's buffer and surface
-    /// a spurious toast).
-    pub(crate) user_cancel_flag: AtomicBool,
 
     /// Serializes disk writes to `user.yaml`. `save_user_config` does a
     /// load → merge → write cycle with no file-level lock, so two concurrent
@@ -105,10 +79,6 @@ impl Engine {
                 replace,
                 context,
                 provider,
-                cancel_tx: Mutex::new(None),
-                compare_cancel_tx: Mutex::new(None),
-                tutor_cancel_tx: Mutex::new(None),
-                user_cancel_flag: AtomicBool::new(false),
                 config_write_lock: tokio::sync::Mutex::new(()),
             }),
         }
@@ -132,126 +102,75 @@ impl Engine {
         self.inner.config.tutor.enabled && self.history_enabled()
     }
 
-    /// Fire every in-flight cancel channel. Returns `true` only if at
-    /// least one sender's receiver was still alive to observe the
-    /// signal. Does NOT touch `user_cancel_flag` — flag management is
-    /// the caller's job (`cancel_stream` clears it, `cancel_stream_user`
-    /// sets it).
-    ///
-    /// Counting `fired` only on `send().is_ok()` matters because slots
-    /// can legitimately hold stale senders after natural completion
-    /// (compare + single + tutor all leave the slot populated; the
-    /// install paths are fire-before-replace so the stale sender is
-    /// drained safely on the NEXT install). If we counted stale takes,
-    /// `cancel_stream_user` would report fired=true on idle cancels and
-    /// the leaked `user_cancel_flag` would stick, bleeding into the
-    /// next unrelated stream's cancel arm.
-    fn fire_all_cancels(&self) -> bool {
-        // No current caller holds two of these slot mutexes simultaneously —
-        // each is locked, taken, and dropped before the next. This order is
-        // declared prophylactically for future contributors: if you ever need
-        // to hold more than one, acquire in the order cancel_tx →
-        // compare_cancel_tx → tutor_cancel_tx to avoid potential deadlock.
-        let mut fired = false;
-        if let Some(tx) = self.inner.cancel_tx.lock().unwrap().take() {
-            if tx.send(()).is_ok() {
-                fired = true;
-            }
-        }
-        // Also cancel any in-flight compare operation. Compare's two
-        // silent streams don't install the single-stream cancel_tx, so
-        // without this the user's cancel would only affect single
-        // streams and leave compare running in the background.
-        if let Some(tx) = self.inner.compare_cancel_tx.lock().unwrap().take() {
-            if tx.send(()).is_ok() {
-                fired = true;
-            }
-        }
-        // Same reasoning for the tutor flow — explain/generate-lesson run
-        // silent streams that the base cancel_tx never sees.
-        if let Some(tx) = self.inner.tutor_cancel_tx.lock().unwrap().take() {
-            if tx.send(()).is_ok() {
-                fired = true;
-            }
-        }
-        fired
+    // ── Operations ────────────────────────────────────────────────────────
+    //
+    // Every mode, chain, compare and tutor request is an `Operation`, taken
+    // before its first await. Whoever starts, cancels or dismisses only
+    // updates `AppState` under its lock; that alone makes the old operation
+    // stale. A stale operation is harmless in two ways:
+    //   - `until_stopped` drops its future at the next await, which also
+    //     closes a pending connection;
+    //   - `if_current` refuses its state writes and events.
+    // Events that belong to a state change are emitted under the lock, so the
+    // UI receives them in the order the state changed.
+
+    /// Start a mode, chain or compare. Silently ends whatever was running.
+    fn start_primary(&self, mode: &str, language: &str) -> Operation {
+        let mut s = self.state().lock().unwrap();
+        s.tutor.stop();
+        let op = s.begin_stream(mode, language);
+        self.emit(UiEvent::StreamStart {
+            mode: mode.to_string(),
+            language: language.to_string(),
+        });
+        op
     }
 
-    /// Engine-initiated cancel. Fires the three cancel channels WITHOUT
-    /// setting the user-cancel flag.
-    ///
-    /// Callers: `execute_mode`, `execute_chain`, `compare_modes`, and the
-    /// `Dismiss` handler. The chained-start paths need to abort any previous
-    /// in-flight stream before launching a new one; `Dismiss` drops an open
-    /// overlay without leaving a zombie stream behind. A StreamCancelled
-    /// emission here would wipe the newly-starting stream's UI state
-    /// (buffer, flags) and surface a spurious "Cancelled" toast on
-    /// workspace/palette, so this path stays silent.
-    ///
-    /// CRITICAL: clears `user_cancel_flag` BEFORE firing. Two leak paths
-    /// this guards against:
-    ///   1. Rapid CANCEL → Mode B: user hits CANCEL (flag=true, channel
-    ///      fired), then immediately selects Mode B. Mode A's cancel arm
-    ///      wakes on another worker AFTER begin_stream/StreamStart(B) —
-    ///      if the flag were still true it would emit StreamCancelled
-    ///      and wipe Mode B's fresh buffer.
-    ///   2. Natural completion race: a stream ends the same microsecond
-    ///      the user hits CANCEL. The stream-end arm wins the `select!`
-    ///      and exits, but cancel_stream_user's `store(true)` already
-    ///      landed. The flag leaks — the next engine-chained cancel
-    ///      would inherit it. Clearing here breaks that inheritance.
-    ///
-    /// Returns `true` if any cancel channel actually fired a sender —
-    /// i.e. a stream was in flight and its cancel arm WILL observe the
-    /// (now-false) flag.
-    #[must_use = "cancel_stream returns whether a cancel was delivered — ignore with `let _ = ...` if intentional"]
-    pub fn cancel_stream(&self) -> bool {
-        self.inner.user_cancel_flag.store(false, Ordering::Release);
-        self.fire_all_cancels()
+    /// Drive a primary operation, reporting its error if it is still current.
+    async fn run_primary(&self, op: &Operation, work: impl Future<Output = Result<(), String>>) {
+        if let Some(Err(message)) = until_stopped(op, work).await {
+            let _ = self.if_current(op, |s| {
+                s.fail_stream(&message);
+                self.emit(UiEvent::StreamError {
+                    message: message.clone(),
+                });
+            });
+        }
     }
 
-    /// User-initiated cancel (CANCEL button in the overlay; dispatched via
-    /// `UiCommand::CancelStream`). The flag must be set BEFORE firing the
-    /// cancel channels — the receiving cancel arm runs on another task
-    /// and can wake up as soon as `tx.send` completes, so setting the
-    /// flag after the send is a real race (the arm might read the old
-    /// `false`).
-    ///
-    /// Never drains the flag on a no-op. An idle cancel (nothing in flight)
-    /// LEAKS `user_cancel_flag = true` until consumed by either:
-    ///   (a) the next engine-chained `cancel_stream()` — invoked by
-    ///       `execute_mode`, `execute_chain`, `compare_modes`, and the
-    ///       `Dismiss` handler before they launch a new flow; or
-    ///   (b) an explicit `take_user_cancel()` drain at a stream entry
-    ///       point — `run_single_stream` closes the execute_mode →
-    ///       set_cancel_tx gap; the tutor entry points (`explain_entry` /
-    ///       `generate_lesson`) drain pre-install AND post-install to
-    ///       catch cancels landing in the predecessor-fire window.
-    /// The leak is acceptable because every subsequent user-triggered
-    /// operation drains it before proceeding.
-    ///
-    /// The previous "first_setter && !fired → drain" shortcut destroyed
-    /// cancel signals that arrived during the stream-setup gap between
-    /// `cancel_stream()` draining all slots and `set_cancel_tx()`
-    /// installing a fresh sender: `fire_all_cancels` returned false
-    /// (nothing live), the drain branch fired, and the subsequent
-    /// stream's post-install `take_user_cancel` read false — user's
-    /// cancel lost. That gap can span TTFT (tens of ms to seconds), so
-    /// the shortcut traded idle-leak hygiene for correctness on the hot
-    /// path.
-    #[must_use = "cancel_stream_user returns whether a cancel was delivered — ignore with `let _ = ...` if intentional"]
-    pub fn cancel_stream_user(&self) -> bool {
-        self.inner.user_cancel_flag.store(true, Ordering::Release);
-        self.fire_all_cancels()
+    /// Run `f` on the state only if the primary operation `op` is still
+    /// current. The error just unwinds the stale operation: `run_primary`
+    /// never shows it.
+    pub(crate) fn if_current<R>(
+        &self,
+        op: &Operation,
+        f: impl FnOnce(&mut AppState) -> R,
+    ) -> Result<R, String> {
+        let mut s = self.state().lock().unwrap();
+        if s.primary.is_current(op) {
+            Ok(f(&mut s))
+        } else {
+            Err("superseded".into())
+        }
     }
 
-    /// Consume the user-cancel flag. Returns `true` only when the cancel
-    /// was user-initiated — the stream cancel arms use this to decide
-    /// whether to emit `UiEvent::StreamCancelled` (clear UI + toast) or
-    /// exit silently so the chained next-stream's `StreamStart` owns the
-    /// UI reset.
-    pub(crate) fn take_user_cancel(&self) -> bool {
-        self.inner.user_cancel_flag.swap(false, Ordering::AcqRel)
+    /// User-initiated cancel (CANCEL button in the overlay). Takes effect
+    /// before it returns, whatever the operation is waiting for.
+    ///
+    /// Cancelling a tutor alone shows only a toast: `StreamCancelled` would
+    /// clear the finished primary result the tutor is explaining.
+    pub fn cancel_stream_user(&self) {
+        let mut s = self.state().lock().unwrap();
+        let tutor = s.tutor.stop();
+        if s.is_streaming {
+            s.stop_stream();
+            self.emit(UiEvent::StreamCancelled);
+        } else if tutor {
+            self.emit(UiEvent::Toast {
+                kind: ToastKind::Info,
+                message: "Cancelled".into(),
+            });
+        }
     }
 
     /// Send a `UiEvent`. Drops silently if the receiver has been closed
@@ -276,19 +195,13 @@ impl Engine {
         &self.inner.provider
     }
 
-    /// Fire-before-replace install of the single-stream cancel channel.
-    /// A stale sender left in the slot (natural-completion path no
-    /// longer drains it — see streaming::run_single_stream) is fired on
-    /// the next install; its receiver has been dropped so the send
-    /// fails harmlessly. This avoids the clobber class where a
-    /// successor stream B's install could have its Sender stolen by
-    /// predecessor A's manual cleanup.
-    pub(crate) fn set_cancel_tx(&self, tx: oneshot::Sender<()>) {
-        let mut slot = self.inner.cancel_tx.lock().unwrap();
-        if let Some(old) = slot.take() {
-            let _ = old.send(());
-        }
-        *slot = Some(tx);
+    /// Resolve the active app context. The FFI behind it can block for tens
+    /// of ms, so never call this with the state locked.
+    async fn resolve_context(&self) -> AppContext {
+        let probe = self.context().clone();
+        tokio::task::spawn_blocking(move || probe.active_context())
+            .await
+            .unwrap_or_default()
     }
 
     pub async fn execute_mode(
@@ -297,59 +210,23 @@ impl Engine {
         language: String,
         extra_instruction: Option<String>,
     ) {
-        let _ = self.cancel_stream();
-
-        {
-            let mut s = self.state().lock().unwrap();
-            s.begin_stream(&mode, &language);
-        }
-
-        self.emit(UiEvent::StreamStart {
-            mode: mode.clone(),
-            language: language.clone(),
-        });
-
-        // Resolve active context OUTSIDE any lock — FFI can block for tens of ms.
-        let ctx_probe = self.context().clone();
-        let ctx = tokio::task::spawn_blocking(move || ctx_probe.active_context())
-            .await
-            .unwrap_or_default();
-
-        let (original, system, user, history_en, tutor_en) = {
-            let s = self.state().lock().unwrap();
-            let built = crate::core::prompt::build_prompt(
-                &s.selected_text,
+        let op = self.start_primary(&mode, &language);
+        self.run_primary(&op, async {
+            let ctx = self.resolve_context().await;
+            let original = self.if_current(&op, |s| s.selected_text.clone())?;
+            let (system, user) = crate::core::prompt::build_prompt(
+                &original,
                 &mode,
                 self.modes(),
                 &ctx,
                 &language,
                 &self.config().persona,
                 extra_instruction.as_deref(),
-            );
-            match built {
-                Ok((sys, usr)) => (
-                    s.selected_text.clone(),
-                    sys,
-                    usr,
-                    self.history_enabled(),
-                    self.tutor_enabled(),
-                ),
-                Err(err) => {
-                    drop(s);
-                    self.state().lock().unwrap().fail_stream(&err);
-                    self.emit(UiEvent::StreamError { message: err });
-                    return;
-                }
-            }
-        };
-
-        let engine = self.clone();
-        if let Some(full_text) = streaming::run_single_stream(engine.clone(), system, user).await {
-            streaming::finalize_result(
-                engine, &original, &full_text, &mode, &language, history_en, tutor_en,
-            )
-            .await;
-        }
+            )?;
+            let text = streaming::run_single_stream(self, &op, &system, &user).await?;
+            streaming::finalize_result(self, &op, &original, &text, &mode, &language).await
+        })
+        .await;
     }
 
     pub async fn execute_chain(
@@ -358,125 +235,66 @@ impl Engine {
         language: String,
         extra_instruction: Option<String>,
     ) {
-        let _ = self.cancel_stream();
-
         let steps = match self.chains().get(&chain_id).map(|c| c.steps.clone()) {
             Some(s) if !s.is_empty() => s,
             _ => {
-                let msg = format!("Unknown or empty chain: {chain_id}");
-                self.state().lock().unwrap().fail_stream(&msg);
-                self.emit(UiEvent::StreamError { message: msg });
+                let message = format!("Unknown or empty chain: {chain_id}");
+                let mut s = self.state().lock().unwrap();
+                s.tutor.stop();
+                s.fail_stream(&message);
+                self.emit(UiEvent::StreamError { message });
                 return;
             }
         };
 
         let total = steps.len();
-        let chain_original = self.state().lock().unwrap().selected_text.clone();
-        let mut current_text = chain_original.clone();
+        let chain_mode = format!("chain:{chain_id}");
+        let op = self.start_primary(&chain_mode, &language);
+        self.run_primary(&op, async {
+            // Resolve context once — the active app doesn't change mid-chain.
+            let ctx = self.resolve_context().await;
+            // `selected_text` keeps the user's selection for the whole chain;
+            // the text passed between steps stays local.
+            let original = self.if_current(&op, |s| s.selected_text.clone())?;
+            let mut text = original.clone();
 
-        // Resolve context once — the active app doesn't change mid-chain.
-        let ctx_probe = self.context().clone();
-        let ctx = tokio::task::spawn_blocking(move || ctx_probe.active_context())
-            .await
-            .unwrap_or_default();
+            for (idx, step_mode) in steps.iter().enumerate() {
+                self.if_current(&op, |s| {
+                    if idx > 0 {
+                        // The UI clears its own copy of the buffer on
+                        // StreamStart.
+                        s.stream_buffer.clear();
+                        self.emit(UiEvent::StreamStart {
+                            mode: chain_mode.clone(),
+                            language: language.clone(),
+                        });
+                    }
+                    s.chain_progress = Some(crate::state::ChainProgress {
+                        step: idx + 1,
+                        total,
+                        mode: step_mode.clone(),
+                    });
+                    self.emit(UiEvent::ChainProgress {
+                        step: idx + 1,
+                        total,
+                        mode: step_mode.clone(),
+                    });
+                })?;
 
-        {
-            let mut s = self.state().lock().unwrap();
-            s.begin_stream(&format!("chain:{chain_id}"), &language);
-        }
-
-        self.emit(UiEvent::StreamStart {
-            mode: format!("chain:{chain_id}"),
-            language: language.clone(),
-        });
-
-        // Cleanup helper — must run on EVERY exit path (success, cancel,
-        // prompt-build error) so the user's original selection and a clean
-        // chain_progress are always restored. A scope-local closure keeps
-        // the logic in one place without requiring a full guard type.
-        let restore_session = |engine: &Engine, original: &str| {
-            let mut s = engine.state().lock().unwrap();
-            s.selected_text = original.to_string();
-            s.chain_progress = None;
-        };
-
-        for (idx, step_mode) in steps.iter().enumerate() {
-            self.emit(UiEvent::ChainProgress {
-                step: idx + 1,
-                total,
-                mode: step_mode.clone(),
-            });
-            {
-                let mut s = self.state().lock().unwrap();
-                s.chain_progress = Some(crate::state::ChainProgress {
-                    step: idx + 1,
-                    total,
-                    mode: step_mode.clone(),
-                });
-                // The next step's input is the previous step's output.
-                s.selected_text = current_text.clone();
-            }
-
-            let (system, user) = {
-                let s = self.state().lock().unwrap();
-                let built = crate::core::prompt::build_prompt(
-                    &current_text,
+                let (system, user) = crate::core::prompt::build_prompt(
+                    &text,
                     step_mode,
                     self.modes(),
                     &ctx,
                     &language,
                     &self.config().persona,
-                    if idx == 0 {
-                        extra_instruction.as_deref()
-                    } else {
-                        None
-                    },
-                );
-                match built {
-                    Ok(p) => p,
-                    Err(err) => {
-                        drop(s);
-                        self.state().lock().unwrap().fail_stream(&err);
-                        self.emit(UiEvent::StreamError { message: err });
-                        // Restore before bailing so a retry sees the right
-                        // selection — previously the chain's intermediate
-                        // step text was left in selected_text.
-                        restore_session(self, &chain_original);
-                        return;
-                    }
-                }
-            };
-
-            match streaming::run_single_stream(self.clone(), system, user).await {
-                Some(text) => current_text = text,
-                None => {
-                    // Cancelled or errored mid-chain. Same restoration — we
-                    // must not leave the user's selection pointing at an
-                    // intermediate step's output.
-                    restore_session(self, &chain_original);
-                    return;
-                }
+                    extra_instruction.as_deref().filter(|_| idx == 0),
+                )?;
+                text = streaming::run_single_stream(self, &op, &system, &user).await?;
             }
-        }
 
-        // Restore the original selection so a follow-up retry operates on
-        // what the user selected, not the last intermediate step's input.
-        let (history_en, tutor_en) = {
-            let mut s = self.state().lock().unwrap();
-            s.selected_text = chain_original.clone();
-            s.chain_progress = None;
-            (self.history_enabled(), self.tutor_enabled())
-        };
-
-        streaming::finalize_result(
-            self.clone(),
-            &chain_original,
-            &current_text,
-            &format!("chain:{chain_id}"),
-            &language,
-            history_en,
-            tutor_en,
-        )
+            streaming::finalize_result(self, &op, &original, &text, &chain_mode, &language).await
+        })
         .await;
     }
 
@@ -521,23 +339,7 @@ impl Engine {
                     // pane already shows "No explanation yet" copy).
                     return;
                 }
-                // History calls are blocking SQLite; run on the blocking
-                // pool so we don't stall a tokio worker.
-                let entry_res = tokio::task::spawn_blocking(move || {
-                    crate::core::history::get_entry(resolved_id)
-                })
-                .await;
-                if let Ok(Ok(entry)) = entry_res {
-                    tutor_flow::explain_entry(
-                        self.clone(),
-                        entry.id,
-                        entry.original_text,
-                        entry.output_text,
-                        entry.mode.unwrap_or_default(),
-                        entry.language.unwrap_or_default(),
-                    )
-                    .await;
-                }
+                tutor_flow::explain_stored_entry(self, resolved_id).await;
             }
             GenerateLesson { period } => {
                 tutor_flow::generate_lesson(self.clone(), period).await;
@@ -588,22 +390,15 @@ impl Engine {
                 }
             }
             CancelStream => {
-                let _ = self.cancel_stream_user();
+                self.cancel_stream_user();
             }
             Dismiss => {
                 // Overlay-only dismiss. The workspace has its own close
                 // path (window X / Esc call window.hide() directly on the
                 // Slint side — no engine round-trip needed).
-                let _ = self.cancel_stream();
-                {
-                    let mut s = self.state().lock().unwrap();
-                    s.is_streaming = false;
-                    // Also clear is_done — leaving it latched means the
-                    // next summon boots with a stale "done" flag until
-                    // begin_stream clears it, and the bridge's DismissOverlay
-                    // handler already clears both UI flags via apply_to_all.
-                    s.is_done = false;
-                }
+                let mut s = self.state().lock().unwrap();
+                s.tutor.stop();
+                s.stop_stream();
                 self.emit(crate::state::UiEvent::DismissOverlay);
             }
             DismissWorkspace => {
@@ -781,6 +576,16 @@ impl Engine {
                 }
             }
         }
+    }
+}
+
+/// Drive `work` until it finishes or `op` stops being current, whichever comes
+/// first. `None` means stopped; `work` has then been dropped where it stood.
+pub(crate) async fn until_stopped<T>(op: &Operation, work: impl Future<Output = T>) -> Option<T> {
+    tokio::select! {
+        biased;
+        _ = op.stopped() => None,
+        out = work => Some(out),
     }
 }
 

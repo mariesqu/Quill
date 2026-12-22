@@ -7,14 +7,17 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use tokio::sync::{mpsc, Mutex as TokioMutex};
 
-use common::fakes::{FakeCapture, FakeContext, FakeProvider, FakeReplace};
+use common::fakes::{
+    ContextGate, ControlledProvider, FakeCapture, FakeContext, FakeProvider, FakeReplace,
+    GatedContext, ProviderCall,
+};
 
 use quill::core::config::Config;
 use quill::core::modes::{ChainConfig, ModeConfig};
 use quill::engine::Engine;
 use quill::platform::traits::{ContextProbe, TextCapture, TextReplace};
 use quill::providers::Provider;
-use quill::state::{AppState, UiCommand, UiEvent};
+use quill::state::{AppState, ToastKind, UiCommand, UiEvent};
 
 /// Process-wide async mutex that serialises all `handle_hotkey` calls across
 /// parallel integration tests. `HOTKEY_BUSY` is a process-level static, so
@@ -86,12 +89,25 @@ fn build_harness(
     context: Arc<dyn ContextProbe>,
     provider: Arc<dyn Provider>,
 ) -> Harness {
+    build_harness_with(test_config(), capture, context, provider)
+}
+
+fn build_harness_with(
+    config: Config,
+    capture: Arc<dyn TextCapture>,
+    context: Arc<dyn ContextProbe>,
+    provider: Arc<dyn Provider>,
+) -> Harness {
+    // Every history call now fails before touching the disk, so no test can
+    // reach the real ~/.quill even with history enabled.
+    quill::core::history::HISTORY_USABLE.store(false, std::sync::atomic::Ordering::Release);
+
     let (tx, rx) = mpsc::unbounded_channel::<UiEvent>();
     let state = Arc::new(Mutex::new(AppState::new()));
     let replace = Arc::new(FakeReplace::default());
     let replace_dyn: Arc<dyn TextReplace> = replace.clone();
     let engine = Engine::new(
-        test_config(),
+        config,
         test_modes(),
         test_chains(),
         state.clone(),
@@ -341,4 +357,734 @@ async fn confirm_replace_pastes_last_result() {
     h.engine.handle_command(UiCommand::ConfirmReplace).await;
 
     assert_eq!(h.replace.last().as_deref(), Some("Hola mundo"));
+}
+
+// ── Cancellation and supersession ─────────────────────────────────────────
+
+/// Await something the engine must do. The timeout only bounds a failure.
+async fn within<T>(what: &str, fut: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(std::time::Duration::from_secs(5), fut)
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for {what}"))
+}
+
+/// Let every runnable task run until it waits for something. Enough because
+/// `#[tokio::test]` is single-threaded and the fakes never use timers.
+async fn settle() {
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+}
+
+/// What the UI shows, following the rules of `ui::bridge`.
+#[derive(Default)]
+struct Ui {
+    streaming: bool,
+    done: bool,
+    buffer: String,
+    result: String,
+}
+
+/// Harness with a `ControlledProvider`, "Hello" selected, and commands
+/// running as separate tasks like in `main.rs`.
+struct Live {
+    h: Harness,
+    calls: mpsc::UnboundedReceiver<ProviderCall>,
+    ui: Ui,
+}
+
+impl Live {
+    fn new() -> Self {
+        Self::with(test_config(), Arc::new(FakeContext::default()))
+    }
+
+    fn gated() -> (Self, ContextGate) {
+        let (context, gate) = GatedContext::new();
+        (Self::with(test_config(), Arc::new(context)), gate)
+    }
+
+    fn with(config: Config, context: Arc<dyn ContextProbe>) -> Self {
+        let (provider, calls) = ControlledProvider::new();
+        let h = build_harness_with(
+            config,
+            Arc::new(FakeCapture::with_text("Captured")),
+            context,
+            Arc::new(provider),
+        );
+        h.state.lock().unwrap().selected_text = "Hello".into();
+        Self {
+            h,
+            calls,
+            ui: Ui::default(),
+        }
+    }
+
+    fn spawn(&self, cmd: UiCommand) -> tokio::task::JoinHandle<()> {
+        let engine = self.h.engine.clone();
+        tokio::spawn(async move { engine.handle_command(cmd).await })
+    }
+
+    async fn call(&mut self) -> ProviderCall {
+        within("a provider call", self.calls.recv()).await.unwrap()
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, AppState> {
+        self.h.state.lock().unwrap()
+    }
+
+    /// Settle, apply all pending events to `ui` and return them.
+    async fn events(&mut self) -> Vec<UiEvent> {
+        settle().await;
+        let mut out = Vec::new();
+        while let Ok(event) = self.h.rx.try_recv() {
+            match &event {
+                UiEvent::StreamStart { .. } => {
+                    self.ui.streaming = true;
+                    self.ui.done = false;
+                    self.ui.buffer.clear();
+                }
+                UiEvent::StreamChunk { .. } => {
+                    let buffer = self.state().stream_buffer.clone();
+                    self.ui.buffer = buffer;
+                }
+                UiEvent::StreamDone { full_text, .. } => {
+                    self.ui.streaming = false;
+                    self.ui.done = true;
+                    self.ui.buffer = full_text.clone();
+                    self.ui.result = full_text.clone();
+                }
+                UiEvent::StreamError { .. } => {
+                    self.ui.streaming = false;
+                    self.ui.done = false;
+                }
+                UiEvent::StreamCancelled | UiEvent::DismissOverlay => {
+                    self.ui.streaming = false;
+                    self.ui.done = false;
+                    self.ui.buffer.clear();
+                }
+                _ => {}
+            }
+            out.push(event);
+        }
+        out
+    }
+
+    async fn no_provider_call(&mut self) {
+        settle().await;
+        if let Ok(call) = self.calls.try_recv() {
+            panic!("unexpected provider call: {}", call.user);
+        }
+    }
+}
+
+fn mode(id: &str) -> UiCommand {
+    UiCommand::ExecuteMode {
+        mode: id.into(),
+        language: "auto".into(),
+        extra: None,
+    }
+}
+
+fn chain() -> UiCommand {
+    UiCommand::ExecuteChain {
+        chain_id: "polish".into(),
+        language: "auto".into(),
+        extra: None,
+    }
+}
+
+fn compare(a: &str, b: &str) -> UiCommand {
+    UiCommand::CompareModes {
+        mode_a: a.into(),
+        mode_b: b.into(),
+        language: "auto".into(),
+        extra: None,
+    }
+}
+
+/// Short names for the events of one stream, with their text.
+fn trace(events: &[UiEvent]) -> Vec<String> {
+    events
+        .iter()
+        .map(|e| match e {
+            UiEvent::StreamStart { mode, .. } => format!("start {mode}"),
+            UiEvent::StreamChunk { text } => format!("chunk {text}"),
+            UiEvent::StreamDone { full_text, .. } => format!("done {full_text}"),
+            UiEvent::StreamError { message } => format!("error {message}"),
+            UiEvent::StreamCancelled => "cancelled".into(),
+            UiEvent::DismissOverlay => "dismiss".into(),
+            UiEvent::ChainProgress { step, total, mode } => {
+                format!("step {step}/{total} {mode}")
+            }
+            UiEvent::ComparisonResult {
+                result_a, result_b, ..
+            } => format!("compared {result_a} | {result_b}"),
+            UiEvent::Toast { kind, message } => format!("toast {kind:?} {message}"),
+            UiEvent::ShowOverlay { text, .. } => format!("show {text}"),
+            other => format!("{other:?}"),
+        })
+        .collect()
+}
+
+// Defect 1
+
+#[tokio::test]
+async fn predecessor_connecting_after_its_successor_stays_silent() {
+    let mut t = Live::new();
+    let a_task = t.spawn(mode("rewrite"));
+    let mut a = t.call().await;
+    let b_task = t.spawn(mode("translate"));
+    let mut b = t.call().await;
+    b.connect();
+    b.chunk("b1 ");
+    settle().await;
+
+    a.connect();
+    a.chunk("A TEXT");
+    settle().await;
+    b.chunk("b2");
+    drop((a, b));
+    within("both streams", async { (a_task.await, b_task.await) })
+        .await
+        .0
+        .unwrap();
+
+    let events = t.events().await;
+    assert_eq!(
+        trace(&events),
+        [
+            "start rewrite",
+            "start translate",
+            "chunk b1 ",
+            "chunk b2",
+            "done b1 b2"
+        ]
+    );
+    let s = t.state();
+    assert_eq!(s.last_result, "b1 b2");
+    assert_eq!(s.stream_buffer, "b1 b2");
+    assert!(s.is_done && !s.is_streaming);
+}
+
+#[tokio::test]
+async fn predecessor_connecting_before_its_successor_stays_silent() {
+    let mut t = Live::new();
+    t.spawn(mode("rewrite"));
+    let mut a = t.call().await;
+    t.spawn(mode("translate"));
+    let b = t.call().await;
+    a.connect();
+    a.chunk("A TEXT");
+    settle().await;
+    assert!(t.state().is_streaming);
+    assert_eq!(t.state().stream_buffer, "");
+
+    b.complete("b");
+    let events = t.events().await;
+    assert_eq!(
+        trace(&events),
+        ["start rewrite", "start translate", "chunk b", "done b"]
+    );
+}
+
+#[tokio::test]
+async fn predecessor_failing_to_connect_does_not_fail_its_successor() {
+    let mut t = Live::new();
+    t.spawn(mode("rewrite"));
+    let mut a = t.call().await;
+    t.spawn(mode("translate"));
+    let b = t.call().await;
+    a.fail("network down");
+    settle().await;
+    assert!(t.state().is_streaming);
+
+    b.complete("b");
+    let events = t.events().await;
+    assert_eq!(
+        trace(&events),
+        ["start rewrite", "start translate", "chunk b", "done b"]
+    );
+}
+
+#[tokio::test]
+async fn replacing_a_running_stream_shows_no_cancelled_toast() {
+    let mut t = Live::new();
+    t.spawn(mode("rewrite"));
+    let mut a = t.call().await;
+    a.connect();
+    a.chunk("a");
+    settle().await;
+    t.spawn(mode("translate"));
+    t.call().await.complete("b");
+    let events = t.events().await;
+    assert_eq!(
+        trace(&events),
+        [
+            "start rewrite",
+            "chunk a",
+            "start translate",
+            "chunk b",
+            "done b"
+        ]
+    );
+}
+
+// Defect 2
+
+#[tokio::test]
+async fn user_cancel_while_connecting_takes_effect_immediately() {
+    let mut t = Live::new();
+    let task = t.spawn(mode("rewrite"));
+    let mut call = t.call().await;
+
+    t.h.engine.handle_command(UiCommand::CancelStream).await;
+    assert!(!t.state().is_streaming);
+    within("the connect future to be dropped", call.connect_dropped()).await;
+    within("the operation to end", task).await.unwrap();
+
+    t.h.engine.handle_command(UiCommand::CancelStream).await;
+    let events = t.events().await;
+    assert_eq!(trace(&events), ["start rewrite", "cancelled"]);
+}
+
+#[tokio::test]
+async fn user_cancel_while_resolving_context_takes_effect_immediately() {
+    for cmd in [mode("rewrite"), chain(), compare("rewrite", "translate")] {
+        let (mut t, mut gate) = Live::gated();
+        let task = t.spawn(cmd);
+        within("the context probe", gate.entered.recv()).await;
+
+        t.h.engine.handle_command(UiCommand::CancelStream).await;
+        assert!(!t.state().is_streaming);
+        let events = t.events().await;
+        assert_eq!(trace(&events)[1..], ["cancelled"]);
+
+        gate.release.send(()).unwrap();
+        within("the operation to end", task).await.unwrap();
+        t.no_provider_call().await;
+        assert!(t.events().await.is_empty());
+        assert!(!t.state().is_streaming);
+    }
+}
+
+#[tokio::test]
+async fn user_cancel_mid_stream_emits_one_cancelled() {
+    let mut t = Live::new();
+    let task = t.spawn(mode("rewrite"));
+    let mut call = t.call().await;
+    call.connect();
+    call.chunk("partial");
+    settle().await;
+    t.h.engine.handle_command(UiCommand::CancelStream).await;
+    call.chunk("late");
+    within("the operation to end", task).await.unwrap();
+    let events = t.events().await;
+    assert_eq!(
+        trace(&events),
+        ["start rewrite", "chunk partial", "cancelled"]
+    );
+    assert!(!t.state().is_streaming && !t.state().is_done);
+}
+
+#[tokio::test]
+async fn cancel_with_nothing_running_does_not_affect_the_next_stream() {
+    let mut t = Live::new();
+    t.h.engine.handle_command(UiCommand::CancelStream).await;
+    t.spawn(mode("rewrite"));
+    t.call().await.complete("ok");
+    let events = t.events().await;
+    assert_eq!(trace(&events), ["start rewrite", "chunk ok", "done ok"]);
+}
+
+// Defect 3
+
+#[tokio::test]
+async fn each_chain_step_starts_from_an_empty_buffer() {
+    let mut t = Live::new();
+    t.spawn(chain());
+    t.call().await.complete("first");
+    let mut second = t.call().await;
+    assert!(second.user.ends_with("first"));
+    t.events().await;
+    assert_eq!(t.state().stream_buffer, "");
+    assert_eq!(t.ui.buffer, "", "step 1's text must leave the UI");
+    assert!(t.ui.streaming);
+
+    second.connect();
+    second.chunk("sec");
+    t.events().await;
+    assert_eq!(t.ui.buffer, "sec");
+
+    second.chunk("ond");
+    drop(second);
+    t.events().await;
+    assert_eq!(t.ui.result, "second");
+    let s = t.state();
+    assert_eq!(s.stream_buffer, "second");
+    assert_eq!(s.last_result, "second");
+    assert_eq!(s.selected_text, "Hello");
+    assert!(s.chain_progress.is_none());
+}
+
+// Defect 4
+
+#[tokio::test]
+async fn superseded_chain_does_not_start_its_next_step() {
+    let mut t = Live::new();
+    t.spawn(chain());
+    let a = t.call().await;
+    t.spawn(mode("translate"));
+    let b = t.call().await;
+    a.complete("first");
+    t.no_provider_call().await;
+
+    b.complete("b");
+    let events = t.events().await;
+    assert_eq!(
+        trace(&events),
+        [
+            "start chain:polish",
+            "step 1/2 rewrite",
+            "start translate",
+            "chunk b",
+            "done b"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn chain_superseded_while_resolving_context_never_calls_the_provider() {
+    let (mut t, mut gate) = Live::gated();
+    let a_task = t.spawn(chain());
+    within("the chain's probe", gate.entered.recv()).await;
+    t.spawn(mode("translate"));
+    settle().await;
+    gate.release.send(()).unwrap();
+    within("the chain to end", a_task).await.unwrap();
+
+    within("the mode's probe", gate.entered.recv()).await;
+    gate.release.send(()).unwrap();
+    let b = t.call().await;
+    t.no_provider_call().await;
+    b.complete("b");
+    let events = t.events().await;
+    assert_eq!(
+        trace(&events)[1..],
+        ["start translate", "chunk b", "done b"]
+    );
+}
+
+#[tokio::test]
+async fn superseded_chain_keeps_its_hands_off_the_successors_session() {
+    let mut t = Live::new();
+    t.spawn(chain());
+    let mut a = t.call().await;
+    // The overlay writes the edited text right before it sends the command.
+    t.state().selected_text = "Edited".into();
+    t.spawn(chain());
+    let b = t.call().await;
+    a.fail("network down");
+    settle().await;
+    {
+        let s = t.state();
+        assert_eq!(s.selected_text, "Edited");
+        assert_eq!(s.chain_progress.as_ref().map(|p| p.step), Some(1));
+        assert!(s.is_streaming);
+    }
+    b.complete("b1");
+    t.call().await.complete("b2");
+    t.events().await;
+    assert_eq!(t.state().last_result, "b2");
+    assert_eq!(t.state().selected_text, "Edited");
+}
+
+#[tokio::test]
+async fn successor_of_a_chain_works_on_the_original_selection() {
+    let mut t = Live::new();
+    t.spawn(chain());
+    t.call().await.complete("intermediate");
+    let _second = t.call().await;
+    t.spawn(mode("translate"));
+    let b = t.call().await;
+    assert!(b.user.ends_with("Hello"), "prompt was {:?}", b.user);
+    assert!(t.state().chain_progress.is_none());
+}
+
+#[tokio::test]
+async fn cancelled_chain_restores_the_selection_and_stops() {
+    let mut t = Live::new();
+    t.spawn(chain());
+    t.call().await.complete("intermediate");
+    let mut second = t.call().await;
+    second.connect();
+    settle().await;
+    t.h.engine.handle_command(UiCommand::CancelStream).await;
+    drop(second);
+    t.no_provider_call().await;
+    let events = t.events().await;
+    assert_eq!(trace(&events).last().unwrap(), "cancelled");
+    let s = t.state();
+    assert_eq!(s.selected_text, "Hello");
+    assert!(s.chain_progress.is_none());
+    assert!(!s.is_streaming);
+}
+
+#[tokio::test]
+async fn new_capture_silences_the_running_chain() {
+    let mut t = Live::new();
+    t.spawn(chain());
+    t.call().await.complete("intermediate");
+    let second = t.call().await;
+    t.events().await;
+
+    call_handle_hotkey(t.h.engine.clone()).await;
+    second.complete("late");
+    let events = t.events().await;
+    assert_eq!(trace(&events), ["show Captured"]);
+    let s = t.state();
+    assert_eq!(s.selected_text, "Captured");
+    assert_eq!(s.last_result, "");
+    assert!(!s.is_streaming && !s.is_done);
+}
+
+// Defect 5
+
+#[tokio::test]
+async fn compare_tells_the_ui_when_it_starts_and_ends() {
+    let mut t = Live::new();
+    t.spawn(compare("rewrite", "translate"));
+    let a = t.call().await;
+    let b = t.call().await;
+    t.events().await;
+    assert!(t.ui.streaming && t.state().is_streaming);
+
+    a.complete("A");
+    b.complete("B");
+    let events = t.events().await;
+    assert_eq!(trace(&events), ["compared A | B", "done A"]);
+    assert!(!t.ui.streaming && t.ui.done);
+    assert_eq!(t.ui.result, "A");
+    let s = t.state();
+    assert!(!s.is_streaming && s.is_done);
+    assert_eq!(s.last_result, "A");
+}
+
+#[tokio::test]
+async fn compare_prompt_error_ends_the_streaming_state() {
+    for (a, b, message) in [
+        ("nope", "rewrite", "Mode 'nope' failed: Unknown mode: nope"),
+        ("rewrite", "nope", "Mode 'nope' failed: Unknown mode: nope"),
+        (
+            "x",
+            "y",
+            "Compare failed: A: Unknown mode: x; B: Unknown mode: y",
+        ),
+    ] {
+        let mut t = Live::new();
+        within("compare", t.spawn(compare(a, b))).await.unwrap();
+        let events = t.events().await;
+        assert_eq!(
+            trace(&events),
+            ["start compare".to_string(), format!("error {message}")]
+        );
+        assert!(!t.ui.streaming && !t.state().is_streaming);
+        t.no_provider_call().await;
+    }
+}
+
+#[tokio::test]
+async fn compare_provider_error_ends_the_streaming_state() {
+    let mut t = Live::new();
+    t.spawn(compare("rewrite", "translate"));
+    let a = t.call().await;
+    let mut b = t.call().await;
+    a.complete("A");
+    b.fail("network down");
+    let events = t.events().await;
+    assert_eq!(
+        trace(&events),
+        [
+            "start compare",
+            "error Mode 'translate' failed: network down"
+        ]
+    );
+    assert!(!t.ui.streaming && !t.state().is_streaming);
+}
+
+#[tokio::test]
+async fn user_cancel_stops_both_compare_arms() {
+    let mut t = Live::new();
+    let task = t.spawn(compare("rewrite", "translate"));
+    let mut a = t.call().await;
+    let mut b = t.call().await;
+    a.connect();
+    t.h.engine.handle_command(UiCommand::CancelStream).await;
+    within("arm B to be dropped", b.connect_dropped()).await;
+    within("compare to end", task).await.unwrap();
+    let events = t.events().await;
+    assert_eq!(trace(&events).last().unwrap(), "cancelled");
+    assert_eq!(
+        trace(&events).iter().filter(|e| *e == "cancelled").count(),
+        1
+    );
+    assert!(!t.state().is_streaming);
+}
+
+// Defect 6
+
+/// One blocking thread, so the test controls when A's history save finishes.
+#[test]
+fn result_superseded_while_being_saved_is_not_published() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let mut config = test_config();
+        config.history.enabled = true;
+        let mut t = Live::with(config, Arc::new(FakeContext::default()));
+        t.spawn(mode("rewrite"));
+        let a = t.call().await;
+
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        tokio::task::spawn_blocking(move || blocked.recv());
+        a.complete("a");
+        settle().await; // A's save now waits for the blocking thread
+        t.spawn(mode("translate"));
+        settle().await;
+        drop(release);
+
+        let b = t.call().await;
+        settle().await;
+        assert!(t.state().is_streaming && !t.state().is_done);
+        assert_eq!(t.state().last_result, "");
+        b.complete("b");
+        within("B's result", async {
+            while !t.state().is_done {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        let events = t.events().await;
+        assert_eq!(
+            trace(&events),
+            [
+                "start rewrite",
+                "chunk a",
+                "start translate",
+                "chunk b",
+                "done b"
+            ]
+        );
+    });
+}
+
+#[tokio::test]
+async fn dismiss_stops_a_stream_that_is_still_connecting() {
+    let mut t = Live::new();
+    let task = t.spawn(mode("rewrite"));
+    let mut call = t.call().await;
+    t.h.engine.handle_command(UiCommand::Dismiss).await;
+    within("the connect future to be dropped", call.connect_dropped()).await;
+    within("the operation to end", task).await.unwrap();
+    let events = t.events().await;
+    assert_eq!(trace(&events), ["start rewrite", "dismiss"]);
+    assert!(!t.state().is_streaming && !t.state().is_done);
+}
+
+// Tutor contract
+
+/// A finished primary result plus a tutor explanation waiting to connect.
+async fn tutor_over_a_result() -> (Live, tokio::task::JoinHandle<()>, ProviderCall) {
+    let mut config = test_config();
+    config.history.enabled = true;
+    config.tutor.enabled = true;
+    let mut t = Live::with(config, Arc::new(FakeContext::default()));
+    let primary = t.spawn(mode("rewrite"));
+    t.call().await.complete("primary");
+    within("the primary stream", primary).await.unwrap();
+    t.events().await;
+    // Entry id 0 means "do not store the explanation".
+    let tutor = tokio::spawn(quill::engine::tutor_flow::explain_entry(
+        t.h.engine.clone(),
+        0,
+        "Hello".into(),
+        "primary".into(),
+        "rewrite".into(),
+        "auto".into(),
+    ));
+    let call = t.call().await;
+    (t, tutor, call)
+}
+
+#[tokio::test]
+async fn tutor_explanation_is_published() {
+    let (mut t, _tutor, call) = tutor_over_a_result().await;
+    call.complete("because");
+    let events = t.events().await;
+    assert!(
+        matches!(&events[..], [UiEvent::TutorExplanation { entry_id: 0, text }] if text == "because"),
+        "got {events:?}"
+    );
+    // The tutor is over: a cancel has nothing left to report.
+    t.h.engine.handle_command(UiCommand::CancelStream).await;
+    assert!(t.events().await.is_empty());
+}
+
+#[tokio::test]
+async fn user_cancel_of_a_tutor_keeps_the_primary_result() {
+    let (mut t, tutor, mut call) = tutor_over_a_result().await;
+    t.h.engine.handle_command(UiCommand::CancelStream).await;
+    within("the tutor call to be dropped", call.connect_dropped()).await;
+    within("the tutor to end", tutor).await.unwrap();
+    let events = t.events().await;
+    assert!(
+        matches!(&events[..], [UiEvent::Toast { kind: ToastKind::Info, message }] if message == "Cancelled"),
+        "got {events:?}"
+    );
+    assert!(t.ui.done && t.state().is_done);
+    assert_eq!(t.state().last_result, "primary");
+}
+
+#[tokio::test]
+async fn new_stream_stops_the_tutor_silently() {
+    let (mut t, tutor, mut call) = tutor_over_a_result().await;
+    t.spawn(mode("translate"));
+    within("the tutor call to be dropped", call.connect_dropped()).await;
+    within("the tutor to end", tutor).await.unwrap();
+    t.call().await.complete("next");
+    within("B's result", async {
+        while t.state().last_result != "next" {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    let events = t.events().await;
+    assert_eq!(
+        trace(&events),
+        ["start translate", "chunk next", "done next"]
+    );
+}
+
+#[tokio::test]
+async fn newer_tutor_replaces_the_older_one_silently() {
+    let (mut t, tutor, mut call) = tutor_over_a_result().await;
+    tokio::spawn(quill::engine::tutor_flow::explain_entry(
+        t.h.engine.clone(),
+        0,
+        "Hello".into(),
+        "primary".into(),
+        "rewrite".into(),
+        "auto".into(),
+    ));
+    let newer = t.call().await;
+    within("the older tutor to be dropped", call.connect_dropped()).await;
+    within("the older tutor to end", tutor).await.unwrap();
+    newer.complete("newer");
+    let events = t.events().await;
+    assert!(
+        matches!(&events[..], [UiEvent::TutorExplanation { text, .. }] if text == "newer"),
+        "got {events:?}"
+    );
 }

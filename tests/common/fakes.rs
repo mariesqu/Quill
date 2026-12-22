@@ -4,6 +4,7 @@ use std::sync::Mutex;
 
 use async_trait::async_trait;
 use futures_util::stream;
+use tokio::sync::{mpsc, oneshot};
 
 use quill::platform::context::AppContext;
 use quill::platform::traits::{
@@ -94,6 +95,40 @@ impl ContextProbe for FakeContext {
     }
 }
 
+/// Context probe that blocks (like slow FFI would) until the test lets it go.
+/// Dropping the `ContextGate` releases every blocked probe.
+pub struct GatedContext {
+    entered: mpsc::UnboundedSender<()>,
+    release: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+pub struct ContextGate {
+    pub entered: mpsc::UnboundedReceiver<()>,
+    pub release: std::sync::mpsc::Sender<()>,
+}
+
+impl GatedContext {
+    pub fn new() -> (Self, ContextGate) {
+        let (entered_tx, entered) = mpsc::unbounded_channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        (
+            Self {
+                entered: entered_tx,
+                release: Mutex::new(release_rx),
+            },
+            ContextGate { entered, release },
+        )
+    }
+}
+
+impl ContextProbe for GatedContext {
+    fn active_context(&self) -> AppContext {
+        let _ = self.entered.send(());
+        let _ = self.release.lock().unwrap().recv();
+        AppContext::default()
+    }
+}
+
 // ── FakeProvider ──────────────────────────────────────────────────────────
 
 pub struct FakeProvider {
@@ -125,5 +160,72 @@ impl Provider for FakeProvider {
         }
         let chunks = self.chunks.clone();
         Ok(Box::pin(stream::iter(chunks)))
+    }
+}
+
+// ── ControlledProvider ────────────────────────────────────────────────────
+
+/// Provider whose connect step and chunks are driven by the test. Every
+/// `stream_completion` call hands the test a `ProviderCall`.
+pub struct ControlledProvider {
+    calls: mpsc::UnboundedSender<ProviderCall>,
+}
+
+pub struct ProviderCall {
+    pub user: String,
+    connect: Option<oneshot::Sender<Result<(), String>>>,
+    chunks: mpsc::UnboundedSender<String>,
+}
+
+impl ControlledProvider {
+    pub fn new() -> (Self, mpsc::UnboundedReceiver<ProviderCall>) {
+        let (calls, rx) = mpsc::unbounded_channel();
+        (Self { calls }, rx)
+    }
+}
+
+impl ProviderCall {
+    /// Finish connecting. Harmless when the engine already gave up.
+    pub fn connect(&mut self) {
+        let _ = self.connect.take().expect("connected once").send(Ok(()));
+    }
+
+    pub fn fail(&mut self, message: &str) {
+        let connect = self.connect.take().expect("connected once");
+        let _ = connect.send(Err(message.into()));
+    }
+
+    pub fn chunk(&self, text: &str) {
+        let _ = self.chunks.send(text.into());
+    }
+
+    /// Resolves once the engine has dropped the still-connecting future.
+    pub async fn connect_dropped(&mut self) {
+        self.connect.as_mut().expect("not connected").closed().await;
+    }
+
+    /// Connect, stream `text` as one chunk and end the stream.
+    pub fn complete(mut self, text: &str) {
+        self.connect();
+        self.chunk(text);
+    }
+}
+
+#[async_trait]
+impl Provider for ControlledProvider {
+    async fn stream_completion(&self, _system: &str, user: &str) -> Result<ChunkStream, String> {
+        let (connect, connected) = oneshot::channel();
+        let (chunks, chunk_rx) = mpsc::unbounded_channel();
+        let _ = self.calls.send(ProviderCall {
+            user: user.to_string(),
+            connect: Some(connect),
+            chunks,
+        });
+        connected
+            .await
+            .unwrap_or_else(|_| Err("test dropped the call".into()))?;
+        Ok(Box::pin(stream::unfold(chunk_rx, |mut rx| async move {
+            rx.recv().await.map(|chunk| (chunk, rx))
+        })))
     }
 }
