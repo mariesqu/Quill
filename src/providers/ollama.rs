@@ -1,13 +1,14 @@
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
-use super::line_stream::{line_stream, stream_error, End, Line, IDLE_TIMEOUT};
+use super::line_stream::{line_stream, send, stream_error, End, Limits, Line, LIMITS};
 use super::{ChunkStream, Provider, HTTP_CLIENT};
 use crate::core::config::Config;
 
 pub struct OllamaProvider {
     model: String,
     base_url: String,
+    limits: Limits,
 }
 
 impl OllamaProvider {
@@ -18,6 +19,7 @@ impl OllamaProvider {
                 .base_url
                 .clone()
                 .unwrap_or_else(|| "http://localhost:11434".into()),
+            limits: LIMITS,
         }
     }
 }
@@ -33,12 +35,11 @@ impl Provider for OllamaProvider {
             "stream": true,
         });
 
-        let resp = HTTP_CLIENT
-            .post(&url)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| format!("Ollama connection error: {e}. Is Ollama running?"))?;
+        let request = HTTP_CLIENT.post(&url).json(&body);
+        let resp = send(request, self.limits, |e| {
+            format!("Ollama connection error: {e}. Is Ollama running?")
+        })
+        .await?;
 
         if !resp.status().is_success() {
             let status = resp.status().as_u16();
@@ -46,7 +47,15 @@ impl Provider for OllamaProvider {
             return Err(format!("Ollama error (HTTP {status}): {body}"));
         }
 
-        Ok(line_stream(resp, parse_line, IDLE_TIMEOUT))
+        Ok(line_stream(resp, parse_line, self.limits))
+    }
+}
+
+#[cfg(test)]
+pub(super) fn with_limits(cfg: &Config, limits: Limits) -> OllamaProvider {
+    OllamaProvider {
+        limits,
+        ..OllamaProvider::new(cfg)
     }
 }
 

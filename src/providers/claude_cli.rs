@@ -230,10 +230,26 @@ impl CliOutput {
         }
     }
 
+    /// Log how much a successful run wrote to stderr, but not what: it may
+    /// quote the prompt. This runs in the background, because a process the CLI
+    /// left behind can keep the pipe open.
+    fn log_stderr_len(&mut self) {
+        if let Some(task) = self.stderr_task.take() {
+            tokio::spawn(async move {
+                if let Ok(stderr) = task.await {
+                    tracing::info!(stderr_len = stderr.len(), "claude-cli: finished");
+                }
+            });
+        }
+    }
+
     /// Wait for the child to exit. `None` means it succeeded.
     async fn exit_error(&mut self) -> Option<String> {
         let status = match self.child.wait().await {
-            Ok(status) if status.success() => return None,
+            Ok(status) if status.success() => {
+                self.log_stderr_len();
+                return None;
+            }
             Ok(status) => status.to_string(),
             Err(e) => e.to_string(),
         };
@@ -337,6 +353,34 @@ mod tests {
     async fn stderr_of_a_successful_run_is_ignored() {
         let (text, error) = collect("cat; echo warning >&2", "Hi").await;
         assert_eq!((text.as_str(), error), ("Hi", None));
+    }
+
+    #[tokio::test]
+    async fn stderr_length_of_a_successful_run_is_logged_but_not_its_text() {
+        crate::core::history::test_log();
+        // An unusual length, to find it among the messages of other tests.
+        let secret = "private-words-".repeat(457);
+        let (text, error) = collect(&format!("cat; printf {secret} >&2"), "Hi").await;
+        assert_eq!((text.as_str(), error), ("Hi", None));
+        let expected = format!("stderr_len={}", secret.len());
+        // Logged in the background, so it may come after the result.
+        for _ in 0..100 {
+            let log = crate::core::history::test_log();
+            assert!(!log.contains("private-words"), "{log}");
+            if log.contains(&expected) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("{expected} was not logged");
+    }
+
+    #[tokio::test]
+    async fn a_process_that_keeps_stderr_open_does_not_delay_success() {
+        let start = std::time::Instant::now();
+        let (text, error) = collect("cat; sleep 5 >/dev/null </dev/null &", "Hi").await;
+        assert_eq!((text.as_str(), error), ("Hi", None));
+        assert!(start.elapsed() < Duration::from_secs(4));
     }
 
     #[tokio::test]

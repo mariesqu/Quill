@@ -33,20 +33,34 @@ pub mod openrouter;
 /// aborts a request by dropping its future or stream (see `until_stopped` in
 /// `engine/mod.rs`).
 ///
-/// Idle connections are kept for five minutes instead of the default 90 s,
-/// because people often read and edit for longer than that between requests.
+/// The wait for the response headers is bounded by `line_stream::send`.
+///
 /// The HTTP/2 pings are sent only while a request is running; they make one on
-/// a dead connection fail instead of hanging.
-pub static HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+/// a dead connection fail instead of hanging. HTTP/1.1 has nothing like it, so
+/// see `POOL_IDLE` as well.
+pub static HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| http_client(POOL_IDLE));
+
+/// How long an unused connection is kept for the next request.
+///
+/// Routers and VPNs forget idle connections without telling either end, some
+/// after four minutes or less. A request on such a connection gets no reply:
+/// it fails after up to 50 s with HTTP/2 pings and later without. A connection
+/// opened too often only costs a handshake, a few round trips. 90 s still
+/// covers several requests in a row. TCP keepalive (reqwest's default, every
+/// 15 s) usually notices a dead connection earlier, but not every network
+/// passes it on, and it needs a minute after the network changed.
+const POOL_IDLE: std::time::Duration = std::time::Duration::from_secs(90);
+
+fn http_client(pool_idle: std::time::Duration) -> reqwest::Client {
     reqwest::Client::builder()
         .user_agent(concat!("quill/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(std::time::Duration::from_secs(10))
-        .pool_idle_timeout(std::time::Duration::from_secs(300))
+        .pool_idle_timeout(pool_idle)
         .http2_keep_alive_interval(std::time::Duration::from_secs(30))
         .http2_keep_alive_timeout(std::time::Duration::from_secs(20))
         .build()
         .expect("failed to build shared reqwest client")
-});
+}
 
 use std::sync::Arc;
 
@@ -67,14 +81,14 @@ pub fn build_provider(cfg: &Config) -> Arc<dyn Provider> {
 use reqwest::Response;
 use serde_json::Value;
 
-use line_stream::{line_stream, stream_error, End, Line, IDLE_TIMEOUT};
+use line_stream::{line_stream, send, stream_error, End, Limits, Line, LIMITS};
 
 /// Stream the text of an OpenAI-compatible SSE response. The answer is
 /// complete at `[DONE]`, or when the server closes after a `finish_reason`.
 /// A `finish_reason` alone does not end the stream, because some compatible
 /// servers put one on every chunk.
-fn openai_sse_stream(response: Response, idle: std::time::Duration) -> ChunkStream {
-    line_stream(response, parse_openai_line, idle)
+fn openai_sse_stream(response: Response, limits: Limits) -> ChunkStream {
+    line_stream(response, parse_openai_line, limits)
 }
 
 fn parse_openai_line(line: &[u8]) -> Line {
@@ -124,6 +138,16 @@ pub async fn post_openai_chat(
     bearer: Option<&str>,
     extra_headers: &[(&str, &str)],
 ) -> Result<ChunkStream, String> {
+    post_openai_chat_within(LIMITS, url, body, bearer, extra_headers).await
+}
+
+async fn post_openai_chat_within(
+    limits: Limits,
+    url: &str,
+    body: serde_json::Value,
+    bearer: Option<&str>,
+    extra_headers: &[(&str, &str)],
+) -> Result<ChunkStream, String> {
     let mut req = HTTP_CLIENT.post(url).json(&body);
     if let Some(token) = bearer.filter(|t| !t.is_empty()) {
         req = req.bearer_auth(token);
@@ -131,16 +155,13 @@ pub async fn post_openai_chat(
     for (k, v) in extra_headers {
         req = req.header(*k, *v);
     }
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| format!("Network error: {e}"))?;
+    let resp = send(req, limits, |e| format!("Network error: {e}")).await?;
     if !resp.status().is_success() {
         let status = resp.status().as_u16();
         let body = resp.text().await.unwrap_or_default();
         return Err(friendly_error(status, &body));
     }
-    Ok(openai_sse_stream(resp, IDLE_TIMEOUT))
+    Ok(openai_sse_stream(resp, limits))
 }
 
 /// Friendly error from HTTP status + body.

@@ -9,15 +9,50 @@ use serde_json::Value;
 
 use super::ChunkStream;
 
-/// Longest silence to accept from a server. Catches providers that open a
-/// connection then stall without sending any data. 120 s is generous:
-/// legitimate models may pause mid-generation for reasoning or rate-limit
-/// retries, but never silently for two minutes.
-pub(super) const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long to wait for a server that sends nothing. Shorter in tests.
+#[derive(Clone, Copy)]
+pub(super) struct Limits {
+    /// From sending the request to the response headers.
+    pub headers: Duration,
+    /// Between two reads of the answer.
+    pub idle: Duration,
+    /// The same, once the answer is known to be finished.
+    pub finished: Duration,
+}
 
-/// Longest silence to accept once the answer is known to be finished, from
-/// servers that then neither say so nor close the connection.
-const FINISHED_TIMEOUT: Duration = Duration::from_secs(10);
+pub(super) const LIMITS: Limits = Limits {
+    // Ollama sends its headers with the first token, so this covers loading the
+    // model and reading the prompt, which takes minutes for a large model on a
+    // slow disk. Ollama gives up on a stalled load after five minutes and then
+    // says why; ten minutes leaves room for that and for the prompt. Only a
+    // server that accepts requests and never answers gets this far, and the
+    // user can cancel at any time.
+    headers: Duration::from_secs(600),
+    // Catches providers that open a connection then stall. Generous: models may
+    // pause mid-generation for reasoning or rate-limit retries, but never
+    // silently for two minutes.
+    idle: Duration::from_secs(120),
+    // For servers that neither say that nothing follows nor close the
+    // connection.
+    finished: Duration::from_secs(10),
+};
+
+/// Send `request` and wait for the response headers. Dropping the future
+/// closes the connection.
+pub(super) async fn send(
+    request: reqwest::RequestBuilder,
+    limits: Limits,
+    describe: impl FnOnce(reqwest::Error) -> String,
+) -> Result<Response, String> {
+    match tokio::time::timeout(limits.headers, request.send()).await {
+        Ok(response) => response.map_err(describe),
+        Err(_) => Err(format!(
+            "The provider accepted the request but did not start to answer within {:?}. \
+             It may be overloaded or still loading the model — try again.",
+            limits.headers
+        )),
+    }
+}
 
 /// How long to wait in the background for the end of a finished body.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -31,7 +66,8 @@ pub(super) struct Line {
 }
 
 pub(super) enum End {
-    /// The answer is complete if the body ends here, but more may follow.
+    /// The answer is complete if the body ends here, but more may follow. See
+    /// `Silence` for what it means if nothing at all follows.
     Finished,
     /// Nothing follows.
     Done,
@@ -49,6 +85,24 @@ impl End {
     }
 }
 
+/// What it means if the server now stops sending, or the connection is lost.
+///
+/// Some servers put a finish reason on every chunk, so a reason proves nothing
+/// by itself. Partial text must not pass for an answer, so when in doubt the
+/// answer is cut off.
+#[derive(Clone, Copy, PartialEq)]
+enum Silence {
+    /// The answer is cut off: no reason yet, or only reasons that came with
+    /// text from a server that may put one on every chunk.
+    CutOff,
+    /// The answer is complete. The reason came with text, but the text before
+    /// it had none, so this server gives a reason only at the end. Still not
+    /// worth a shorter wait.
+    Complete,
+    /// The answer is complete: after the text, a reason came on its own.
+    CompleteSoon,
+}
+
 /// The message of an `error` field, which is an object or a plain string.
 pub(super) fn stream_error(json: &Value) -> Option<End> {
     let error = json.get("error").filter(|e| !e.is_null())?;
@@ -63,15 +117,18 @@ pub(super) fn stream_error(json: &Value) -> Option<End> {
 pub(super) fn line_stream(
     response: Response,
     parse: fn(&[u8]) -> Line,
-    idle: Duration,
+    limits: Limits,
 ) -> ChunkStream {
     let reader = Reader {
         body: response,
         body_ended: false,
         lines: LineBuffer::default(),
         parse,
-        idle,
+        limits,
+        any_text: false,
+        text_without_reason: false,
         finished: false,
+        silence: Silence::CutOff,
         end: None,
     };
     Box::pin(stream::unfold(Some(reader), |reader| async {
@@ -84,9 +141,13 @@ struct Reader {
     body_ended: bool,
     lines: LineBuffer,
     parse: fn(&[u8]) -> Line,
-    idle: Duration,
+    limits: Limits,
     /// Whether an `End::Finished` was seen.
     finished: bool,
+    any_text: bool,
+    /// Whether some text came without an `End::Finished`.
+    text_without_reason: bool,
+    silence: Silence,
     /// The end that came with text that had to be delivered first.
     end: Option<End>,
 }
@@ -96,27 +157,41 @@ impl Reader {
     async fn next(mut self) -> Option<(Result<String, String>, Option<Self>)> {
         loop {
             match self.end.take() {
-                Some(End::Finished) => self.finished = true,
                 Some(End::Done) => {
                     self.drain();
                     return None;
                 }
                 Some(End::Failed(message)) => return Some((Err(message), None)),
-                None => {}
+                Some(End::Finished) | None => {}
             }
             if let Some(line) = self.lines.next_line(self.body_ended) {
                 let Line { text, end } = (self.parse)(line);
+                self.note(!text.is_empty(), matches!(end, Some(End::Finished)));
                 self.end = end;
                 if !text.is_empty() {
                     return Some((Ok(text), Some(self)));
                 }
             } else if let Err(reason) = self.read().await {
-                if self.finished {
+                let complete = self.body_ended && self.finished;
+                if complete || self.silence != Silence::CutOff {
                     return None;
                 }
                 return Some((Err(format!("The answer was cut off: {reason}.")), None));
             }
         }
+    }
+
+    /// Update what is known about the answer from one line.
+    fn note(&mut self, text: bool, reason: bool) {
+        self.silence = match (text, reason) {
+            (false, false) => return,
+            (false, true) if self.any_text => Silence::CompleteSoon,
+            (true, true) if self.text_without_reason && !self.finished => Silence::Complete,
+            _ => Silence::CutOff,
+        };
+        self.any_text |= text;
+        self.text_without_reason |= text && !reason;
+        self.finished |= reason;
     }
 
     /// Read more of the body, or say why there is no more. The end of the body
@@ -125,10 +200,10 @@ impl Reader {
         if self.body_ended {
             return Err("the connection closed before the model finished".into());
         }
-        let limit = if self.finished {
-            self.idle.min(FINISHED_TIMEOUT)
+        let limit = if self.silence == Silence::CompleteSoon {
+            self.limits.finished
         } else {
-            self.idle
+            self.limits.idle
         };
         match tokio::time::timeout(limit, self.body.chunk()).await {
             Ok(Ok(Some(bytes))) => self.lines.push(&bytes),

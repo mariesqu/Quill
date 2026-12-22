@@ -3,7 +3,8 @@ use anyhow::{Context, Result};
 use dirs::home_dir;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Duration;
@@ -18,6 +19,37 @@ fn db_path() -> PathBuf {
 /// How long a statement waits for another process holding the write lock.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Creates what is missing and leaves the rest alone.
+const SCHEMA: &str = "
+    CREATE TABLE IF NOT EXISTS history (
+        id                INTEGER PRIMARY KEY AUTOINCREMENT,
+        timestamp         DATETIME DEFAULT CURRENT_TIMESTAMP,
+        app_hint          TEXT,
+        mode              TEXT,
+        language          TEXT,
+        persona_tone      TEXT,
+        original_text     TEXT NOT NULL,
+        output_text       TEXT NOT NULL,
+        word_count_before INTEGER,
+        word_count_after  INTEGER,
+        tutor_explanation TEXT,
+        favorited         INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS idx_history_ts   ON history(timestamp);
+    CREATE INDEX IF NOT EXISTS idx_history_mode ON history(mode);
+    CREATE INDEX IF NOT EXISTS idx_history_lang ON history(language);
+    CREATE INDEX IF NOT EXISTS idx_history_fav  ON history(favorited);
+
+    CREATE TABLE IF NOT EXISTS tutor_lessons (
+        id         INTEGER PRIMARY KEY AUTOINCREMENT,
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        period     TEXT NOT NULL,
+        language   TEXT,
+        lesson_md  TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_lessons_period ON tutor_lessons(period, created_at);
+";
+
 /// The history database, reached through one connection that is opened on first
 /// use and then kept.
 ///
@@ -29,6 +61,8 @@ struct Store {
     /// Callers run on tokio's blocking pool, so they queue here. `None` until
     /// the first call and after a failure that made the connection suspect.
     conn: Mutex<Option<Connection>>,
+    /// Takes other users' access to a file away. Replaced in tests.
+    restrict: fn(&Path) -> io::Result<()>,
 }
 
 /// The process-wide store on `~/.quill/history.db`.
@@ -133,31 +167,65 @@ impl Store {
             path,
             usable,
             conn: Mutex::new(None),
+            restrict: make_private,
         }
     }
 
-    fn connect(&self) -> Result<Connection> {
+    /// Open the database, creating the file and the tables if needed.
+    fn open(&self) -> Result<Connection> {
         std::fs::create_dir_all(self.path.parent().unwrap())?;
+        create_private(&self.path);
         let conn = Connection::open(&self.path).context("opening history.db")?;
+        // Before the first statement: SQLite creates `-wal` and `-shm` there,
+        // with the permissions of the database.
+        self.restrict_files();
         conn.busy_timeout(BUSY_TIMEOUT)?;
         // `foreign_keys` is connection-scoped and defaults to OFF in SQLite.
-        conn.execute_batch("PRAGMA foreign_keys=ON;")?;
+        // WAL is stored in the file, so setting it again does nothing.
+        conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL;")?;
+        conn.execute_batch(SCHEMA)?;
         Ok(conn)
     }
 
-    /// Skip the fsync on every commit when the database is in WAL mode.
-    ///
-    /// Trade-off: a power cut or OS crash can lose the entries saved since the
-    /// last checkpoint. The database itself stays consistent, and a crash of
-    /// Quill alone loses nothing. That is acceptable for a history of texts the
-    /// user already has. Without WAL (some network filesystems refuse it)
-    /// NORMAL could corrupt the file, so the default FULL stays.
-    fn relax_sync_under_wal(conn: &Connection) -> Result<()> {
-        let mode: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
-        if mode.eq_ignore_ascii_case("wal") {
-            conn.execute_batch("PRAGMA synchronous=NORMAL;")?;
+    /// Make the database readable by its owner only, together with the two
+    /// files SQLite keeps next to it. History works without this, so a failure
+    /// is only logged.
+    fn restrict_files(&self) {
+        // SQLite puts the other files next to the real one if this is a link.
+        let path = self.path.canonicalize();
+        let path = path.as_ref().unwrap_or(&self.path);
+        for suffix in ["", "-wal", "-shm"] {
+            let mut file = path.as_os_str().to_owned();
+            file.push(suffix);
+            let file = PathBuf::from(file);
+            match (self.restrict)(&file) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => tracing::warn!(
+                    "history: other users may be able to read {}: {e}",
+                    file.display()
+                ),
+                _ => {}
+            }
         }
-        Ok(())
+    }
+
+    /// Let go of a connection whose file is no longer at `self.path`.
+    ///
+    /// SQLite then leaves `-wal` and `-shm` behind, and would later apply that
+    /// `-wal` to whatever file is at the path, damaging it. So first move its
+    /// content into the old file, which may still exist under another name, and
+    /// empty it. An empty `-wal` and a leftover `-shm` are harmless. Files that
+    /// came with a replacement are not the ones this connection has open and
+    /// stay as they are.
+    ///
+    /// Gives the connection back if the `-wal` is still in use.
+    fn retire(&self, conn: Connection) -> std::result::Result<(), Connection> {
+        let blocked = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0));
+        // Without a database at the path, SQLite deletes the `-wal` itself.
+        if matches!(blocked, Ok(false)) || !self.path.exists() {
+            return Ok(());
+        }
+        tracing::warn!(?blocked, "history: the old -wal file could not be emptied");
+        Err(conn)
     }
 
     /// Run `op` on the shared connection.
@@ -175,12 +243,16 @@ impl Store {
         // Taken out while in use: if `op` panics, the connection is closed,
         // which rolls back whatever it had started.
         let mut conn = match slot.take() {
-            Some(conn) => conn,
-            None => {
-                let conn = self.connect()?;
-                Self::relax_sync_under_wal(&conn)?;
-                conn
+            Some(conn) if !has_moved(&conn) => conn,
+            Some(conn) => {
+                tracing::info!("history: history.db was deleted or replaced, reconnecting");
+                if let Err(conn) = self.retire(conn) {
+                    *slot = Some(conn); // the next call tries again
+                    anyhow::bail!("history.db was replaced while another program was using it");
+                }
+                self.open()?
             }
+            None => self.open()?,
         };
         let result = op(&mut conn);
         // Keep the connection unless SQLite itself failed (the file may be gone
@@ -200,46 +272,7 @@ impl Store {
         // Open directly — we can't go through `with()` here because that
         // short-circuits on !HISTORY_USABLE, and init_db is the thing that
         // decides usability in the first place.
-        let conn = self.connect()?;
-        // Set WAL here (once) — it's persistent in the file header.
-        conn.execute_batch("PRAGMA journal_mode=WAL;")?;
-        Self::relax_sync_under_wal(&conn)?;
-        conn.execute_batch(
-            "
-            CREATE TABLE IF NOT EXISTS history (
-                id                INTEGER PRIMARY KEY AUTOINCREMENT,
-                timestamp         DATETIME DEFAULT CURRENT_TIMESTAMP,
-                app_hint          TEXT,
-                mode              TEXT,
-                language          TEXT,
-                persona_tone      TEXT,
-                original_text     TEXT NOT NULL,
-                output_text       TEXT NOT NULL,
-                word_count_before INTEGER,
-                word_count_after  INTEGER,
-                tutor_explanation TEXT,
-                favorited         INTEGER NOT NULL DEFAULT 0
-            );
-            CREATE INDEX IF NOT EXISTS idx_history_ts   ON history(timestamp);
-            CREATE INDEX IF NOT EXISTS idx_history_mode ON history(mode);
-            CREATE INDEX IF NOT EXISTS idx_history_lang ON history(language);
-            CREATE INDEX IF NOT EXISTS idx_history_fav  ON history(favorited);
-
-            CREATE TABLE IF NOT EXISTS tutor_lessons (
-                id         INTEGER PRIMARY KEY AUTOINCREMENT,
-                created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-                period     TEXT NOT NULL,
-                language   TEXT,
-                lesson_md  TEXT NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS idx_lessons_period ON tutor_lessons(period, created_at);
-        ",
-        )?;
-        // The `favorited` column is already created by `CREATE TABLE IF NOT
-        // EXISTS history` above, so the old `ALTER TABLE ... ADD COLUMN
-        // favorited` migration was a guaranteed failure on every fresh DB (it
-        // always logged "duplicate column"). The true pre-column-era databases
-        // this targeted never existed in the wild.
+        let conn = self.open()?;
         *self.conn.lock().unwrap_or_else(PoisonError::into_inner) = Some(conn);
         Ok(())
     }
@@ -479,6 +512,61 @@ impl Store {
     }
 }
 
+/// Whether the file `conn` has open is no longer the one at its path. This is
+/// one `stat` call. Always false on Windows, which refuses to delete or replace
+/// a file that SQLite has open.
+fn has_moved(conn: &Connection) -> bool {
+    use rusqlite::ffi;
+    let mut moved: std::ffi::c_int = 0;
+    // SAFETY: the handle belongs to `conn`, which outlives the call, and this
+    // operation writes one int. A null name means the main database.
+    let code = unsafe {
+        ffi::sqlite3_file_control(
+            conn.handle(),
+            std::ptr::null(),
+            ffi::SQLITE_FCNTL_HAS_MOVED,
+            (&mut moved as *mut std::ffi::c_int).cast(),
+        )
+    };
+    code == ffi::SQLITE_OK && moved != 0
+}
+
+/// Create an empty file at `path` that only its owner can read, for SQLite to
+/// fill, unless there is a file already. SQLite would let everyone read it.
+/// If this fails, opening the database reports why.
+fn create_private(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let _ = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path);
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+/// Take the permissions of other users away from `path`, and only those.
+///
+/// It must not open the file: closing it again would release the locks that
+/// SQLite holds on it in this process.
+fn make_private(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = std::fs::metadata(path)?.permissions();
+        if permissions.mode() & 0o077 != 0 {
+            permissions.set_mode(permissions.mode() & !0o077);
+            std::fs::set_permissions(path, permissions)?;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
 fn row_to_entry(r: &rusqlite::Row) -> rusqlite::Result<HistoryEntry> {
     Ok(HistoryEntry {
         id: r.get("id")?,
@@ -517,6 +605,36 @@ impl Drop for TestDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+/// Everything the crate's tests have logged since the first call, which must
+/// come before the code whose messages are wanted. Tests share it, so look for
+/// something unique.
+#[cfg(test)]
+pub(crate) fn test_log() -> String {
+    static LOG: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+    static INSTALLED: OnceLock<()> = OnceLock::new();
+
+    struct Sink;
+    impl io::Write for Sink {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            LOG.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    INSTALLED.get_or_init(|| {
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(|| Sink)
+            .init();
+        // Another thread may have cached "nobody listens" in the meantime.
+        tracing::callsite::rebuild_interest_cache();
+    });
+    String::from_utf8_lossy(&LOG.lock().unwrap()).into_owned()
 }
 
 #[cfg(test)]
@@ -574,22 +692,9 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(pragma("journal_mode"), "Text(\"wal\")");
-        assert_eq!(pragma("synchronous"), "Integer(1)", "1 = NORMAL");
+        assert_eq!(pragma("synchronous"), "Integer(2)", "2 = FULL");
         assert_eq!(pragma("busy_timeout"), "Integer(5000)");
         assert_eq!(pragma("foreign_keys"), "Integer(1)");
-    }
-
-    #[test]
-    fn synchronous_stays_full_without_wal() {
-        let dir = TestDir::new();
-        let store = new_store(&dir);
-        exec(&store, "PRAGMA journal_mode=DELETE");
-        drop(store);
-        let store = Store::new(dir.0.join("history.db"), &USABLE);
-        let sync: i64 = store
-            .with(|c| Ok(c.query_row("PRAGMA synchronous", [], |r| r.get(0))?))
-            .unwrap();
-        assert_eq!(sync, 2, "NORMAL can corrupt a rollback-journal database");
     }
 
     #[test]
@@ -650,6 +755,224 @@ mod tests {
             }
         });
         assert_eq!(store.get_all_entries().unwrap().len(), 80);
+    }
+
+    // ── a database deleted or replaced while in use ─────────────────────────
+
+    /// The texts in the file at `path`, newest first, read by a new connection.
+    fn texts_on_disk(path: &Path) -> Vec<String> {
+        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE; // do not create
+        let conn = Connection::open_with_flags(path, flags).unwrap();
+        let check: String = conn
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(check, "ok");
+        let mut stmt = conn
+            .prepare("SELECT original_text FROM history ORDER BY id DESC")
+            .unwrap();
+        let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+        rows.collect::<rusqlite::Result<_>>().unwrap()
+    }
+
+    /// `history.db`, `history.db-wal` and `history.db-shm` in `dir`.
+    fn files(dir: &Path) -> [PathBuf; 3] {
+        ["", "-wal", "-shm"].map(|suffix| dir.join(format!("history.db{suffix}")))
+    }
+
+    // Windows refuses to delete or replace a database that SQLite has open.
+    #[cfg(unix)]
+    #[test]
+    fn a_deleted_database_is_created_again() {
+        for deleted in ["the database", "all three files", "the directory"] {
+            let dir = TestDir::new();
+            let sub = dir.0.join("quill");
+            let store = Store::new(sub.join("history.db"), &USABLE);
+            store.init().unwrap();
+            save(&store, "old");
+            match deleted {
+                "the database" => std::fs::remove_file(sub.join("history.db")).unwrap(),
+                "all three files" => files(&sub)
+                    .iter()
+                    .for_each(|f| std::fs::remove_file(f).unwrap()),
+                _ => std::fs::remove_dir_all(&sub).unwrap(),
+            }
+            let id = store
+                .save_entry("new", "", "", "", "", "", 0)
+                .unwrap_or_else(|e| panic!("{deleted} deleted: {e:#}"));
+            assert!(sub.join("history.db").exists(), "{deleted} deleted");
+            assert_eq!(texts_on_disk(&sub.join("history.db")), ["new"]);
+            store.save_lesson("day", "# L", "en").unwrap();
+            assert_eq!(ids(store.get_recent(9).unwrap()), [id]);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_replaced_database_is_used_from_the_next_call_on() {
+        let (dir, other) = (TestDir::new(), TestDir::new());
+        let store = new_store(&dir);
+        // Enough for the leftover -wal to hold pages the new file also has.
+        for i in 0..50 {
+            save(&store, &format!("old {i}"));
+        }
+        let replacement = new_store(&other);
+        save(&replacement, "restored");
+        drop(replacement); // moves everything into the one file
+        let path = dir.0.join("history.db");
+        std::fs::rename(other.0.join("history.db"), &path).unwrap();
+
+        let recent = store.get_recent(9).unwrap();
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].original_text, "restored");
+        save(&store, "new");
+        assert_eq!(texts_on_disk(&path), ["new", "restored"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_replacement_keeps_the_wal_it_came_with() {
+        let (dir, other) = (TestDir::new(), TestDir::new());
+        let store = new_store(&dir);
+        save(&store, "old");
+        let replacement = new_store(&other);
+        save(&replacement, "only in the wal");
+        for (from, to) in files(&other.0).iter().zip(files(&dir.0)) {
+            std::fs::remove_file(&to).unwrap();
+            if !from.ends_with("history.db-shm") {
+                std::fs::copy(from, &to).unwrap();
+            }
+        }
+        save(&store, "new");
+        assert_eq!(
+            texts_on_disk(&dir.0.join("history.db")),
+            ["new", "only in the wal"]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_database_moved_away_keeps_its_last_entries() {
+        let dir = TestDir::new();
+        let store = new_store(&dir);
+        save(&store, "old");
+        let backup = dir.0.join("backup.db");
+        std::fs::rename(dir.0.join("history.db"), &backup).unwrap();
+        save(&store, "new");
+        assert_eq!(texts_on_disk(&backup), ["old"]);
+        assert_eq!(texts_on_disk(&dir.0.join("history.db")), ["new"]);
+    }
+
+    /// While another program reads the old file, the old `-wal` cannot be
+    /// emptied, and SQLite would mix it into the new file.
+    #[cfg(unix)]
+    #[test]
+    fn a_replacement_waits_until_the_old_wal_is_free() {
+        let (dir, other) = (TestDir::new(), TestDir::new());
+        let store = new_store(&dir);
+        save(&store, "old");
+        let path = dir.0.join("history.db");
+        let reader = Connection::open(&path).unwrap();
+        reader
+            .execute_batch("BEGIN; SELECT * FROM history;")
+            .unwrap();
+        save(&store, "old 2");
+        let replacement = new_store(&other);
+        save(&replacement, "restored");
+        drop(replacement);
+        store
+            .with(|c| Ok(c.busy_timeout(Duration::from_millis(20))?))
+            .unwrap();
+        std::fs::rename(other.0.join("history.db"), &path).unwrap();
+
+        for _ in 0..2 {
+            assert_eq!(
+                store.get_recent(9).unwrap_err().to_string(),
+                "history.db was replaced while another program was using it"
+            );
+        }
+        reader.execute_batch("COMMIT").unwrap();
+        save(&store, "new");
+        assert_eq!(texts_on_disk(&path), ["new", "restored"]);
+    }
+
+    // ── permissions ─────────────────────────────────────────────────────────
+
+    #[cfg(unix)]
+    mod private_files {
+        use super::*;
+        use std::os::unix::fs::PermissionsExt;
+
+        fn mode(path: &Path) -> u32 {
+            std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+        }
+
+        fn set_mode(path: &Path, mode: u32) {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+
+        #[test]
+        fn a_new_database_is_private() {
+            let dir = TestDir::new();
+            let store = new_store(&dir);
+            save(&store, "a");
+            assert_eq!(files(&dir.0).map(|f| mode(&f)), [0o600; 3]);
+            std::fs::remove_file(dir.0.join("history.db")).unwrap();
+            save(&store, "b");
+            assert_eq!(files(&dir.0).map(|f| mode(&f)), [0o600; 3], "recreated");
+        }
+
+        #[test]
+        fn an_existing_database_is_tightened_and_nothing_else() {
+            let dir = TestDir::new();
+            set_mode(&dir.0, 0o755);
+            let notes = dir.0.join("history.db.txt");
+            std::fs::write(&notes, "").unwrap();
+            set_mode(&notes, 0o644);
+            // Stays open, so the -wal and -shm files exist.
+            let old = new_store(&dir);
+            save(&old, "old");
+            for file in files(&dir.0) {
+                set_mode(&file, 0o664);
+            }
+
+            let store = new_store(&dir);
+            assert_eq!(files(&dir.0).map(|f| mode(&f)), [0o600; 3]);
+            assert_eq!((mode(&dir.0), mode(&notes)), (0o755, 0o644));
+            assert_eq!(store.get_recent(9).unwrap().len(), 1);
+        }
+
+        #[test]
+        fn a_linked_database_is_tightened_where_it_is() {
+            let (dir, real) = (TestDir::new(), TestDir::new());
+            let old = new_store(&real);
+            save(&old, "old");
+            for file in files(&real.0) {
+                set_mode(&file, 0o644);
+            }
+            std::os::unix::fs::symlink(real.0.join("history.db"), dir.0.join("history.db"))
+                .unwrap();
+            let store = new_store(&dir);
+            assert_eq!(files(&real.0).map(|f| mode(&f)), [0o600; 3]);
+            assert_eq!(store.get_recent(9).unwrap().len(), 1);
+        }
+
+        #[test]
+        fn history_works_when_tightening_fails() {
+            test_log();
+            let dir = TestDir::new();
+            let mut store = Store::new(dir.0.join("history.db"), &USABLE);
+            store.restrict = |_| Err(io::Error::other("not the owner"));
+            store.init().unwrap();
+            save(&store, "a");
+            assert_eq!(store.get_recent(9).unwrap().len(), 1);
+            let log = test_log();
+            let path = dir.0.file_name().unwrap().to_str().unwrap();
+            assert!(
+                log.lines()
+                    .any(|l| l.contains("WARN") && l.contains(path) && l.contains("not the owner")),
+                "{log}"
+            );
+        }
     }
 
     // ── order ───────────────────────────────────────────────────────────────

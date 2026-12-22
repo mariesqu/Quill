@@ -210,30 +210,209 @@ async fn dropped_connection_is_cut_off() {
     }
 }
 
+/// Limits for a server on this machine, short enough for a test. `headers` is
+/// long, so a test that means another limit cannot run into it.
+const SHORT: Limits = Limits {
+    headers: Duration::from_secs(60),
+    idle: Duration::from_millis(300),
+    finished: Duration::from_millis(20),
+};
+
+/// What a server does after the response headers.
+enum Step {
+    Send(String),
+    Pause(Duration),
+    /// Close the connection without ending the body.
+    Drop,
+}
+use Step::*;
+
+/// The answer of an OpenAI-compatible server that follows `steps` and then
+/// keeps the connection open without sending anything.
+async fn openai_steps(limits: Limits, steps: Vec<Step>) -> (String, Option<String>) {
+    let (listener, url) = listen().await;
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        read_request(&mut socket).await;
+        socket.write_all(HEAD.as_bytes()).await.unwrap();
+        for step in steps {
+            match step {
+                Send(part) => send_part(&mut socket, part.as_bytes()).await,
+                Pause(time) => tokio::time::sleep(time).await,
+                Drop => return None,
+            }
+        }
+        Some(socket)
+    });
+    let stream = post_openai_chat_within(limits, &url, serde_json::json!({}), None, &[]).await;
+    let result = collect(stream.unwrap()).await;
+    drop(server.await.unwrap());
+    result
+}
+
+/// A text chunk that carries a finish reason.
+fn text_with_reason(text: &str) -> String {
+    HI.replace("null", "\"stop\"").replace("Hi", text)
+}
+
+const SILENT: &str = "The answer was cut off: the provider sent nothing for too long.";
+
 #[tokio::test]
 async fn silent_server_is_cut_off_unless_the_answer_had_finished() {
-    for (body, expected) in [
-        (
-            HI.to_string(),
-            failed(
-                "Hi",
-                "The answer was cut off: the provider sent nothing for too long.",
-            ),
-        ),
-        (HI.to_string() + &finish("stop"), complete("Hi")),
-    ] {
+    let hi = || Send(HI.into());
+    let silent = openai_steps(SHORT, vec![hi()]).await;
+    assert_eq!(silent, failed("Hi", SILENT));
+    let finished = openai_steps(SHORT, vec![hi(), Send(finish("stop"))]).await;
+    assert_eq!(finished, complete("Hi"));
+}
+
+#[tokio::test]
+async fn a_finish_reason_without_text_shortens_the_wait() {
+    let limits = Limits {
+        idle: Duration::from_secs(60), // longer than `collect` waits
+        ..SHORT
+    };
+    for text in [HI.to_string(), text_with_reason("Hi")] {
+        let steps = vec![Send(text), Send(finish("stop"))];
+        assert_eq!(openai_steps(limits, steps).await, complete("Hi"));
+    }
+}
+
+/// Some compatible servers put a finish reason on every chunk, so one that
+/// comes with text says nothing about the next pause.
+#[tokio::test]
+async fn a_finish_reason_with_text_does_not_shorten_the_wait() {
+    let limits = Limits {
+        idle: Duration::from_secs(60),
+        ..SHORT
+    };
+    let pause = || Pause(SHORT.finished * 10);
+    let steps = vec![
+        // The first chunk often carries the role and no text.
+        Send(text_with_reason("")),
+        pause(),
+        Send(text_with_reason("Hel")),
+        pause(),
+        Send(text_with_reason("lo")),
+        pause(),
+        Send("data: [DONE]\n\n".into()),
+    ];
+    assert_eq!(openai_steps(limits, steps).await, complete("Hello"));
+}
+
+#[tokio::test]
+async fn text_after_a_finish_reason_ends_the_short_wait() {
+    let steps = vec![
+        Send(HI.into()),
+        Send(finish("stop") + HI),
+        Pause(SHORT.finished * 5),
+        Send(HI.into()),
+    ];
+    assert_eq!(openai_steps(SHORT, steps).await, failed("HiHiHi", SILENT));
+}
+
+#[tokio::test]
+async fn silence_after_reasons_on_every_chunk_is_cut_off() {
+    for chunks in [&["Hi"][..], &["He", "llo"]] {
+        let steps = chunks.iter().map(|t| Send(text_with_reason(t))).collect();
+        assert_eq!(
+            openai_steps(SHORT, steps).await,
+            failed(&chunks.concat(), SILENT)
+        );
+    }
+}
+
+/// The server sent text without a reason before, so for this one it means
+/// something.
+#[tokio::test]
+async fn silence_after_a_reason_on_the_last_chunk_only_is_complete() {
+    let steps = vec![Send(HI.into()), Send(text_with_reason("!"))];
+    assert_eq!(openai_steps(SHORT, steps).await, complete("Hi!"));
+    // Text after a reason proves that this server's reasons mean nothing.
+    let steps = vec![
+        Send(HI.into()),
+        Send(text_with_reason("!")),
+        Send(text_with_reason("?")),
+    ];
+    assert_eq!(openai_steps(SHORT, steps).await, failed("Hi!?", SILENT));
+}
+
+#[tokio::test]
+async fn connection_lost_between_chunks_with_reasons_is_cut_off() {
+    let steps = vec![Send(text_with_reason("Hi")), Drop];
+    let (text, error) = openai_steps(SHORT, steps).await;
+    assert_eq!(text, "Hi");
+    let error = error.expect("a lost connection is an error");
+    assert!(
+        error.starts_with("The answer was cut off: the connection was lost ("),
+        "{error}"
+    );
+    let steps = vec![Send(HI.into()), Send(finish("stop")), Drop];
+    assert_eq!(openai_steps(SHORT, steps).await, complete("Hi"));
+}
+
+// ── Response headers ──────────────────────────────────────────────────────
+
+/// Ask the `kind` of provider for an answer, with `limits`.
+async fn ask(kind: &str, url: &str, limits: Limits) -> Result<ChunkStream, String> {
+    if kind == "ollama" {
+        let cfg = Config {
+            base_url: Some(url.into()),
+            ..Config::default()
+        };
+        let provider = ollama::with_limits(&cfg, limits);
+        return provider.stream_completion("s", "u").await;
+    }
+    post_openai_chat_within(limits, url, serde_json::json!({}), None, &[]).await
+}
+
+#[tokio::test]
+async fn a_server_that_never_answers_is_an_error() {
+    let limits = Limits {
+        headers: Duration::from_millis(50),
+        ..SHORT
+    };
+    for kind in ["generic", "ollama"] {
         let (listener, url) = listen().await;
         let server = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
             read_request(&mut socket).await;
-            socket.write_all(HEAD.as_bytes()).await.unwrap();
-            send_part(&mut socket, body.as_bytes()).await;
-            socket // kept open
+            let closed = socket.read(&mut [0; 16]).await;
+            assert!(matches!(closed, Ok(0) | Err(_)), "{closed:?}");
         });
-        let request = HTTP_CLIENT.post(url).body("x").send().await.unwrap();
-        let stream = openai_sse_stream(request, Duration::from_millis(100));
-        assert_eq!(collect(stream).await, expected);
-        drop(server.await.unwrap());
+        let answer = within("the header limit", ask(kind, &url, limits)).await;
+        assert_eq!(
+            answer.err().as_deref(),
+            Some(
+                "The provider accepted the request but did not start to answer within 50ms. \
+                 It may be overloaded or still loading the model — try again."
+            ),
+            "{kind}"
+        );
+        within("the server to see the close", server).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn slow_headers_are_waited_for_and_can_be_cancelled() {
+    for kind in ["generic", "ollama"] {
+        let (listener, url) = listen().await;
+        let (asked, on_asked) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            read_request(&mut socket).await;
+            // Longer than the limits for a running answer.
+            tokio::time::sleep(SHORT.idle * 2).await;
+            asked.send(()).unwrap();
+            let closed = socket.read(&mut [0; 16]).await;
+            assert!(matches!(closed, Ok(0) | Err(_)), "{closed:?}");
+        });
+        tokio::select! {
+            answer = ask(kind, &url, SHORT) => panic!("{:?}", answer.err()),
+            asked = within("the request", on_asked) => asked.unwrap(),
+        }
+        // The request was dropped here, as the engine does on Cancel.
+        within("the server to see the close", server).await.unwrap();
     }
 }
 
@@ -364,4 +543,55 @@ async fn connection_is_reused_after_a_completed_answer() {
         "the second request opened a new connection"
     );
     assert!(second.await.unwrap());
+}
+
+/// Whether a second request, sent `gap` after the first answer, reuses the
+/// connection when idle ones are kept for `keep`.
+async fn reuses_connection(keep: Duration, gap: Duration) -> bool {
+    let (listener, url) = listen().await;
+    let server = tokio::spawn(async move {
+        const EMPTY: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+        let (mut first, _) = listener.accept().await.unwrap();
+        read_request(&mut first).await;
+        first.write_all(EMPTY).await.unwrap();
+        // The first connection stays open and silent, as behind a router that
+        // has forgotten it.
+        tokio::select! {
+            accepted = listener.accept() => {
+                let (mut second, _) = accepted.unwrap();
+                read_request(&mut second).await;
+                second.write_all(EMPTY).await.unwrap();
+                false
+            }
+            n = first.readable() => {
+                n.unwrap();
+                let closed = first.try_read(&mut [0; 16]);
+                if matches!(closed, Ok(0) | Err(_)) {
+                    let (mut second, _) = listener.accept().await.unwrap();
+                    read_request(&mut second).await;
+                    second.write_all(EMPTY).await.unwrap();
+                    return false;
+                }
+                first.write_all(EMPTY).await.unwrap();
+                true
+            }
+        }
+    });
+    let client = http_client(keep);
+    for pause in [gap, Duration::ZERO] {
+        let answer = within("an answer", client.post(&url).body("x").send()).await;
+        answer.unwrap().bytes().await.unwrap();
+        tokio::time::sleep(pause).await;
+    }
+    server.await.unwrap()
+}
+
+#[tokio::test]
+async fn idle_connections_are_not_kept_long_enough_to_be_dropped_silently() {
+    let ms = Duration::from_millis;
+    assert!(reuses_connection(ms(5_000), ms(20)).await);
+    assert!(!reuses_connection(ms(20), ms(200)).await);
+    // Azure's load balancers and outbound NAT forget a connection after four
+    // minutes, others soon after.
+    assert!(POOL_IDLE <= Duration::from_secs(120), "{POOL_IDLE:?}");
 }
