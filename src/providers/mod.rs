@@ -3,7 +3,7 @@ use futures_util::Stream;
 use std::pin::Pin;
 use std::sync::LazyLock;
 
-use crate::core::config::Config;
+use crate::core::config::{provider_id, Config};
 
 /// The text of an answer as it arrives. An `Err` is the last item and means the
 /// text before it is incomplete; a stream that ends without one is complete.
@@ -65,13 +65,13 @@ fn http_client(pool_idle: std::time::Duration) -> reqwest::Client {
 use std::sync::Arc;
 
 pub fn build_provider(cfg: &Config) -> Arc<dyn Provider> {
-    match cfg.provider.as_str() {
+    match provider_id(&cfg.provider) {
         "openrouter" => Arc::new(openrouter::OpenRouterProvider::new(cfg)),
         "ollama" => Arc::new(ollama::OllamaProvider::new(cfg)),
         "openai" => Arc::new(openai::OpenAIProvider::new(cfg)),
         // Shell-out to the local Claude Code CLI — uses the user's logged-in
         // Anthropic session, no API key here. See `claude_cli.rs`.
-        "claude-cli" | "claude_cli" | "claude" => Arc::new(claude_cli::ClaudeCliProvider::new(cfg)),
+        "claude-cli" => Arc::new(claude_cli::ClaudeCliProvider::new(cfg)),
         _ => Arc::new(generic::GenericProvider::new(cfg)),
     }
 }
@@ -81,7 +81,7 @@ pub fn build_provider(cfg: &Config) -> Arc<dyn Provider> {
 use reqwest::Response;
 use serde_json::Value;
 
-use line_stream::{error_body, line_stream, send, stream_error, End, Limits, Line, LIMITS};
+use line_stream::{error_body, line_stream, send, stream_error, End, Limits, Line};
 
 /// Stream the text of an OpenAI-compatible SSE response. The answer is
 /// complete at `[DONE]`, or when the server closes after a `finish_reason`.
@@ -122,32 +122,19 @@ fn parse_openai_line(line: &[u8]) -> Line {
     }
 }
 
-/// Shared POST helper for OpenAI-compatible chat-completions endpoints.
+/// A request to an OpenAI-compatible chat-completions endpoint.
 ///
 /// Extracts the duplication from the three near-identical providers
 /// (openai / openrouter / generic). Caller supplies the URL, JSON body,
 /// optional bearer token (some endpoints allow anonymous access — e.g.
 /// local LM Studio), and any additional headers (e.g. OpenRouter's
 /// HTTP-Referer + X-Title attribution).
-///
-/// Returns a streaming `ChunkStream` on 2xx, or a friendly error string
-/// via `friendly_error` on any other status or network failure.
-pub async fn post_openai_chat(
+fn openai_request(
     url: &str,
     body: serde_json::Value,
     bearer: Option<&str>,
     extra_headers: &[(&str, &str)],
-) -> Result<ChunkStream, String> {
-    post_openai_chat_within(LIMITS, url, body, bearer, extra_headers).await
-}
-
-async fn post_openai_chat_within(
-    limits: Limits,
-    url: &str,
-    body: serde_json::Value,
-    bearer: Option<&str>,
-    extra_headers: &[(&str, &str)],
-) -> Result<ChunkStream, String> {
+) -> reqwest::RequestBuilder {
     let mut req = HTTP_CLIENT.post(url).json(&body);
     if let Some(token) = bearer.filter(|t| !t.is_empty()) {
         req = req.bearer_auth(token);
@@ -155,7 +142,17 @@ async fn post_openai_chat_within(
     for (k, v) in extra_headers {
         req = req.header(*k, *v);
     }
-    let resp = send(req, limits, |e| format!("Network error: {e}")).await?;
+    req
+}
+
+/// Send an [`openai_request`]. Returns a streaming `ChunkStream` on 2xx, or a
+/// friendly error string via `friendly_error` on any other status or network
+/// failure.
+async fn openai_answer(
+    request: reqwest::RequestBuilder,
+    limits: Limits,
+) -> Result<ChunkStream, String> {
+    let resp = send(request, limits, |e| format!("Network error: {e}")).await?;
     if !resp.status().is_success() {
         let status = resp.status().as_u16();
         let body = error_body(resp, limits).await;

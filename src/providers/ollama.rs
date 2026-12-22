@@ -15,28 +15,27 @@ impl OllamaProvider {
     pub fn new(cfg: &Config) -> Self {
         Self {
             model: cfg.model.clone(),
-            base_url: cfg
-                .base_url
-                .clone()
-                .unwrap_or_else(|| "http://localhost:11434".into()),
+            base_url: cfg.address().into(),
             limits: LIMITS,
         }
     }
-}
 
-#[async_trait]
-impl Provider for OllamaProvider {
-    async fn stream_completion(&self, system: &str, user: &str) -> Result<ChunkStream, String> {
-        let url = format!("{}/api/generate", self.base_url.trim_end_matches('/'));
+    pub(super) fn request(&self, system: &str, user: &str) -> reqwest::RequestBuilder {
+        let url = format!("{}/api/generate", self.base_url);
         let body = json!({
             "model":  self.model,
             "system": system,
             "prompt": user,
             "stream": true,
         });
+        HTTP_CLIENT.post(&url).json(&body)
+    }
+}
 
-        let request = HTTP_CLIENT.post(&url).json(&body);
-        let resp = send(request, self.limits, |e| {
+#[async_trait]
+impl Provider for OllamaProvider {
+    async fn stream_completion(&self, system: &str, user: &str) -> Result<ChunkStream, String> {
+        let resp = send(self.request(system, user), self.limits, |e| {
             format!("Ollama connection error: {e}. Is Ollama running?")
         })
         .await?;

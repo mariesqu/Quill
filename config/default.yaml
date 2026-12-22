@@ -4,9 +4,14 @@
 provider: openrouter
 model: google/gemma-3-27b-it        # Free tier on OpenRouter
 api_key: null                        # Set via env QUILL_API_KEY or settings UI
-# null = the address of the chosen provider. Set it for the "generic" provider,
-# for a proxy, or for Ollama on another computer. It applies to every provider,
-# so remove it when you change the provider.
+# Whom the key is for. Quill writes this next to a saved key and sends the key
+# nowhere else: "openai", or "generic https://api.example.com" with the server.
+# Remove the line when you put another key into the file yourself.
+api_key_for: null
+# null = the address of the chosen provider ("generic": http://localhost:1234/v1,
+# as LM Studio). Set it for the "generic" provider, for a proxy, or for Ollama on
+# another computer. It applies to every provider, so remove it when you change
+# the provider.
 base_url: null
 
 # Hotkey spec uses Windows modifier names (Ctrl / Shift / Alt / Win) —

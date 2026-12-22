@@ -201,8 +201,17 @@ pub struct Config {
     pub provider: String,
     #[serde(default = "default_model")]
     pub model: String,
+    /// The key to send. [`load_config`] leaves it out when the saved one
+    /// belongs to another provider or server.
     #[serde(default)]
     pub api_key: Option<String>,
+    /// The [`key_owner`] of the key in user.yaml, also when `api_key` is left
+    /// out because of it.
+    #[serde(default)]
+    pub api_key_for: Option<String>,
+    /// `api_key` comes from QUILL_API_KEY, which counts for every provider.
+    #[serde(skip)]
+    pub api_key_from_env: bool,
     #[serde(default)]
     pub base_url: Option<String>,
     #[serde(default)]
@@ -251,6 +260,68 @@ fn default_true() -> bool {
     true
 }
 
+/// The name `build_provider` and Settings know a provider by. Any unknown one
+/// is taken for an OpenAI-compatible server.
+pub fn provider_id(provider: &str) -> &'static str {
+    match provider {
+        "openrouter" => "openrouter",
+        "openai" => "openai",
+        "ollama" => "ollama",
+        "claude-cli" | "claude_cli" | "claude" => "claude-cli",
+        _ => "generic",
+    }
+}
+
+/// The address of a provider when `base_url` names none.
+pub fn default_address(provider: &str) -> &'static str {
+    match provider_id(provider) {
+        "openrouter" => "https://openrouter.ai/api/v1",
+        "openai" => "https://api.openai.com/v1",
+        "ollama" => "http://localhost:11434",
+        "claude-cli" => "", // it has none
+        // LM Studio on this computer. Settings offers it too, and saves it as
+        // "no address".
+        _ => "http://localhost:1234/v1",
+    }
+}
+
+/// `base_url`, or the address of the provider without one.
+fn address_of<'a>(provider: &str, base_url: &'a str) -> &'a str {
+    match base_url.trim() {
+        "" => default_address(provider),
+        address => address,
+    }
+}
+
+impl Config {
+    /// Where requests go, without a slash at the end.
+    pub fn address(&self) -> &str {
+        address_of(&self.provider, self.base_url.as_deref().unwrap_or_default())
+            .trim_end_matches('/')
+    }
+}
+
+/// Whom a key entered for `provider` at `base_url` belongs to. It is only ever
+/// sent there.
+///
+/// That is the provider, followed by the server (scheme, host and port) unless
+/// it is the provider's own one: the key of a proxy is not one of the provider.
+pub fn key_owner(provider: &str, base_url: &str) -> String {
+    let server = |address: &str| {
+        reqwest::Url::parse(address).map_or_else(
+            |_| address.to_owned(),
+            |url| url.origin().ascii_serialization(),
+        )
+    };
+    let id = provider_id(provider);
+    let used = server(address_of(id, base_url));
+    if id == "claude-cli" || (id != "generic" && used == server(default_address(id))) {
+        id.into()
+    } else {
+        format!("{id} {used}")
+    }
+}
+
 /// Is the loaded config complete enough to actually call a provider?
 ///
 /// Mirrors the frontend's `isSetupComplete` heuristic in `App.jsx`:
@@ -283,6 +354,8 @@ impl Default for Config {
             provider: default_provider(),
             model: default_model(),
             api_key: None,
+            api_key_for: None,
+            api_key_from_env: false,
             base_url: None,
             hotkey: None,
             hotkey_palette: default_palette_hotkey(),
@@ -302,9 +375,16 @@ impl Default for Config {
 
 /// Load and merge: embedded defaults → user.yaml → env vars.
 pub fn load_config() -> Config {
-    let defaults: serde_yaml::Value =
-        serde_yaml::from_str(DEFAULT_YAML).unwrap_or(serde_yaml::Value::Null);
-    let user_path = user_config_dir().join("user.yaml");
+    load_config_in(&user_config_dir(), &process_env)
+}
+
+fn process_env(name: &str) -> Option<String> {
+    std::env::var(name).ok()
+}
+
+/// [`load_config`] from an explicit directory and environment, for tests.
+fn load_config_in(dir: &Path, env: &dyn Fn(&str) -> Option<String>) -> Config {
+    let user_path = dir.join("user.yaml");
     // Explicit error handling on user.yaml parse: we intentionally keep the
     // original file on disk if it fails to parse. A silent overwrite (the
     // previous behaviour) would clobber a user's hand-edited config on the
@@ -313,7 +393,14 @@ pub fn load_config() -> Config {
     // caller (save_user_config) will also back up before overwriting.
     let mut user = match std::fs::read_to_string(&user_path) {
         Ok(text) => match serde_yaml::from_str::<serde_yaml::Value>(&text) {
-            Ok(v) => v,
+            Ok(mut v) => {
+                if name_key_owner(&mut v) {
+                    if let Err(e) = write_key_owner(&user_path, &text, &v) {
+                        tracing::warn!("the owner of the API key could not be saved: {e:#}");
+                    }
+                }
+                v
+            }
             Err(e) => {
                 tracing::error!(
                     path = %user_path.display(),
@@ -332,39 +419,111 @@ pub fn load_config() -> Config {
     // actually propagates the clear; main.rs filters empty strings to None.
     // Idempotent, so save-path normalization still works unchanged.
     normalize_hotkey_fields(&mut user);
-    let merged = merge_yaml(defaults, user);
-    let mut cfg: Config = match serde_yaml::from_value(merged) {
-        Ok(c) => c,
-        Err(e) => {
-            tracing::error!("merged config failed to deserialize into Config, using defaults: {e}");
-            Config::default()
-        }
-    };
+    let mut cfg = with_defaults(user);
 
     // Env var overrides
-    if let Ok(v) = std::env::var("QUILL_API_KEY") {
-        cfg.api_key = Some(v);
-    }
-    if let Ok(v) = std::env::var("QUILL_PROVIDER") {
+    if let Some(v) = env("QUILL_PROVIDER") {
         cfg.provider = v;
     }
-    if let Ok(v) = std::env::var("QUILL_MODEL") {
+    if let Some(v) = env("QUILL_MODEL") {
         cfg.model = v;
     }
-    if let Ok(v) = std::env::var("QUILL_BASE_URL") {
+    if let Some(v) = env("QUILL_BASE_URL") {
         cfg.base_url = Some(v);
+    }
+    // After the provider and its address, which decide about the saved key.
+    if cfg.api_key.as_deref().is_none_or(str::is_empty) {
+        cfg.api_key_for = None;
+    } else {
+        let owner = key_owner(&cfg.provider, cfg.base_url.as_deref().unwrap_or_default());
+        if cfg.api_key_for.as_ref() != Some(&owner) {
+            tracing::warn!(saved_for = ?cfg.api_key_for, needed_for = owner, "the saved API key is not used");
+            cfg.api_key = None;
+        }
+    }
+    if let Some(v) = env("QUILL_API_KEY") {
+        cfg.api_key = Some(v);
+        cfg.api_key_from_env = true;
     }
 
     cfg
 }
 
-pub fn save_user_config(updates: serde_json::Value) -> Result<()> {
-    save_user_config_in(&user_config_dir(), updates)
+/// The settings in `user`, and the built-in ones for the rest.
+fn with_defaults(user: serde_yaml::Value) -> Config {
+    let defaults: serde_yaml::Value =
+        serde_yaml::from_str(DEFAULT_YAML).unwrap_or(serde_yaml::Value::Null);
+    match serde_yaml::from_value(merge_yaml(defaults, user)) {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::error!("merged config failed to deserialize into Config, using defaults: {e}");
+            Config::default()
+        }
+    }
 }
 
-/// [`save_user_config`] on an explicit directory, so tests never touch the
-/// real `~/.quill`.
-fn save_user_config_in(dir: &Path, updates: serde_json::Value) -> Result<()> {
+const KEY_OWNER: &str = "api_key_for";
+
+/// The text of a field, or nothing.
+fn text_in<'a>(value: &'a serde_yaml::Value, name: &str) -> &'a str {
+    value
+        .get(name)
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .trim()
+}
+
+/// Add the owner to a user.yaml that has a key without one. Returns whether it
+/// did.
+///
+/// It is the provider and address of the file itself: that is where every
+/// version so far has sent this key. The environment does not count, and a
+/// provider that needs no key becomes the owner as well. Either way the key
+/// may have been entered for somebody else, so it is then asked for again.
+fn name_key_owner(user: &mut serde_yaml::Value) -> bool {
+    if text_in(user, "api_key").is_empty() || !text_in(user, KEY_OWNER).is_empty() {
+        return false;
+    }
+    let saved = with_defaults(user.clone());
+    let owner = key_owner(
+        &saved.provider,
+        saved.base_url.as_deref().unwrap_or_default(),
+    );
+    if let Some(map) = user.as_mapping_mut() {
+        map.insert(KEY_OWNER.into(), owner.into());
+    }
+    true
+}
+
+/// Write the owner that [`name_key_owner`] has added to `named`, so that it
+/// stays the same when the provider in the file changes. The rest of `text`,
+/// with the comments of the user, stays.
+fn write_key_owner(path: &Path, text: &str, named: &serde_yaml::Value) -> Result<()> {
+    let owner = text_in(named, KEY_OWNER);
+    // One without a value may be there.
+    let is_other = |line: &&str| !line.starts_with(KEY_OWNER);
+    let lines: Vec<&str> = text.trim_end().lines().filter(is_other).collect();
+    let mut new = format!("{}\n{KEY_OWNER}: {owner}\n", lines.join("\n"));
+    let is_same = |v: serde_yaml::Value| v == *named;
+    if !serde_yaml::from_str(&new).is_ok_and(is_same) {
+        new = serde_yaml::to_string(named)?; // written in some other style
+    }
+    // The file itself, if this is a link.
+    let path = path.canonicalize()?;
+    write_private(&path, &new)
+}
+
+pub fn save_user_config(updates: serde_json::Value) -> Result<()> {
+    save_user_config_in(&user_config_dir(), updates, &process_env)
+}
+
+/// [`save_user_config`] on an explicit directory and environment, so tests
+/// never touch the real `~/.quill`.
+fn save_user_config_in(
+    dir: &Path,
+    updates: serde_json::Value,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<()> {
     std::fs::create_dir_all(dir)?;
     let path = dir.join("user.yaml");
 
@@ -373,7 +532,7 @@ fn save_user_config_in(dir: &Path, updates: serde_json::Value) -> Result<()> {
     // edited config. Instead the broken text is backed up before the write
     // below, and we proceed with an empty base.
     let mut broken: Option<String> = None;
-    let existing = if path.exists() {
+    let mut existing = if path.exists() {
         let text = std::fs::read_to_string(&path)?;
         match serde_yaml::from_str::<serde_yaml::Value>(&text) {
             Ok(v) => v,
@@ -419,11 +578,37 @@ fn save_user_config_in(dir: &Path, updates: serde_json::Value) -> Result<()> {
     // which would otherwise let the old on-disk value survive.
     normalize_hotkey_fields(&mut updates_yaml);
 
+    // A key never gets into the file without its owner, and one that is there
+    // already keeps the one it has when the provider changes.
+    name_key_owner(&mut existing);
+    if text_in(&updates_yaml, "api_key").is_empty() {
+        if let Some(map) = updates_yaml.as_mapping_mut() {
+            map.remove(KEY_OWNER);
+        }
+    } else if text_in(&updates_yaml, KEY_OWNER).is_empty() {
+        let saved = with_defaults(existing.clone());
+        let chosen = |name: &str, variable: &str, saved: String| {
+            Some(text_in(&updates_yaml, name).to_owned())
+                .filter(|new| !new.is_empty())
+                .or_else(|| env(variable))
+                .unwrap_or(saved)
+        };
+        let provider = chosen("provider", "QUILL_PROVIDER", saved.provider);
+        let base_url = chosen(
+            "base_url",
+            "QUILL_BASE_URL",
+            saved.base_url.unwrap_or_default(),
+        );
+        if let Some(map) = updates_yaml.as_mapping_mut() {
+            map.insert(KEY_OWNER.into(), key_owner(&provider, &base_url).into());
+        }
+    }
+
     // Privacy guard: if a field is currently sourced from an environment
     // variable, DO NOT write it back to user.yaml. Without this, the Settings
     // panel round-trip (load merged config → user edits other fields → save
     // full config back) would persist the env-var secret to disk, leaking it.
-    strip_env_overridden_fields(&mut updates_yaml);
+    strip_env_overridden_fields(&mut updates_yaml, env);
 
     let merged = merge_yaml(existing, updates_yaml);
     let text = serde_yaml::to_string(&merged)?;
@@ -575,17 +760,21 @@ fn normalize_hotkey_fields(value: &mut serde_yaml::Value) {
 /// Remove fields from the update payload that are currently being supplied by
 /// an environment variable. Prevents the Settings UI from persisting a
 /// transient env-var secret into the on-disk user.yaml.
-fn strip_env_overridden_fields(value: &mut serde_yaml::Value) {
+fn strip_env_overridden_fields(
+    value: &mut serde_yaml::Value,
+    env: &dyn Fn(&str) -> Option<String>,
+) {
     use serde_yaml::Value;
     if let Value::Mapping(map) = value {
         const ENV_MAPPED: &[(&str, &str)] = &[
             ("api_key", "QUILL_API_KEY"),
+            (KEY_OWNER, "QUILL_API_KEY"),
             ("provider", "QUILL_PROVIDER"),
             ("model", "QUILL_MODEL"),
             ("base_url", "QUILL_BASE_URL"),
         ];
         for (field, env_name) in ENV_MAPPED {
-            if std::env::var(env_name).is_ok() {
+            if env(env_name).is_some() {
                 map.remove(Value::String((*field).into()));
             }
         }
@@ -709,6 +898,7 @@ mod tests {
         assert_eq!(from_yaml.provider, from_rust.provider);
         assert_eq!(from_yaml.model, from_rust.model);
         assert_eq!(from_yaml.api_key, from_rust.api_key);
+        assert_eq!(from_yaml.api_key_for, from_rust.api_key_for);
         assert_eq!(from_yaml.base_url, from_rust.base_url);
         assert_eq!(from_yaml.hotkey, from_rust.hotkey);
         assert_eq!(from_yaml.hotkey_palette, from_rust.hotkey_palette);
@@ -771,7 +961,7 @@ mod tests {
         let path = dir.0.join("user.yaml");
         let ui = "ui:\n  overlay:\n    pinned_translate:\n      a: de\n      b: ja\n";
         std::fs::write(&path, ui).unwrap();
-        save_user_config_in(&dir.0, json!({"ui": {"theme": "dark"}})).unwrap();
+        save_in(&dir.0, json!({"ui": {"theme": "dark"}})).unwrap();
         assert_eq!(read_yaml(&path), yaml(&format!("{ui}  theme: dark\n")));
         let saved = serde_yaml::to_value(ThemeChoice::Dark).unwrap();
         assert_eq!(saved, Value::String("dark".into()));
@@ -966,6 +1156,14 @@ mod tests {
     use crate::core::history::TestDir;
     use serde_json::json;
 
+    fn no_env(_: &str) -> Option<String> {
+        None
+    }
+
+    fn save_in(dir: &Path, updates: serde_json::Value) -> Result<()> {
+        save_user_config_in(dir, updates, &no_env)
+    }
+
     fn read_yaml(path: &Path) -> Value {
         yaml(&std::fs::read_to_string(path).unwrap())
     }
@@ -985,14 +1183,14 @@ mod tests {
     fn save_merges_into_the_existing_file() {
         let dir = TestDir::new();
         let conf = dir.0.join("a").join("config");
-        save_user_config_in(&conf, json!({"language": "fr"})).unwrap();
+        save_in(&conf, json!({"language": "fr"})).unwrap();
         let path = conf.join("user.yaml");
         std::fs::write(
             &path,
             "api_key: sk-secret\nlanguage: fr\nhotkey_palette: Ctrl+P\npersona:\n  tone: witty\n",
         )
         .unwrap();
-        save_user_config_in(
+        save_in(
             &conf,
             json!({"api_key": "", "api_key_set": true, "hotkey": "", "hotkey_palette": null,
                    "language": "de", "persona": {"enabled": true}}),
@@ -1000,7 +1198,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             read_yaml(&path),
-            yaml("api_key: sk-secret\nlanguage: de\nhotkey_palette: ''\npersona:\n  tone: witty\n  enabled: true\n")
+            yaml("api_key: sk-secret\napi_key_for: openrouter\nlanguage: de\nhotkey_palette: ''\npersona:\n  tone: witty\n  enabled: true\n")
         );
     }
 
@@ -1010,7 +1208,7 @@ mod tests {
         let path = dir.0.join("user.yaml");
         std::fs::write(&path, BROKEN).unwrap();
         std::fs::write(dir.0.join("user.yaml.bak"), "older backup").unwrap();
-        save_user_config_in(&dir.0, json!({"language": "fr"})).unwrap();
+        save_in(&dir.0, json!({"language": "fr"})).unwrap();
         assert_eq!(read_yaml(&path), yaml("language: fr"));
         assert_eq!(
             std::fs::read_to_string(dir.0.join("user.yaml.bak")).unwrap(),
@@ -1026,7 +1224,7 @@ mod tests {
         std::fs::write(&path, BROKEN).unwrap();
         // A directory in the way of the temporary file makes the write fail.
         std::fs::create_dir(dir.0.join("user.yaml.tmp")).unwrap();
-        assert!(save_user_config_in(&dir.0, json!({"language": "fr"})).is_err());
+        assert!(save_in(&dir.0, json!({"language": "fr"})).is_err());
         assert_eq!(std::fs::read_to_string(&path).ok().as_deref(), Some(BROKEN));
     }
 
@@ -1036,7 +1234,7 @@ mod tests {
         let path = dir.0.join("user.yaml");
         std::fs::write(&path, "api_key: sk-secret\n").unwrap();
         std::fs::create_dir(dir.0.join("user.yaml.tmp")).unwrap();
-        assert!(save_user_config_in(&dir.0, json!({"language": "fr"})).is_err());
+        assert!(save_in(&dir.0, json!({"language": "fr"})).is_err());
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
             "api_key: sk-secret\n"
@@ -1051,6 +1249,168 @@ mod tests {
         std::fs::create_dir(&path).unwrap();
         assert!(write_private(&path, "api_key: sk-secret\n").is_err());
         assert_eq!(file_names(&dir), ["user.yaml"]);
+    }
+
+    // ── the owner of the key ────────────────────────────────────────────────
+
+    /// The config after a start with this user.yaml, and the file after it.
+    fn start(text: &str) -> (TestDir, Config) {
+        let dir = TestDir::new();
+        std::fs::write(dir.0.join("user.yaml"), text).unwrap();
+        let config = load_config_in(&dir.0, &no_env);
+        (dir, config)
+    }
+
+    #[test]
+    fn a_key_belongs_to_a_provider_and_its_server() {
+        for (provider, address, owner) in [
+            ("openrouter", "", "openrouter"),
+            ("openai", "https://API.openai.com:443/v1/", "openai"),
+            (
+                "openai",
+                "https://proxy.example/v1",
+                "openai https://proxy.example",
+            ),
+            ("generic", "", "generic http://localhost:1234"),
+            (
+                "generic",
+                "https://a.example/v1",
+                "generic https://a.example",
+            ),
+            (
+                "generic",
+                "https://a.example/other",
+                "generic https://a.example",
+            ),
+            ("generic", "http://a.example/v1", "generic http://a.example"),
+            (
+                "generic",
+                "https://a.example@b.example/v1",
+                "generic https://b.example",
+            ),
+            ("groq", "https://a.example", "generic https://a.example"),
+            ("claude", "https://a.example", "claude-cli"),
+            ("ollama", "", "ollama"),
+        ] {
+            assert_eq!(key_owner(provider, address), owner, "{provider} {address}");
+        }
+    }
+
+    #[test]
+    fn a_saved_key_is_used_only_for_its_owner() {
+        for (file, used) in [
+            ("api_key_for: openrouter", true),
+            ("api_key_for: openai", false),
+            ("provider: openai\napi_key_for: openrouter", false),
+            ("base_url: https://b.example\napi_key_for: openrouter", false),
+            ("provider: generic\nbase_url: https://a.example/v2\napi_key_for: generic https://a.example", true),
+            ("provider: generic\nbase_url: https://b.example/v2\napi_key_for: generic https://a.example", false),
+            ("provider: ollama\napi_key_for: openrouter", false),
+        ] {
+            let (_dir, config) = start(&format!("api_key: sk\n{file}\n"));
+            assert_eq!(config.api_key.is_some(), used, "{file}");
+            assert!(config.api_key_for.is_some(), "Settings can offer it again");
+        }
+        let (_dir, config) = start("api_key: ''\napi_key_for: openrouter\n");
+        assert_eq!(config.api_key_for, None, "there is no key");
+    }
+
+    #[test]
+    fn a_file_without_an_owner_gets_the_one_its_key_was_sent_to() {
+        for (file, owner, used) in [
+            ("# mine\napi_key: sk # secret", "openrouter", true),
+            ("api_key: sk\nprovider: openai\n\n", "openai", true),
+            (
+                "api_key: sk\nprovider: generic\nbase_url: https://a.example/v1",
+                "generic https://a.example",
+                true,
+            ),
+            // Entered for nobody knows whom.
+            ("api_key: sk\nprovider: ollama", "ollama", true),
+            ("{api_key: sk, provider: openai}", "openai", true),
+        ] {
+            let (dir, config) = start(file);
+            assert_eq!(config.api_key.is_some(), used, "{file}");
+            assert_eq!(config.api_key_for.as_deref(), Some(owner));
+            let path = dir.0.join("user.yaml");
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert_eq!(text_in(&yaml(&text), KEY_OWNER), owner);
+            if !file.starts_with('{') {
+                assert!(text.starts_with(file.trim_end()), "comments stay: {text}");
+            }
+            // The next version of the file names another provider.
+            let edited = text.replace("provider: openai", "provider: openrouter");
+            let edited = edited.replace("provider: ollama", "provider: openai");
+            if edited != text {
+                std::fs::write(&path, edited).unwrap();
+                assert_eq!(load_config_in(&dir.0, &no_env).api_key, None, "{file}");
+            }
+        }
+        let (dir, _) = start("api_key: sk\napi_key_for: null # whom\n# end\n");
+        let text = std::fs::read_to_string(dir.0.join("user.yaml")).unwrap();
+        assert_eq!(text, "api_key: sk\n# end\napi_key_for: openrouter\n");
+        for file in ["provider: openai\n", "api_key: null\n", "api_key: ''\n"] {
+            let (dir, _) = start(file);
+            let text = std::fs::read_to_string(dir.0.join("user.yaml")).unwrap();
+            assert_eq!(text, file, "nothing to add");
+        }
+    }
+
+    #[test]
+    fn the_environment_decides_where_but_never_whose_the_saved_key_is() {
+        let dir = TestDir::new();
+        let path = dir.0.join("user.yaml");
+        std::fs::write(&path, "api_key: sk\n").unwrap();
+        let openai = |name: &str| (name == "QUILL_PROVIDER").then(|| "openai".to_string());
+        let config = load_config_in(&dir.0, &openai);
+        assert_eq!((config.provider.as_str(), config.api_key), ("openai", None));
+        assert_eq!(text_in(&read_yaml(&path), KEY_OWNER), "openrouter");
+        let elsewhere = |name: &str| (name == "QUILL_BASE_URL").then(|| "http://b".to_string());
+        assert_eq!(load_config_in(&dir.0, &elsewhere).api_key, None);
+
+        // A key from the environment is for whatever is configured.
+        let both = |name: &str| match name {
+            "QUILL_API_KEY" => Some("env".to_string()),
+            name => openai(name),
+        };
+        let config = load_config_in(&dir.0, &both);
+        assert_eq!(config.api_key.as_deref(), Some("env"));
+        assert!(config.api_key_from_env);
+        save_user_config_in(
+            &dir.0,
+            json!({"api_key": "env", "api_key_for": "openai"}),
+            &both,
+        )
+        .unwrap();
+        let file = read_yaml(&path);
+        assert_eq!(
+            (text_in(&file, "api_key"), text_in(&file, KEY_OWNER)),
+            ("sk", "openrouter")
+        );
+        // Entered while the environment names the provider.
+        save_user_config_in(&dir.0, json!({"api_key": "new"}), &openai).unwrap();
+        assert_eq!(text_in(&read_yaml(&path), KEY_OWNER), "openai");
+    }
+
+    #[test]
+    fn saving_keeps_the_key_with_its_owner() {
+        let dir = TestDir::new();
+        let path = dir.0.join("user.yaml");
+        let loaded = || load_config_in(&dir.0, &no_env).api_key;
+        std::fs::write(&path, "api_key: sk-or\n").unwrap();
+        save_in(&dir.0, json!({"provider": "openai"})).unwrap();
+        assert_eq!(loaded(), None, "that key is for OpenRouter");
+        save_in(&dir.0, json!({"provider": "openrouter", "api_key": ""})).unwrap();
+        assert_eq!(loaded().as_deref(), Some("sk-or"), "back to the owner");
+
+        save_in(&dir.0, json!({"provider": "openai", "api_key": "sk-ai"})).unwrap();
+        assert_eq!(loaded().as_deref(), Some("sk-ai"));
+        assert_eq!(text_in(&read_yaml(&path), KEY_OWNER), "openai");
+        let server = json!({"provider": "generic", "base_url": "http://a:1/v1", "api_key": "k"});
+        save_in(&dir.0, server).unwrap();
+        assert_eq!(loaded().as_deref(), Some("k"));
+        save_in(&dir.0, json!({"base_url": "http://b:1/v1"})).unwrap();
+        assert_eq!(loaded(), None);
     }
 
     #[cfg(unix)]
@@ -1090,7 +1450,7 @@ mod tests {
             // Another user who opened the readable stale file keeps access to
             // it whatever its mode becomes later.
             let mut other_user = std::fs::File::open(&tmp).unwrap();
-            save_user_config_in(&dir.0, json!({"language": "fr"})).unwrap();
+            save_in(&dir.0, json!({"language": "fr"})).unwrap();
             let mut seen = String::new();
             other_user.read_to_string(&mut seen).unwrap();
             assert_eq!(seen, "");
@@ -1104,7 +1464,7 @@ mod tests {
             let path = dir.0.join("user.yaml");
             let bak = dir.0.join("user.yaml.bak");
             write_with_mode(&path, BROKEN, 0o644);
-            save_user_config_in(&dir.0, json!({"language": "fr"})).unwrap();
+            save_in(&dir.0, json!({"language": "fr"})).unwrap();
             assert_eq!(mode(&bak), 0o600);
         }
 
@@ -1115,7 +1475,7 @@ mod tests {
             write_with_mode(&path, BROKEN, 0o644);
             // A directory in the way forces the timestamped fallback name.
             std::fs::create_dir(dir.0.join("user.yaml.bak")).unwrap();
-            save_user_config_in(&dir.0, json!({"language": "fr"})).unwrap();
+            save_in(&dir.0, json!({"language": "fr"})).unwrap();
             let names = file_names(&dir);
             assert_eq!(names.len(), 3, "{names:?}");
             let copy = names

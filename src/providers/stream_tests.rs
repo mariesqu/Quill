@@ -32,8 +32,8 @@ fn provider(kind: &str, url: &str) -> Arc<dyn Provider> {
     })
 }
 
-/// Read one request, headers and body.
-async fn read_request(socket: &mut TcpStream) {
+/// Read one request, headers and body, and return it in lower case.
+async fn read_request(socket: &mut TcpStream) -> String {
     let mut request = Vec::new();
     loop {
         let n = socket.read_buf(&mut request).await.unwrap();
@@ -43,7 +43,7 @@ async fn read_request(socket: &mut TcpStream) {
             let length = head.split("content-length: ").nth(1).unwrap();
             let length: usize = length.lines().next().unwrap().parse().unwrap();
             if body.len() >= length {
-                return;
+                return text;
             }
         }
     }
@@ -113,6 +113,66 @@ const LENGTH: &str = "The answer was cut off: the model reached its length limit
 
 fn finish(reason: &str) -> String {
     format!("data: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"{reason}\"}}]}}\n\n")
+}
+
+// ── Address ───────────────────────────────────────────────────────────────
+
+/// Nothing is sent here: these are the real servers.
+#[test]
+fn without_an_address_each_provider_uses_its_own() {
+    for base_url in [None, Some(" ".to_string())] {
+        let cfg = |provider: &str| Config {
+            provider: provider.into(),
+            api_key: Some("key".into()),
+            base_url: base_url.clone(),
+            ..Config::default()
+        };
+        // LM Studio on this computer, which is what Settings shows and saves
+        // as "no address".
+        let generic = generic::GenericProvider::new(&cfg("generic")).request("s", "u");
+        let openai = openai::OpenAIProvider::new(&cfg("openai")).request("s", "u");
+        let openrouter = openrouter::OpenRouterProvider::new(&cfg("openrouter")).request("s", "u");
+        let ollama = ollama::OllamaProvider::new(&cfg("ollama")).request("s", "u");
+        for (request, address, sends_key) in [
+            (generic, "http://localhost:1234/v1/chat/completions", true),
+            (openai, "https://api.openai.com/v1/chat/completions", true),
+            (
+                openrouter,
+                "https://openrouter.ai/api/v1/chat/completions",
+                true,
+            ),
+            (ollama, "http://localhost:11434/api/generate", false),
+        ] {
+            let request = request.build().unwrap();
+            assert_eq!(request.url().as_str(), address);
+            let key = request.headers().get("authorization");
+            assert_eq!(key.is_some(), sends_key, "{address}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_address_in_the_configuration_is_used_by_every_provider() {
+    for (kind, path) in [
+        ("generic", "/v1/chat/completions"),
+        ("some-other-name", "/v1/chat/completions"),
+        ("openai", "/v1/chat/completions"),
+        ("openrouter", "/v1/chat/completions"),
+        ("ollama", "/v1/api/generate"),
+    ] {
+        let (listener, url) = listen().await;
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            read_request(&mut socket).await
+        });
+        let provider = provider(kind, &format!("{url}/v1/"));
+        let asking =
+            tokio::spawn(async move { provider.stream_completion("s", "u").await.is_ok() });
+        let request = within("the request", server).await.unwrap();
+        asking.abort();
+        let line = request.lines().next().unwrap();
+        assert_eq!(line, format!("post {path} http/1.1"), "{kind}");
+    }
 }
 
 // ── Completion ────────────────────────────────────────────────────────────
@@ -244,7 +304,8 @@ async fn openai_steps(limits: Limits, steps: Vec<Step>) -> (String, Option<Strin
         }
         Some(socket)
     });
-    let stream = post_openai_chat_within(limits, &url, serde_json::json!({}), None, &[]).await;
+    let request = openai_request(&url, serde_json::json!({}), None, &[]);
+    let stream = openai_answer(request, limits).await;
     let result = collect(stream.unwrap()).await;
     drop(server.await.unwrap());
     result
@@ -363,7 +424,8 @@ async fn ask(kind: &str, url: &str, limits: Limits) -> Result<ChunkStream, Strin
         let provider = ollama::with_limits(&cfg, limits);
         return provider.stream_completion("s", "u").await;
     }
-    post_openai_chat_within(limits, url, serde_json::json!({}), None, &[]).await
+    let request = openai_request(url, serde_json::json!({}), None, &[]);
+    openai_answer(request, limits).await
 }
 
 #[tokio::test]

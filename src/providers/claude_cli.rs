@@ -23,6 +23,8 @@
 
 use async_trait::async_trait;
 use futures_util::{stream, Stream};
+use std::ffi::OsString;
+use std::path::PathBuf;
 use std::process::Stdio;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, ChildStdout, Command};
@@ -39,13 +41,131 @@ pub struct ClaudeCliProvider {
     model: String,
     /// Program and leading arguments; the CLI flags are appended.
     command: Vec<String>,
+    #[cfg_attr(windows, allow(dead_code))]
+    places: Places,
 }
+
+/// Where to look for the CLI, besides its `PATH`.
+///
+/// An app opened from Finder or a Linux desktop does not get the `PATH` of the
+/// user's shell. Asking a login shell would run the user's start-up files,
+/// which can wait for input or take seconds, and the places below cover the
+/// ways to install the CLI. They are looked at for every request, so that one
+/// installed later is found without a restart; it takes a few file lookups.
+#[derive(Default)]
+#[cfg_attr(windows, allow(dead_code))] // there the system finds it
+struct Places {
+    path: OsString,
+    dirs: Vec<PathBuf>,
+    /// Has a directory with a `bin` for every version of node.
+    nvm: PathBuf,
+}
+
+#[cfg_attr(windows, allow(dead_code))]
+impl Places {
+    fn usual() -> Self {
+        let home = dirs::home_dir().unwrap_or_default();
+        let in_home = [
+            ".local/bin",
+            ".claude/local",
+            ".npm-global/bin",
+            ".volta/bin",
+            ".bun/bin",
+            ".asdf/shims",
+            ".local/share/mise/shims",
+            ".local/share/pnpm",
+            "Library/pnpm",
+            ".local/share/fnm/aliases/default/bin",
+            "Library/Application Support/fnm/aliases/default/bin",
+        ];
+        let system = [
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+            "/home/linuxbrew/.linuxbrew/bin",
+            "/usr/bin",
+            "/snap/bin",
+        ];
+        Self {
+            path: std::env::var_os("PATH").unwrap_or_default(),
+            dirs: in_home
+                .iter()
+                .map(|dir| home.join(dir))
+                .chain(system.iter().map(PathBuf::from))
+                .collect(),
+            nvm: home.join(".nvm/versions/node"),
+        }
+    }
+
+    /// The directories on `PATH`. The CLI runs in another directory than
+    /// Quill, so relative ones mean nothing.
+    fn on_path(&self) -> Vec<PathBuf> {
+        let dirs = std::env::split_paths(&self.path);
+        dirs.filter(|dir| dir.is_absolute()).collect()
+    }
+
+    /// The usual places, then the versions of node, newest first.
+    #[cfg(unix)]
+    fn elsewhere(&self) -> Vec<PathBuf> {
+        let mut versions: Vec<(Vec<u32>, PathBuf)> = std::fs::read_dir(&self.nvm)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let numbers = name.trim_start_matches('v').split('.');
+                let numbers = numbers.map(|n| n.parse().unwrap_or(0)).collect();
+                (numbers, entry.path().join("bin"))
+            })
+            .collect();
+        versions.sort_by(|a, b| b.cmp(a));
+        let versions = versions.into_iter().map(|(_, bin)| bin);
+        self.dirs.iter().cloned().chain(versions).collect()
+    }
+
+    /// The full path of `program`, and the `PATH` to run it with: npm installs
+    /// a script that needs `node`.
+    #[cfg(unix)]
+    fn find(&self, program: &str) -> Option<(PathBuf, OsString)> {
+        use std::os::unix::fs::PermissionsExt;
+        let is_program = |file: &PathBuf| {
+            let info = std::fs::metadata(file);
+            info.is_ok_and(|info| info.is_file() && info.permissions().mode() & 0o111 != 0)
+        };
+        let dir_with = |name: &str, dirs: &[PathBuf]| {
+            let has_it = |dir: &&PathBuf| is_program(&dir.join(name));
+            dirs.iter().find(has_it).cloned()
+        };
+        let mut path = self.on_path();
+        let elsewhere = self.elsewhere();
+        let dir = match dir_with(program, &path) {
+            Some(dir) => dir,
+            None => {
+                // First, because the node next to it is the one it belongs to.
+                let dir = dir_with(program, &elsewhere)?;
+                path.insert(0, dir.clone());
+                dir
+            }
+        };
+        if dir_with("node", &path).is_none() {
+            path.extend(dir_with("node", &elsewhere));
+        }
+        let path = std::env::join_paths(path).unwrap_or_else(|_| self.path.clone());
+        Some((dir.join(program), path))
+    }
+}
+
+/// Said when the CLI is in none of the [`Places`].
+#[cfg(unix)]
+const NOT_FOUND: &str = "Quill did not find `claude` on the PATH, in Homebrew or in the usual \
+     folders of npm, nvm and the installer. Install the Claude Code CLI \
+     (`npm install -g @anthropic-ai/claude-code`) and sign in with `claude login`.";
 
 impl ClaudeCliProvider {
     pub fn new(cfg: &Config) -> Self {
         Self {
             model: cfg.model.clone(),
             command: vec!["claude".into()],
+            places: Places::usual(),
         }
     }
 }
@@ -70,7 +190,19 @@ impl Provider for ClaudeCliProvider {
             "claude-cli: spawning child"
         );
 
-        let mut child = spawn_claude(&self.command, &self.model, system).map_err(|e| {
+        #[cfg(unix)]
+        let (command, path) = if self.command[0].contains('/') {
+            (self.command.clone(), None)
+        } else {
+            let (program, path) = self.places.find(&self.command[0]).ok_or(NOT_FOUND)?;
+            let mut command = self.command.clone();
+            command[0] = program.to_string_lossy().into_owned();
+            (command, Some(path))
+        };
+        #[cfg(not(unix))]
+        let (command, path) = (self.command.clone(), None);
+
+        let mut child = spawn_claude(&command, path, &self.model, system).map_err(|e| {
             tracing::error!(error = %e, "claude-cli: spawn failed");
             format!(
                 "Failed to launch `claude`: {e}. Install the Claude Code CLI \
@@ -118,9 +250,19 @@ impl Provider for ClaudeCliProvider {
 /// name isn't found on Windows (e.g., claude is installed as a `.cmd`
 /// shim and PATHEXT resolution doesn't catch it), retry once with the
 /// `.cmd` suffix.
-fn spawn_claude(command: &[String], model: &str, system: &str) -> std::io::Result<Child> {
-    fn build_cmd(bin: &str, lead: &[String], model: &str, system: &str) -> Command {
+///
+/// `path` replaces the `PATH` of the child.
+fn spawn_claude(
+    command: &[String],
+    path: Option<OsString>,
+    model: &str,
+    system: &str,
+) -> std::io::Result<Child> {
+    let build_cmd = |bin: &str, lead: &[String]| {
         let mut cmd = Command::new(bin);
+        if let Some(path) = &path {
+            cmd.env("PATH", path);
+        }
         cmd.args(lead)
             .arg("-p")
             .arg("--output-format")
@@ -147,14 +289,14 @@ fn spawn_claude(command: &[String], model: &str, system: &str) -> std::io::Resul
             // belt-and-braces isolation against any context leakage.
             .current_dir(std::env::temp_dir());
         cmd
-    }
+    };
 
-    match build_cmd(&command[0], &command[1..], model, system).spawn() {
+    match build_cmd(&command[0], &command[1..]).spawn() {
         Ok(c) => Ok(c),
         Err(e) if cfg!(windows) && e.kind() == std::io::ErrorKind::NotFound => {
             // npm installs ship a `.cmd` shim on Windows; std's PATHEXT
             // resolution doesn't cover .cmd, so retry explicitly.
-            build_cmd(&format!("{}.cmd", command[0]), &command[1..], model, system).spawn()
+            build_cmd(&format!("{}.cmd", command[0]), &command[1..]).spawn()
         }
         Err(e) => Err(e),
     }
@@ -282,7 +424,63 @@ mod tests {
             command: ["/bin/sh", "-c", script, "claude"]
                 .map(String::from)
                 .to_vec(),
+            places: Places::default(),
         }
+    }
+
+    fn write_script(path: &std::path::Path, text: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_minimal_path_finds_the_cli_and_its_node_also_when_installed_later() {
+        let dir = crate::core::history::TestDir::new();
+        let at = |name: &str| dir.0.join(name);
+        // Finder's PATH, without the real `claude` or `node` of this computer.
+        std::fs::create_dir_all(at("system")).unwrap();
+        let provider = ClaudeCliProvider {
+            model: String::new(),
+            command: vec!["claude".into()],
+            places: Places {
+                path: format!("{}:relative:", at("system").display()).into(),
+                dirs: vec![at("local"), at("brew")],
+                nvm: at("nvm"),
+            },
+        };
+        let answer = || async {
+            let mut stream = provider.stream_completion("sys", "Hi").await?;
+            let mut text = String::new();
+            while let Some(item) = stream.next().await {
+                text.push_str(&item?);
+            }
+            Ok::<_, String>(text)
+        };
+        assert_eq!(answer().await.unwrap_err(), NOT_FOUND);
+
+        // Only a program counts, and node 20 is newer than node 9.
+        write_script(&at("nvm/v9.0.0/bin/claude"), "#!/bin/sh\necho old\n");
+        write_script(
+            &at("nvm/v20.1.0/bin/claude"),
+            "#!/bin/sh\n/bin/cat; echo \"$PATH\"\n",
+        );
+        write_script(&at("nvm/v20.1.0/bin/node"), "");
+        std::fs::create_dir_all(at("local/claude")).unwrap();
+        let (system, node) = (at("system"), at("nvm/v20.1.0/bin"));
+        let expected = format!("Hi{}:{}\n", node.display(), system.display());
+        assert_eq!(answer().await.unwrap(), expected);
+
+        // One without its own node gets it from elsewhere.
+        write_script(&at("brew/claude"), "#!/bin/sh\necho \"$PATH\"\n");
+        let brew = at("brew");
+        let dirs = [&brew, &system, &node].map(|d| d.display().to_string());
+        assert_eq!(answer().await.unwrap(), dirs.join(":") + "\n");
+
+        // The one on the PATH wins.
+        write_script(&at("system/claude"), "#!/bin/sh\necho mine\n");
+        assert_eq!(answer().await.unwrap(), "mine\n");
     }
 
     async fn collect(script: &str, user: &str) -> (String, Option<String>) {
