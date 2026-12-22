@@ -131,17 +131,18 @@ impl Ui {
         settle();
     }
 
+    pub(super) fn all_commands(&mut self) -> Vec<UiCommand> {
+        std::iter::from_fn(|| self.commands.try_recv().ok()).collect()
+    }
+
     /// The commands sent since the last call, as text.
     pub(super) fn sent(&mut self) -> Vec<String> {
-        let mut out = Vec::new();
-        while let Ok(command) = self.commands.try_recv() {
-            out.push(match command {
-                UiCommand::ExecuteMode { mode, language, .. } => format!("{mode} {language}"),
-                UiCommand::ExecuteChain { chain_id, .. } => format!("chain {chain_id}"),
-                other => format!("{other:?}"),
-            });
-        }
-        out
+        let text = |command| match command {
+            UiCommand::ExecuteMode { mode, language, .. } => format!("{mode} {language}"),
+            UiCommand::ExecuteChain { chain_id, .. } => format!("chain {chain_id}"),
+            other => format!("{other:?}"),
+        };
+        self.all_commands().into_iter().map(text).collect()
     }
 
     fn shown(&self) -> String {

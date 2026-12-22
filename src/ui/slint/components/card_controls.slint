@@ -30,6 +30,9 @@ export component CardButton inherits Rectangle {
     in property <string> label;
     in property <string> hint;
     in property <image> icon;
+    in property <color> icon-color: Theme.text;
+    // Before the label instead of after it.
+    in property <bool> icon-leads;
     in property <ButtonKind> kind: ButtonKind.quiet;
     in property <bool> enabled: true;
     // The name of the action, which is a little larger.
@@ -83,6 +86,13 @@ export component CardButton inherits Rectangle {
         padding-left: root.kind == ButtonKind.primary ? 14px : root.kind == ButtonKind.outline ? 12px : 9px;
         padding-right: self.padding-left;
         spacing: 7px;
+        if root.icon-leads: VerticalLayout {
+            alignment: center;
+            Icon {
+                source: root.icon;
+                colorize: root.icon-color;
+            }
+        }
         if root.label != "": Text {
             text: root.label;
             color: root.kind == ButtonKind.primary ? Theme.on-amber : Theme.text;
@@ -101,11 +111,11 @@ export component CardButton inherits Rectangle {
             vertical-alignment: center;
             accessible-role: none;
         }
-        if root.icon.width > 0: VerticalLayout {
+        if root.icon.width > 0 && !root.icon-leads: VerticalLayout {
             alignment: center;
             Icon {
                 source: root.icon;
-                colorize: Theme.text;
+                colorize: root.icon-color;
             }
         }
     }

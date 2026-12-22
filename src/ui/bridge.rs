@@ -17,7 +17,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use slint::{ComponentHandle, Model};
+use slint::ComponentHandle;
 use tokio::sync::mpsc;
 
 use crate::platform::traits::ScreenRect;
@@ -267,7 +267,7 @@ pub(super) fn apply_event_on_ui_thread(
     if card.actions != actions {
         show_actions(workspace, overlay, &card);
     }
-    workspace::apply(workspace, &event);
+    workspace::apply(workspace, &card, &event);
     let app = overlay.global::<AppBridge>();
     match event {
         UiEvent::ShowOverlay {
@@ -305,6 +305,7 @@ pub(super) fn apply_event_on_ui_thread(
             app.set_stream_buffer("".into());
         }
         UiEvent::DismissWorkspace => {
+            workspace.invoke_rest();
             let _ = workspace.hide();
         }
         UiEvent::StreamStart { in_workspace, .. } => {
@@ -340,42 +341,6 @@ pub(super) fn apply_event_on_ui_thread(
                 .global::<AppBridge>()
                 .set_last_tutor_lesson(text.into());
         }
-        UiEvent::HistoryPage { rows, append, .. } => {
-            let b = workspace.global::<AppBridge>();
-            let mut models: Vec<_> = b.get_history().iter().filter(|_| append).collect();
-            models.extend(rows.into_iter().map(|r| crate::ui::HistoryEntry {
-                id: r.id as i32,
-                timestamp: r.when.into(),
-                mode: r.mode.into(),
-                output: r.preview.into(),
-                favorited: r.favorited,
-            }));
-            b.set_history(slint::ModelRc::new(slint::VecModel::from(models)));
-        }
-        UiEvent::HistoryFailed { message } => {
-            workspace::toast(workspace, crate::state::ToastKind::Error, &message);
-        }
-        // The tab does not ask for it yet.
-        UiEvent::HistoryEntryOpened { .. } => {}
-        UiEvent::HistoryEntryUpdated { id, favorited } => {
-            let b = workspace.global::<AppBridge>();
-            let model = b.get_history();
-            if let Some(vec_model) = model
-                .as_any()
-                .downcast_ref::<slint::VecModel<crate::ui::HistoryEntry>>()
-            {
-                for i in 0..vec_model.row_count() {
-                    if let Some(entry) = vec_model.row_data(i) {
-                        if entry.id == id as i32 {
-                            let mut updated = entry.clone();
-                            updated.favorited = favorited;
-                            vec_model.set_row_data(i, updated);
-                            break;
-                        }
-                    }
-                }
-            }
-        }
         UiEvent::ReplaceFailed { result, .. } => {
             // Undo what DismissOverlay cleared: the result is still there.
             app.set_last_result(result.into());
@@ -394,6 +359,10 @@ pub(super) fn apply_event_on_ui_thread(
         | UiEvent::ChainProgress { .. }
         | UiEvent::ComparisonResult { .. }
         | UiEvent::LanguageChanged { .. }
+        | UiEvent::HistoryPage { .. }
+        | UiEvent::HistoryFailed { .. }
+        | UiEvent::HistoryEntryOpened { .. }
+        | UiEvent::HistoryEntryUpdated { .. }
         | UiEvent::Error { .. }
         | UiEvent::Toast { .. } => {}
     }
@@ -430,47 +399,6 @@ fn install_on_workspace(
     original_hotkey: String,
 ) {
     let bridge = window.global::<AppBridge>();
-
-    let tx_lh = tx.clone();
-    let request = std::cell::Cell::new(0);
-    bridge.on_load_history(move || {
-        request.set(request.get() + 1);
-        let _ = tx_lh.send(UiCommand::SearchHistory {
-            request: request.get(),
-            query: String::new(),
-            limit: crate::engine::HISTORY_PAGE,
-        });
-    });
-
-    let tx_tf = tx.clone();
-    bridge.on_toggle_favorite(move |id| {
-        let _ = tx_tf.send(UiCommand::ToggleFavorite {
-            entry_id: id as i64,
-        });
-    });
-
-    let tx_eh = tx.clone();
-    bridge.on_export_history(move |format| {
-        let format = format.to_string();
-        let (default_ext, filter_name, filter_exts): (&str, &str, &[&str]) = match format.as_str() {
-            "json" => ("json", "JSON", &["json"]),
-            "csv" => ("csv", "CSV", &["csv"]),
-            "md" => ("md", "Markdown", &["md"]),
-            _ => ("txt", "All", &["*"]),
-        };
-        let default_name = format!("quill-history.{default_ext}");
-        let picked = rfd::FileDialog::new()
-            .set_file_name(&default_name)
-            .add_filter(filter_name, filter_exts)
-            .save_file();
-        if let Some(path) = picked {
-            let _ = tx_eh.send(UiCommand::ExportHistory {
-                entry_id: None,
-                format,
-                path,
-            });
-        }
-    });
 
     let tx_rte = tx.clone();
     bridge.on_request_tutor_explain(move |eid| {

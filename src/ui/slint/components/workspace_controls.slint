@@ -4,7 +4,7 @@ import { Theme } from "../theme.slint";
 import { AppBridge, Choice } from "../app_bridge.slint";
 import { CardPhase } from "../card_bridge.slint";
 import { WorkspaceBridge } from "../workspace_bridge.slint";
-import { ButtonKind, CardButton, FocusRing, ScrollBar } from "./card_controls.slint";
+import { ButtonKind, CardButton, FocusRing, Icon, ScrollBar } from "./card_controls.slint";
 import { ChoiceMenu } from "./action_menu.slint";
 
 export global Keyboard {
@@ -96,23 +96,26 @@ export component MenuButton inherits Rectangle {
     in property <int> current: -1;
     in property <bool> is-name;
     in property <bool> enabled: true;
+    in property <ButtonKind> kind: ButtonKind.outline;
+    // Of a menu of commands, where nothing stays chosen.
+    in property <string> label;
     out property <bool> is-open: popup.is-open;
     callback chosen(row: int);
 
     height: 34px;
-    min-width: min(72px, button.natural-width);
+    min-width: root.label != "" ? button.natural-width : min(72px, button.natural-width);
     preferred-width: button.natural-width;
     max-width: button.natural-width;
     forward-focus: button;
 
     button := CardButton {
         width: root.width;
-        kind: ButtonKind.outline;
+        kind: root.kind;
         is-name: root.is-name;
         enabled: root.enabled;
-        label: root.choices[root.current].label;
-        icon: @image-url("../icons/chevron-down.svg");
-        description: root.description + ": " + self.label;
+        label: root.label != "" ? root.label : root.choices[root.current].label;
+        icon: root.label == "" ? @image-url("../icons/chevron-down.svg") : @image-url("");
+        description: root.label != "" ? root.description : root.description + ": " + self.label;
         expandable: true;
         expanded: popup.is-open;
         clicked => { popup.show(); }
@@ -196,6 +199,8 @@ export component TextBox inherits Rectangle {
     in property <string> label;
     in property <bool> read-only;
     in property <bool> is-secondary;
+    // No higher than the text.
+    in property <bool> fits;
     // The text grows at its end, which stays in view until the user scrolls up.
     in property <bool> grows;
 
@@ -241,7 +246,8 @@ export component TextBox inherits Rectangle {
     }
 
     min-height: root.read-only ? 24px : 40px;
-    preferred-height: 100px;
+    preferred-height: root.fits ? input.preferred-height : 100px;
+    max-height: root.fits ? max(self.min-height, input.preferred-height) : 100000px;
     min-width: 80px;
     vertical-stretch: 1;
     border-width: root.read-only ? 0px : Theme.hairline;
@@ -334,4 +340,61 @@ export component TextBox inherits Rectangle {
     }
 
     if input.has-focus && (!root.read-only || root.tabbed-to): FocusRing { offset: 1px; }
+}
+
+// One line to edit.
+export component LineField inherits Rectangle {
+    in-out property <string> text <=> input.text;
+    in property <string> label;
+    in property <string> placeholder;
+    in property <image> icon;
+    callback edited();
+    // The keyboard goes on to what is below the field.
+    callback left-down();
+
+    property <length> start: root.icon.width > 0 ? 32px : 10px;
+
+    height: 34px;
+    border-width: Theme.hairline;
+    border-color: Theme.edge;
+    border-radius: Theme.radius-control;
+    forward-focus: input;
+
+    if root.icon.width > 0: Icon {
+        x: 10px;
+        source: root.icon;
+        colorize: Theme.text-secondary;
+    }
+    if root.text == "" && input.preedit-text == "": Text {
+        x: root.start;
+        width: input.width;
+        text: root.placeholder;
+        color: Theme.text-secondary;
+        font-size: Theme.size-name;
+        vertical-alignment: center;
+        overflow: elide;
+        accessible-role: none;
+    }
+    Rectangle {
+        x: root.start;
+        width: parent.width - root.start - 10px;
+        clip: true;
+        input := TextInput {
+            color: Theme.text;
+            font-size: Theme.size-name;
+            vertical-alignment: center;
+            selection-background-color: Theme.selection;
+            selection-foreground-color: Theme.text;
+            accessible-label: root.label;
+            edited => { root.edited(); }
+            key-pressed(event) => {
+                if (event.text == Key.DownArrow) {
+                    root.left-down();
+                    return accept;
+                }
+                return reject;
+            }
+        }
+    }
+    if input.has-focus: FocusRing { offset: 1px; }
 }

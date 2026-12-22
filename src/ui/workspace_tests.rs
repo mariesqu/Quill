@@ -8,6 +8,7 @@ use slint::{ComponentHandle, Model, ModelRc, SharedString};
 use super::headless::*;
 use super::overlay_tests::Ui;
 use super::{AppBridge, CardPhase, Choice, WorkspaceBridge};
+use crate::core::history::{HistoryEntry, HistoryRow};
 use crate::state::{Source, ToastKind, UiCommand, UiEvent};
 
 /// The workspace on one of its tabs, visible, next to a hidden card.
@@ -155,6 +156,12 @@ fn the_keyboard_reaches_every_control_with_a_visible_ring() {
         ui.compared("a", "b");
         wait(Duration::from_secs(1));
         assert_eq!(count_stops(&ui, size), NAV + 9);
+
+        // Search, the list, the favourite, both texts and three buttons.
+        let ui = Workspace::on("history");
+        ui.found(rows([2, 1]), false, false);
+        ui.opened(2);
+        assert_eq!(count_stops(&ui, size), NAV + 8);
     }
 }
 
@@ -460,6 +467,279 @@ fn the_language_is_shared_and_follows_every_change() {
     assert_eq!(action.unwrap().id, "translate:de");
 }
 
+// ── History ─────────────────────────────────────────────────────────────────
+
+/// The entries with these ids, newest first.
+fn rows(ids: impl IntoIterator<Item = i64>) -> Vec<HistoryRow> {
+    let row = |id| HistoryRow {
+        id,
+        when: "Today, 14:32".into(),
+        mode: "translate".into(),
+        language: "fr".into(),
+        preview: format!("Preview {id}"),
+        favorited: false,
+    };
+    ids.into_iter().map(row).collect()
+}
+
+impl Workspace {
+    fn found(&self, rows: Vec<HistoryRow>, more: bool, append: bool) {
+        self.apply(UiEvent::HistoryPage { rows, more, append });
+        self.look();
+    }
+
+    fn opened(&self, id: i64) {
+        self.opened_with(id, &format!("Original {id}"), &format!("Result {id}"));
+    }
+
+    fn opened_with(&self, id: i64, original: &str, result: &str) {
+        let entry = HistoryEntry {
+            id,
+            timestamp: String::new(),
+            app_hint: None,
+            mode: None,
+            language: None,
+            persona_tone: None,
+            original_text: original.into(),
+            output_text: result.into(),
+            word_count_before: None,
+            word_count_after: None,
+            tutor_explanation: None,
+            favorited: false,
+        };
+        let entry = Ok(Box::new(entry));
+        self.apply(UiEvent::HistoryEntryOpened { id, entry });
+    }
+
+    /// The searches sent since the last call.
+    fn searches(&mut self) -> Vec<(String, usize)> {
+        let mut last = 0;
+        let mut out = Vec::new();
+        for command in self.all_commands() {
+            if let UiCommand::SearchHistory {
+                request,
+                query,
+                limit,
+            } = command
+            {
+                assert!(request > last, "every search counts up");
+                last = request;
+                out.push((query, limit));
+            }
+        }
+        out
+    }
+}
+
+const SEARCH: usize = NAV + 1;
+const LIST: usize = SEARCH + 1;
+
+#[test]
+fn opening_history_reads_it_and_shows_the_newest_entry() {
+    let mut ui = Workspace::on("write");
+    // Read at start, while another tab is open: nothing else happens.
+    ui.found(rows([3, 2, 1]), false, false);
+    assert!(ui.sent().is_empty());
+    ui.bridge().invoke_open_tab("history".into());
+    assert_eq!(ui.searches(), [(String::new(), 100)]);
+    ui.found(rows([4, 3, 2, 1]), false, false);
+    assert_eq!(ui.sent(), ["OpenHistoryEntry { entry_id: 4 }"]);
+    ui.opened(4);
+    let entry = ui.bridge().get_entry();
+    assert_eq!(entry.name, "Translate to French");
+    assert_eq!(
+        (&*entry.result, &*entry.original),
+        ("Result 4", "Original 4")
+    );
+
+    // A new entry goes on top; the one on the right stays.
+    ui.apply(UiEvent::StreamDone {
+        full_text: "x".into(),
+        entry_id: Some(5),
+    });
+    assert_eq!(ui.searches().len(), 1);
+    ui.found(rows([5, 4, 3, 2, 1]), false, false);
+    assert!(ui.sent().is_empty());
+    assert_eq!(ui.bridge().get_history_row(), 1);
+    assert_eq!(ui.bridge().get_entry().id, 4);
+}
+
+#[test]
+fn choosing_an_entry_never_changes_its_favourite() {
+    let mut ui = Workspace::on("history");
+    ui.found(rows([3, 2, 1]), false, false);
+    ui.opened(3);
+    ui.sent();
+    let second = (260.0, 56.0 + 78.0 + 30.0);
+    drag(&ui.workspace, second, second);
+    assert_eq!(ui.sent(), ["OpenHistoryEntry { entry_id: 2 }"]);
+    ui.press(Key::DownArrow);
+    assert_eq!(ui.sent(), ["OpenHistoryEntry { entry_id: 1 }"]);
+    // An answer that comes late does not replace a newer choice.
+    ui.opened(2);
+    assert_eq!(ui.bridge().get_entry().id, 3);
+    ui.opened(1);
+    assert_eq!(ui.bridge().get_entry().result, "Result 1");
+
+    ui.bridge().invoke_toggle_favourite();
+    assert_eq!(ui.sent(), ["ToggleFavorite { entry_id: 1 }"]);
+    assert!(!ui.bridge().get_entry().favourite, "not before it is saved");
+    let before = ui.look();
+    ui.apply(UiEvent::HistoryEntryUpdated {
+        id: 1,
+        favorited: true,
+    });
+    assert!(ui.bridge().get_entry().favourite);
+    let list = ui.bridge().get_history();
+    let marked: Vec<bool> = list.iter().map(|r| r.favourite).collect();
+    assert_eq!(marked, [false, false, true]);
+    assert!(ui.look() != before);
+}
+
+#[test]
+fn a_search_waits_for_a_pause_in_typing() {
+    let mut ui = Workspace::on("history");
+    ui.found(rows([3, 2, 1]), false, false);
+    ui.sent();
+    ui.tab(SEARCH);
+    for letter in ["1", "0", "0", "%"] {
+        ui.press(letter);
+        wait(Duration::from_millis(100));
+    }
+    assert!(ui.searches().is_empty());
+    wait(Duration::from_millis(100));
+    assert_eq!(ui.searches(), [("100%".to_string(), 100)]);
+    wait(Duration::from_secs(5));
+    assert!(ui.searches().is_empty(), "once");
+
+    ui.found(Vec::new(), false, false);
+    assert_eq!(ui.bridge().get_searched(), "100%");
+    assert_eq!(
+        ui.bridge().get_entry().id,
+        0,
+        "nothing is left on the right"
+    );
+    // The field still follows its value after the user typed in it.
+    ui.bridge().set_query("".into());
+    ui.press("z");
+    assert_eq!(ui.bridge().get_query(), "z");
+}
+
+#[test]
+fn an_empty_history_no_match_and_an_error_look_different() {
+    let ui = Workspace::on("history");
+    ui.found(Vec::new(), false, false);
+    let empty = ui.look();
+    ui.bridge().set_query("xyz".into());
+    ui.bridge().invoke_search();
+    ui.found(Vec::new(), false, false);
+    let no_match = ui.look();
+    ui.apply(UiEvent::HistoryFailed {
+        message: "History is turned off in user.yaml.".into(),
+    });
+    let failed = ui.look();
+    assert!(empty != no_match && no_match != failed && failed != empty);
+    let error = ui.bridge().get_history_error();
+    assert_eq!(error, "History is turned off in user.yaml.");
+    ui.found(rows([1]), false, false);
+    assert_eq!(ui.bridge().get_history_error(), "");
+
+    ui.apply(UiEvent::HistoryEntryOpened {
+        id: 1,
+        entry: Err("It was deleted.".into()),
+    });
+    assert_eq!(ui.bridge().get_entry_error(), "It was deleted.");
+}
+
+#[test]
+fn older_entries_are_added_when_the_list_is_scrolled_to_its_end() {
+    let mut ui = Workspace::on("history");
+    ui.found(rows((101..=200).rev()), true, false);
+    ui.opened(200);
+    assert_eq!(ui.sent(), ["OpenHistoryEntry { entry_id: 200 }"]);
+    scroll(&ui.workspace, 260.0, 300.0, -500.0);
+    ui.look();
+    assert!(ui.sent().is_empty(), "far from the end");
+    scroll(&ui.workspace, 260.0, 300.0, -100_000.0);
+    ui.look();
+    settle();
+    assert_eq!(ui.sent(), ["MoreHistory"]);
+    ui.found(rows((1..=100).rev()), false, true);
+    assert_eq!(ui.bridge().get_history().row_count(), 200);
+    assert_eq!(ui.bridge().get_entry().id, 200, "the choice stays");
+
+    // A reload shows as much as before, and another search the first page.
+    ui.bridge().invoke_search();
+    assert_eq!(ui.searches(), [(String::new(), 200)]);
+    ui.bridge().set_query("x".into());
+    ui.bridge().invoke_search();
+    assert_eq!(ui.searches(), [("x".to_string(), 100)]);
+}
+
+#[test]
+fn the_list_works_with_the_keyboard_and_builds_only_what_it_shows() {
+    let mut ui = Workspace::on("history");
+    ui.found(rows((1..=10_000).rev()), false, false);
+    ui.opened(10_000);
+    ui.sent();
+    ui.tab(LIST);
+    ui.press(Key::DownArrow);
+    let near_top = ui.look();
+    let start = std::time::Instant::now();
+    ui.press(Key::End);
+    assert!(ui.look() != near_top, "the last entry is scrolled to");
+    // Building 10,000 rows would take seconds.
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        start.elapsed()
+    );
+    ui.press(Key::DownArrow);
+    ui.press(Key::Home);
+    assert_eq!(
+        ui.sent(),
+        [9_999, 1, 1, 10_000].map(|id| format!("OpenHistoryEntry {{ entry_id: {id} }}"))
+    );
+}
+
+#[test]
+fn an_entry_can_be_copied_and_explained() {
+    let mut ui = Workspace::on("history");
+    ui.found(rows([2, 1]), false, false);
+    ui.opened(2);
+    ui.look();
+    ui.sent();
+    // The list, the favourite, both texts, Explain, Export, Copy.
+    ui.tab(LIST + 6);
+    ui.press(Key::Return);
+    assert_eq!(clipboard(), "Result 2");
+    ui.bridge().invoke_explain();
+    assert_eq!(ui.sent(), ["RequestTutorExplain { entry_id: 2 }"]);
+    let tab = ui.workspace.global::<AppBridge>().get_current_tab();
+    assert_eq!(tab, "tutor");
+}
+
+#[test]
+fn hiding_the_window_ends_its_cursor_and_its_notes() {
+    let mut ui = Workspace::on("history");
+    ui.tab(SEARCH);
+    assert!(is_busy(), "the cursor blinks");
+    ui.apply(UiEvent::Toast {
+        kind: ToastKind::Success,
+        message: "Exported".into(),
+    });
+    ui.look();
+    ui.apply(UiEvent::DismissWorkspace);
+    settle();
+    assert!(!is_busy());
+
+    // Shown again, maybe on another day.
+    ui.sent();
+    ui.workspace.show().unwrap();
+    super::workspace_window::bring_to_front(&ui.workspace);
+    assert_eq!(ui.searches().len(), 1);
+}
+
 /// Writes a picture of every tab to the directory in QUILL_PICTURES, drawn by
 /// Slint's software renderer.
 #[test]
@@ -505,5 +785,59 @@ fn pictures() {
         ui.started("compare");
         ui.fail_just_now();
         save(&ui, "compare-error");
+
+        let ui = Workspace::on("history");
+        ui.found(Vec::new(), false, false);
+        save(&ui, "history-empty");
+        let entry = |id, when: &str, mode: &str, language: &str, preview: &str| HistoryRow {
+            id,
+            when: when.into(),
+            mode: mode.into(),
+            language: language.into(),
+            preview: preview.into(),
+            favorited: id == 4,
+        };
+        let first = "I wanted to check in about the venue. We were hoping to confirm the booking by Friday, but the deposit invoice hasn’t arrived yet.";
+        let list = vec![
+            entry(6, "Today, 14:32", "rewrite", "auto", first),
+            entry(5, "Today, 11:08", "translate", "fr", "Bonjour Claire, voici le calendrier révisé pour les travaux du hall. Merci de me dire si cela vous convient."),
+            entry(4, "Today, 09:47", "shorter", "auto", "The lift is out of service until Thursday. Please use the east stairs."),
+            entry(3, "Yesterday, 17:20", "chain:fix_then_formal", "auto", "Thank you for your patience while we reviewed your application. We are pleased to invite you."),
+            entry(2, "Yesterday, 10:55", "translate", "ja", "今日は良い天気ですね。会議は三時に始まります。資料は明日までに送ってください。よろしくお願いします。"),
+            entry(1, "Mon 9 March, 16:12", "translate", "en", "The new booking system replaces three spreadsheets and one shared calendar."),
+        ];
+        ui.found(list.clone(), false, false);
+        ui.opened_with(6, source, result);
+        ui.apply(UiEvent::HistoryEntryUpdated {
+            id: 6,
+            favorited: true,
+        });
+        save(&ui, "history");
+        ui.opened_with(
+            6,
+            &format!("{source} ").repeat(6),
+            &format!("{result}\n\n").repeat(5),
+        );
+        ui.tab(LIST);
+        save(&ui, "history-long");
+        ui.tab(5);
+        ui.press(Key::Return);
+        save(&ui, "history-export");
+        ui.press(Key::Escape);
+        ui.bridge().set_query("100%_".into());
+        ui.bridge().invoke_search();
+        ui.found(Vec::new(), false, false);
+        save(&ui, "history-no-match");
+        ui.apply(UiEvent::HistoryFailed {
+            message: "unable to open database file".into(),
+        });
+        save(&ui, "history-error");
+        ui.found(list, false, false);
+        ui.opened_with(6, source, result);
+        ui.apply(UiEvent::Toast {
+            kind: ToastKind::Success,
+            message: "Exported to /Users/dana/Documents/quill-history.md".into(),
+        });
+        save(&ui, "history-toast");
     }
 }

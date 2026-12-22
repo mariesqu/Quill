@@ -12,14 +12,6 @@ export struct Choice {
     starts-group: bool,
 }
 
-export struct HistoryEntry {
-    id: int,
-    timestamp: string,
-    mode: string,
-    output: string,
-    favorited: bool,
-}
-
 export global AppBridge {
     // Session
     in-out property <string> selected-text;
@@ -33,7 +25,6 @@ export global AppBridge {
 
     // Workspace tab state (history / compare / tutor)
     in-out property <string> current-tab: "write";
-    in-out property <[HistoryEntry]> history;
     in-out property <string> last-tutor-explanation;
     in-out property <string> last-tutor-lesson;
 
@@ -52,9 +43,6 @@ export global AppBridge {
     in-out property <string> persona-avoid;
 
     // Callbacks — Rust registers handlers in ui/bridge.rs.
-    callback load-history();
-    callback toggle-favorite(int);
-    callback export-history(string);
     callback request-tutor-explain(int);
     callback generate-lesson(string /*daily|weekly*/);
     callback save-settings();

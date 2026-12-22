@@ -18,6 +18,25 @@ export struct Compared {
     text: string,
 }
 
+// What the list shows of an entry.
+export struct HistoryRow {
+    id: int,
+    name: string,
+    when: string,
+    preview: string,
+    favourite: bool,
+}
+
+// The entry on the right, in full.
+export struct HistoryEntry {
+    id: int,
+    name: string,
+    when: string,
+    favourite: bool,
+    result: string,
+    original: string,
+}
+
 export global WorkspaceBridge {
     in property <Toast> toast;
     // Command and Enter, as this system writes them.
@@ -52,6 +71,27 @@ export global WorkspaceBridge {
     callback write();
     callback compare();
     callback stop();
+
+    // ── History ──────────────────────────────────────────────────────────
+    in-out property <string> query;
+    // The entries found so far, for the text that was searched last.
+    in property <[HistoryRow]> history;
+    in property <string> searched;
+    in property <bool> history-loaded;
+    in property <bool> history-has-more;
+    in property <string> history-error;
+    in property <int> history-row: -1;
+    // No entry has the id 0.
+    in property <HistoryEntry> entry;
+    in property <string> entry-error;
+
+    callback search();
+    callback more-history();
+    callback open-entry(row: int);
+    callback toggle-favourite();
+    // One of the choices in history.slint.
+    callback export(what: string);
+    callback explain();
 
     // Something was put on the clipboard.
     callback copied();

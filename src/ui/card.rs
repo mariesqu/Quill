@@ -252,6 +252,18 @@ impl Card {
         Some(action.command(&self.language, Source::Workspace { text }))
     }
 
+    /// What to call a finished run of `mode` in `language`.
+    pub fn name_of(&self, mode: &str, language: &str) -> String {
+        if mode == "translate" && !["", "auto"].contains(&language) {
+            return Action::translate(language).label;
+        }
+        let run = self.actions.iter().find(|a| a.is_run_of(mode, language));
+        run.map_or_else(
+            || capitalised(&mode.trim_start_matches("chain:").replace('_', " ")),
+            |a| a.label.clone(),
+        )
+    }
+
     /// Whether to send a Replace now. True once per result.
     pub fn start_replace(&mut self) -> bool {
         self.phase == Phase::Finished && !std::mem::replace(&mut self.replacing, true)
@@ -790,6 +802,22 @@ mod tests {
         c.apply(&show(None));
         c.apply(&start("formal", "auto"));
         assert_eq!((c.phase, c.action.1.as_str()), (Phase::Streaming, "Formal"));
+    }
+
+    #[test]
+    fn runs_in_history_have_the_names_of_the_menu() {
+        let c = card();
+        for (mode, language, name) in [
+            ("rewrite", "auto", "Rewrite"),
+            ("translate", "fr", "Translate to French"),
+            ("translate", "ja", "Translate to Japanese"),
+            ("translate", "auto", "Translate"),
+            ("chain:fix_then_formal", "auto", "Fix → Formal"),
+            ("chain:my_old_chain", "", "My old chain"),
+            ("", "", ""),
+        ] {
+            assert_eq!(c.name_of(mode, language), name, "{mode} {language}");
+        }
     }
 
     #[test]

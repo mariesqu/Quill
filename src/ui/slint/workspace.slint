@@ -27,6 +27,15 @@ export component WorkspaceWindow inherits Window {
     min-width: 720px;
     min-height: 480px;
 
+    // Before the window is hidden: end what would keep a timer running, which
+    // are the blinking cursor of a text field and a message that fades.
+    public function rest() {
+        scope.focus();
+        if (WorkspaceBridge.toast.kind == ToastKind.info || WorkspaceBridge.toast.kind == ToastKind.success) {
+            WorkspaceBridge.dismiss-toast();
+        }
+    }
+
     // Problems stay until they are closed or replaced. The others go away by
     // themselves, each after its full time.
     property <int> note: WorkspaceBridge.toast.id;
@@ -90,10 +99,7 @@ export component WorkspaceWindow inherits Window {
                     vertical-stretch: 1;
                     horizontal-stretch: 1;
                     if AppBridge.current-tab == "write": WriteTab { }
-                    if AppBridge.current-tab == "history": VerticalLayout {
-                        padding: 24px;
-                        HistoryTab { }
-                    }
+                    if AppBridge.current-tab == "history": HistoryTab { }
                     if AppBridge.current-tab == "tutor": VerticalLayout {
                         padding: 24px;
                         TutorTab { }

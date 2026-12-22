@@ -6,6 +6,7 @@
 //! the window it was started in, so neither the card nor these tabs ever show
 //! the answer of the other.
 
+use std::cell::Cell;
 use std::rc::Rc;
 
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
@@ -13,10 +14,14 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::core::config::Config;
 use crate::core::modes::{modes_list, ModeConfig};
+use crate::engine::HISTORY_PAGE;
 use crate::state::{Source, ToastKind, UiCommand, UiEvent};
 use crate::ui::bridge::{toast_kind, SharedCard};
-use crate::ui::card;
-use crate::ui::{AppBridge, CardPhase, Choice, Compared, Toast, WorkspaceBridge, WorkspaceWindow};
+use crate::ui::card::{self, Card};
+use crate::ui::{
+    AppBridge, CardPhase, Choice, Compared, HistoryEntry, HistoryRow, Toast, WorkspaceBridge,
+    WorkspaceWindow,
+};
 
 /// The languages of the pickers.
 const LANGUAGES: [&str; 7] = ["en", "fr", "es", "de", "ja", "pt", "zh"];
@@ -74,6 +79,7 @@ pub(super) fn seed(
     b.set_mode_b_row(row_of(&modes, "formal").unwrap_or(1));
     b.set_modes(modes);
     show_language(&b, &config.language);
+    b.set_history(ModelRc::new(VecModel::default()));
 }
 
 fn show_language(b: &WorkspaceBridge<'_>, code: &str) {
@@ -138,7 +144,7 @@ pub(super) fn toast(window: &WorkspaceWindow, kind: ToastKind, message: &str) {
     }
 }
 
-pub(super) fn apply(window: &WorkspaceWindow, event: &UiEvent) {
+pub(super) fn apply(window: &WorkspaceWindow, card: &Card, event: &UiEvent) {
     let b = window.global::<WorkspaceBridge>();
     match event {
         UiEvent::StreamStart {
@@ -197,7 +203,15 @@ pub(super) fn apply(window: &WorkspaceWindow, event: &UiEvent) {
                 "The model returned an empty answer.",
             );
         }
-        UiEvent::StreamDone { full_text, .. } => {
+        UiEvent::StreamDone {
+            full_text,
+            entry_id,
+        } => {
+            // The tab reads the history when it is opened. If it is open, the
+            // new entry goes on top of what it shows.
+            if entry_id.is_some() && window.global::<AppBridge>().get_current_tab() == "history" {
+                b.invoke_search();
+            }
             if b.get_write_phase() == CardPhase::Streaming {
                 b.set_write_result(full_text.into());
             }
@@ -223,11 +237,121 @@ pub(super) fn apply(window: &WorkspaceWindow, event: &UiEvent) {
             b.set_compared_a(side(mode_a, result_a));
             b.set_compared_b(side(mode_b, result_b));
         }
+        UiEvent::HistoryPage { rows, more, append } => {
+            let rows: Vec<_> = rows.iter().map(|r| history_row(card, r)).collect();
+            show_history(window, rows, *more, *append);
+        }
+        UiEvent::HistoryFailed { message } => {
+            show_history(window, Vec::new(), false, false);
+            b.set_history_error(card::shorten(message).into());
+        }
+        UiEvent::HistoryEntryOpened { id, entry } => {
+            // Another one may have been chosen since.
+            let row = usize::try_from(b.get_history_row()).ok();
+            let Some(row) = row.and_then(|row| b.get_history().row_data(row)) else {
+                return;
+            };
+            if i64::from(row.id) != *id {
+                return;
+            }
+            b.set_entry_error(entry.as_ref().err().cloned().unwrap_or_default().into());
+            b.set_entry(entry.as_ref().map_or_else(
+                |_| HistoryEntry::default(),
+                |e| HistoryEntry {
+                    id: row.id,
+                    name: row.name,
+                    when: row.when,
+                    favourite: e.favorited,
+                    result: e.output_text.as_str().into(),
+                    original: e.original_text.as_str().into(),
+                },
+            ));
+        }
+        UiEvent::HistoryEntryUpdated { id, favorited } => {
+            let history = b.get_history();
+            let row = history.iter().position(|r| i64::from(r.id) == *id);
+            if let Some((row, mut entry)) = row.and_then(|i| Some((i, history.row_data(i)?))) {
+                entry.favourite = *favorited;
+                history.set_row_data(row, entry);
+            }
+            let mut entry = b.get_entry();
+            if i64::from(entry.id) == *id {
+                entry.favourite = *favorited;
+                b.set_entry(entry);
+            }
+        }
         UiEvent::LanguageChanged { code } => show_language(&b, code),
         UiEvent::Error { message } => toast(window, ToastKind::Error, message),
         UiEvent::Toast { kind, message } => toast(window, *kind, message),
         _ => {}
     }
+}
+
+// ── History ───────────────────────────────────────────────────────────────────
+
+fn history_row(card: &Card, row: &crate::core::history::HistoryRow) -> HistoryRow {
+    HistoryRow {
+        // Slint's integers have 32 bits, enough for two billion entries.
+        id: row.id as i32,
+        name: card.name_of(&row.mode, &row.language).into(),
+        when: row.when.as_str().into(),
+        preview: row.preview.as_str().into(),
+        favourite: row.favorited,
+    }
+}
+
+fn show_history(window: &WorkspaceWindow, rows: Vec<HistoryRow>, more: bool, append: bool) {
+    let b = window.global::<WorkspaceBridge>();
+    let model = b.get_history();
+    let list = model.as_any().downcast_ref::<VecModel<HistoryRow>>();
+    let list = list.expect("the list is made in `seed`");
+    b.set_history_has_more(more);
+    b.set_history_loaded(true);
+    b.set_history_error("".into());
+    if append {
+        list.extend(rows);
+        return;
+    }
+    let chosen = usize::try_from(b.get_history_row()).ok();
+    let chosen = chosen.and_then(|row| list.row_data(row)).map(|r| r.id);
+    let kept = rows.iter().position(|r| Some(r.id) == chosen);
+    let is_empty = rows.is_empty();
+    list.set_vec(rows);
+    b.set_history_row(kept.map_or(-1, |row| row as i32));
+    if kept.is_some() && b.get_entry().id == chosen.unwrap_or(0) {
+        return; // it is still on the right
+    }
+    b.set_entry_error("".into());
+    if is_empty {
+        b.set_entry(HistoryEntry::default());
+    } else if window.global::<AppBridge>().get_current_tab() == "history" {
+        b.invoke_open_entry(kept.unwrap_or(0) as i32);
+    }
+}
+
+/// Ask where to write the export `what`, one of the choices in history.slint.
+fn export(what: &str, entry: i32) -> Option<UiCommand> {
+    let (scope, format) = what.split_once('-')?;
+    let is_entry = scope == "entry";
+    let kind = match format {
+        "json" => "JSON",
+        "csv" => "CSV",
+        _ => "Markdown",
+    };
+    let name = if is_entry {
+        "quill-entry"
+    } else {
+        "quill-history"
+    };
+    let path = rfd::FileDialog::new()
+        .set_file_name(format!("{name}.{format}"))
+        .add_filter(kind, &[format])
+        .save_file()?;
+    Some(UiCommand::ExportHistory {
+        entry_id: is_entry.then_some(i64::from(entry)),
+        format: format.into(),
+        path,
+    })
 }
 
 // ── Commands ──────────────────────────────────────────────────────────────────
@@ -278,6 +402,43 @@ pub(super) fn install(window: &WorkspaceWindow, card: SharedCard, tx: UnboundedS
             },
         })
     });
+    let request = Cell::new(0);
+    on!(on_search, |b| {
+        // The same search again is a reload: it keeps what was scrolled to.
+        let is_reload = b.get_query() == b.get_searched();
+        let shown = b.get_history().row_count();
+        let limit = if is_reload { shown } else { 0 }.max(HISTORY_PAGE);
+        b.set_searched(b.get_query());
+        b.set_history_has_more(false);
+        request.set(request.get() + 1);
+        Some(UiCommand::SearchHistory {
+            request: request.get(),
+            query: b.get_query().into(),
+            limit,
+        })
+    });
+    on!(on_more_history, |b| {
+        b.set_history_has_more(false);
+        Some(UiCommand::MoreHistory)
+    });
+    on!(on_open_entry, |b, row| {
+        b.set_history_row(row);
+        let entry = usize::try_from(row).ok();
+        let entry = entry.and_then(|row| b.get_history().row_data(row));
+        entry.map(|e| UiCommand::OpenHistoryEntry {
+            entry_id: e.id.into(),
+        })
+    });
+    on!(on_toggle_favourite, |b| {
+        let entry_id = b.get_entry().id.into();
+        Some(UiCommand::ToggleFavorite { entry_id })
+    });
+    on!(on_export, |b, what| export(&what, b.get_entry().id));
+    on!(on_explain, |b| {
+        b.invoke_open_tab("tutor".into());
+        let entry_id = b.get_entry().id.into();
+        Some(UiCommand::RequestTutorExplain { entry_id })
+    });
     on!(on_stop, |_b| Some(UiCommand::CancelStream));
     on!(on_close, |_b| Some(UiCommand::DismissWorkspace));
     on!(on_copied, |_b| {
@@ -297,7 +458,7 @@ pub(super) fn install(window: &WorkspaceWindow, card: SharedCard, tx: UnboundedS
         };
         let app = window.global::<AppBridge>();
         if tab == "history" {
-            app.invoke_load_history();
+            window.global::<WorkspaceBridge>().invoke_search();
         }
         app.set_current_tab(tab);
     });

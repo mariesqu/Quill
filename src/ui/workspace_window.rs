@@ -21,7 +21,7 @@ use anyhow::{Context, Result};
 use slint::ComponentHandle;
 
 use crate::platform::window as native_window;
-use crate::ui::WorkspaceWindow;
+use crate::ui::{AppBridge, WorkspaceBridge, WorkspaceWindow};
 
 /// Guard so the native drop shadow attribute is written exactly once per
 /// process lifetime — same pattern as `overlay_window::VISUAL_ONCE`.
@@ -48,6 +48,7 @@ fn install_close_to_tray(window: &WorkspaceWindow) {
         // honored by older Slint backends; harmless duplication when
         // it is.
         if let Some(w) = weak.upgrade() {
+            w.invoke_rest();
             let _ = w.hide();
         }
         slint::CloseRequestResponse::HideWindow
@@ -67,6 +68,10 @@ pub fn reapply_visual_treatment(window: &WorkspaceWindow) {
 /// focus. Called from the tray summon path after `show()` so clicking
 /// "Open Workspace" while another app is focused actually surfaces it.
 pub fn bring_to_front(window: &WorkspaceWindow) {
+    // It may have been hidden since yesterday, and "Today" with it.
+    if window.global::<AppBridge>().get_current_tab() == "history" {
+        window.global::<WorkspaceBridge>().invoke_search();
+    }
     if let Err(e) = native_window::bring_to_front(window.window(), native_window::Raise::Restore) {
         tracing::debug!("workspace bring_to_front: {e:#}");
     }
