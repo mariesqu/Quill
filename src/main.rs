@@ -34,7 +34,7 @@ fn main() -> Result<()> {
     init_tracing();
     tracing::info!("Quill boot");
 
-    enable_dpi_awareness();
+    crate::platform::screen::enable_dpi_awareness();
 
     // Build an explicit multi-thread tokio runtime. We cannot use
     // `#[tokio::main]` because Slint takes ownership of the main thread via
@@ -88,9 +88,9 @@ fn main() -> Result<()> {
         provider,
     );
 
-    // Build the three-tier Slint windows. HWND is not valid until winit
-    // spins the event loop and `show()` is called; visual treatment (DWM
-    // shadow) is applied lazily after the first show for each.
+    // Build the three-tier Slint windows. The native window does not exist until
+    // winit spins the event loop and `show()` is called; visual treatment (the
+    // native shadow) is applied lazily after the first show for each.
     //
     // Tier 1 — ephemeral overlay (hotkey-summoned, near-caret, frameless,
     // always-on-top). Constructed but hidden at startup.
@@ -199,28 +199,31 @@ fn main() -> Result<()> {
     let pencil = pencil_window::build()?;
     let (caret_tx, caret_rx) = std::sync::mpsc::channel::<FocusEvent>();
     let _caret_service = CaretHookService::start(caret_tx).context("start caret hook service")?;
-    let _pencil_controller = PencilController::start(&pencil, caret_rx);
-    let _pencil_proximity_timer = pencil_window::install_proximity_toggle(&pencil);
+    // Without focus events the pencil can never appear, so don't start the
+    // worker thread and timer that would poll for it.
+    let (_pencil_controller, _pencil_proximity_timer) = if _caret_service.is_some() {
+        (
+            Some(PencilController::start(&pencil, caret_rx)),
+            Some(pencil_window::install_proximity_toggle(&pencil)),
+        )
+    } else {
+        tracing::info!("pencil indicator disabled: no caret tracking on this system yet");
+        (None, None)
+    };
 
     // Pencil click → trigger the same flow as the hotkey. We capture the
-    // foreground HWND here on the Slint main thread BEFORE hopping to
+    // foreground window here on the Slint main thread BEFORE hopping to
     // tokio, because by the time the spawned future runs, the overlay may
     // already be in the middle of materializing (a race that caused the
-    // snapshot taken inside `handle_hotkey` to point at the wrong HWND).
+    // snapshot taken inside `handle_hotkey` to point at the wrong window).
     {
         let engine = engine.clone();
         let rt_handle = rt_handle.clone();
         pencil.on_clicked(move || {
-            use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
-            let snapshot = unsafe {
-                let hwnd = GetForegroundWindow();
-                crate::state::FocusSnapshot {
-                    hwnd_raw: hwnd.0 as isize,
-                }
-            };
+            let snapshot = crate::platform::focus::snapshot();
             let engine = engine.clone();
             rt_handle.spawn(async move {
-                crate::engine::hotkey_flow::handle_hotkey_with_focus(engine, Some(snapshot)).await;
+                crate::engine::hotkey_flow::handle_hotkey_with_focus(engine, snapshot).await;
             });
         });
     }
@@ -413,23 +416,6 @@ fn init_tracing() {
     );
 }
 
-// ── DPI awareness ─────────────────────────────────────────────────────────────
-
-#[cfg(target_os = "windows")]
-fn enable_dpi_awareness() {
-    use windows::Win32::UI::HiDpi::{
-        SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
-    };
-    unsafe {
-        if let Err(e) = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) {
-            tracing::warn!("SetProcessDpiAwarenessContext failed: {e}");
-        }
-    }
-}
-
-#[cfg(not(target_os = "windows"))]
-fn enable_dpi_awareness() {}
-
 // ── Hotkey listener ───────────────────────────────────────────────────────────
 
 /// Build the `HotkeyService`(s) on the Slint main thread and install a
@@ -579,7 +565,7 @@ fn summon_palette(palette_weak: slint::Weak<ui::PaletteWindow>) {
 /// Show the overlay (Tier 1) without a hotkey capture — used by the tray's
 /// "Show Overlay" item when the user just wants a scratch prompt.
 ///
-/// Implementation: clear `state.focus_target` (stale HWND from a prior
+/// Implementation: clear `state.focus_target` (a stale window from a prior
 /// hotkey fires Replace into the wrong app) and emit a ShowOverlay event
 /// with empty text and no anchor. The event pump's existing ShowOverlay
 /// handler centers the overlay, shows it, and broadcasts the clean state

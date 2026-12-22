@@ -26,7 +26,6 @@ raw-window-handle = { version = "0.6", package = "raw-window-handle" }
 # Platform integration
 global-hotkey    = "0.5"
 tray-icon        = "0.14"
-enigo            = "0.2"
 arboard          = "3"
 
 # Runtime + async
@@ -55,7 +54,14 @@ tracing             = "0.1"
 tracing-subscriber  = { version = "0.3", features = ["env-filter"] }
 tracing-appender    = "0.2"
 
-[dependencies.windows]
+# Not on macOS: enigo 0.2's backend there is not `Send`, overwrites a buffer in
+# its keycode lookup and calls main-thread-only APIs from other threads.
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+enigo            = "0.2"
+
+# Only `src/platform/` may use this crate; everything else goes through the
+# OS-neutral functions there.
+[target.'cfg(windows)'.dependencies.windows]
 version = "0.58"
 features = [
     "Win32_Foundation",

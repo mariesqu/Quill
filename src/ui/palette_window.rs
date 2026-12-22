@@ -8,6 +8,7 @@ use anyhow::{Context, Result};
 use slint::ComponentHandle;
 
 use crate::core::modes::{ChainConfig, ModeConfig};
+use crate::platform::{screen, window as native_window};
 use crate::state::UiCommand;
 use crate::ui::{
     AppBridge, OverlayWindow, PaletteBridge, PaletteItem, PaletteWindow, WorkspaceWindow,
@@ -192,59 +193,23 @@ fn summon_workspace(weak: &slint::Weak<WorkspaceWindow>, focus_tab: Option<&'sta
 /// `window().scale_factor()` before centering within the target monitor's
 /// work area.
 pub fn center_on_screen(window: &PaletteWindow) {
-    use windows::Win32::Foundation::{POINT, RECT};
-    use windows::Win32::Graphics::Gdi::{
-        GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
-    };
-    use windows::Win32::UI::WindowsAndMessaging::{
-        GetForegroundWindow, GetSystemMetrics, GetWindowRect, SM_CXSCREEN, SM_CYSCREEN,
-    };
-
     // Logical palette size, matching the Slint component.
     let scale = window.window().scale_factor().max(0.1);
     let win_w_phys = (560.0 * scale).round() as i32;
     let win_h_phys = (460.0 * scale).round() as i32;
 
-    let (left, top, right, bottom) = unsafe {
-        let hwnd = GetForegroundWindow();
-        let hmon = if hwnd.0.is_null() {
-            let pt = POINT { x: 0, y: 0 };
-            MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY)
-        } else {
-            let mut wr = RECT::default();
-            if GetWindowRect(hwnd, &mut wr).is_ok() {
-                let center = POINT {
-                    x: (wr.left + wr.right) / 2,
-                    y: (wr.top + wr.bottom) / 2,
-                };
-                MonitorFromPoint(center, MONITOR_DEFAULTTOPRIMARY)
-            } else {
-                MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY)
-            }
-        };
-        let mut info = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        if GetMonitorInfoW(hmon, &mut info).as_bool() {
-            (
-                info.rcWork.left,
-                info.rcWork.top,
-                info.rcWork.right,
-                info.rcWork.bottom,
-            )
-        } else {
-            let w = GetSystemMetrics(SM_CXSCREEN).max(1);
-            let h = GetSystemMetrics(SM_CYSCREEN).max(1);
-            (0, 0, w, h)
-        }
+    // Without a known work area any coordinate would be a guess — leave the
+    // placement to the window system.
+    let Some(work) = screen::work_area_for_foreground() else {
+        return;
     };
 
-    let x = left + ((right - left) - win_w_phys) / 2;
-    let y = top + ((bottom - top) - win_h_phys) / 2;
-    window
-        .window()
-        .set_position(slint::PhysicalPosition::new(x.max(left), y.max(top)));
+    let x = work.left + (work.width() - win_w_phys) / 2;
+    let y = work.top + (work.height() - win_h_phys) / 2;
+    window.window().set_position(slint::PhysicalPosition::new(
+        x.max(work.left),
+        y.max(work.top),
+    ));
 }
 
 /// Raise the palette to the top of the Z-order and give it foreground
@@ -252,25 +217,8 @@ pub fn center_on_screen(window: &PaletteWindow) {
 /// the user can start typing into the search input immediately without
 /// an extra mouse click.
 pub fn bring_to_front(window: &PaletteWindow) {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    use windows::Win32::Foundation::HWND;
-    use windows::Win32::UI::WindowsAndMessaging::{
-        BringWindowToTop, SetForegroundWindow, ShowWindow, SW_SHOW,
-    };
-
-    let slint_handle = window.window().window_handle();
-    let Ok(rw_handle) = slint_handle.window_handle() else {
-        tracing::debug!("palette bring_to_front: HWND unavailable");
-        return;
-    };
-    let RawWindowHandle::Win32(h) = rw_handle.as_raw() else {
-        return;
-    };
-    let hwnd = HWND(h.hwnd.get() as *mut _);
-    unsafe {
-        let _ = ShowWindow(hwnd, SW_SHOW);
-        let _ = BringWindowToTop(hwnd);
-        let _ = SetForegroundWindow(hwnd);
+    if let Err(e) = native_window::bring_to_front(window.window(), native_window::Raise::Show) {
+        tracing::debug!("palette bring_to_front: {e:#}");
     }
 }
 

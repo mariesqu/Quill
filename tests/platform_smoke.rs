@@ -1,6 +1,7 @@
 //! Tier 3 platform smoke tests. Gated behind `feature = "smoke"`.
 //!
-//! These tests exercise the platform/ modules against real Windows APIs.
+//! These tests exercise the platform/ modules against real OS APIs; the ones
+//! that need a Windows-only backend are compiled on Windows only.
 //! They verify that each module can initialise, perform its operation, and
 //! tear down without crashing. They do NOT assert UI correctness or pixel
 //! accuracy.
@@ -18,9 +19,11 @@
 
 use std::time::Duration;
 
+#[cfg(windows)]
 use quill::platform::caret::{CaretHookService, FocusEvent};
 use quill::platform::hotkey::{parse_hotkey_spec, HotkeyService};
 use quill::platform::tray::{TrayService, TRAY_ICON_PNG};
+#[cfg(windows)]
 use quill::platform::uia::Uia;
 
 #[test]
@@ -69,13 +72,16 @@ fn tray_service_builds_and_drops() {
     drop(tray);
 }
 
+#[cfg(windows)]
 #[test]
 fn caret_hook_service_starts_and_stops() {
     // Verify that the WinEvent hook thread installs, pumps messages, and
     // tears down cleanly. We don't assert specific events — we verify the
     // thread doesn't panic and some events flow (or none flow — both OK).
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<FocusEvent>();
-    let mut service = CaretHookService::start(tx).expect("start caret hook");
+    let (tx, rx) = std::sync::mpsc::channel::<FocusEvent>();
+    let mut service = CaretHookService::start(tx)
+        .expect("start caret hook")
+        .expect("Windows has a caret hook backend");
 
     std::thread::sleep(Duration::from_millis(200));
 
@@ -89,6 +95,7 @@ fn caret_hook_service_starts_and_stops() {
     std::thread::sleep(Duration::from_millis(50));
 }
 
+#[cfg(windows)]
 #[test]
 fn uia_can_initialize_on_worker_thread() {
     // Verify the UIA thread-local wrapper can initialise COM, create an
@@ -107,6 +114,7 @@ fn uia_can_initialize_on_worker_thread() {
     handle.join().expect("worker thread panicked");
 }
 
+#[cfg(windows)]
 #[test]
 #[ignore = "requires notepad.exe as scripted target; run manually"]
 fn capture_flow_against_notepad() {

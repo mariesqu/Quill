@@ -47,11 +47,11 @@ pub async fn handle_hotkey(engine: Engine) {
 }
 
 /// Variant of `handle_hotkey` that accepts a pre-captured foreground
-/// HWND snapshot. Used by the pencil click path — the click-handler runs
+/// window snapshot. Used by the pencil click path — the click-handler runs
 /// on the Slint main thread where the foreground is the target app (the
-/// pencil window itself never takes foreground because `WS_EX_NOACTIVATE`
-/// is applied). Capturing there and passing the snapshot in avoids a race
-/// where `GetForegroundWindow` inside `handle_hotkey` might observe the
+/// pencil window itself never takes foreground because it is styled as
+/// non-activating). Capturing there and passing the snapshot in avoids a race
+/// where the snapshot taken inside `handle_hotkey` might observe the
 /// overlay mid-show.
 pub async fn handle_hotkey_with_focus(engine: Engine, pre_captured_focus: Option<FocusSnapshot>) {
     // Reject reentrant invocations silently.
@@ -63,23 +63,18 @@ pub async fn handle_hotkey_with_focus(engine: Engine, pre_captured_focus: Option
     }
     let _busy_guard = BusyGuard;
 
-    // Snapshot the foreground HWND FIRST (if the caller didn't already).
+    // Snapshot the foreground window FIRST (if the caller didn't already).
     // This must happen before capture simulates Ctrl+C (which briefly
     // changes focus) and definitely before the overlay is shown (which
-    // steals foreground). The HWND is what `ConfirmReplace` will restore
+    // steals foreground). The snapshot is what `ConfirmReplace` will restore
     // before simulating Ctrl+V so the paste lands in the user's original
     // app (Teams, Outlook, …).
     let focus_snapshot = match pre_captured_focus {
         Some(snap) => Some(snap),
-        None => tokio::task::spawn_blocking(|| {
-            use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
-            let hwnd = unsafe { GetForegroundWindow() };
-            FocusSnapshot {
-                hwnd_raw: hwnd.0 as isize,
-            }
-        })
-        .await
-        .ok(),
+        None => tokio::task::spawn_blocking(crate::platform::focus::snapshot)
+            .await
+            .ok()
+            .flatten(),
     };
 
     // Run capture (already async) and active-app context probe concurrently.
@@ -106,8 +101,8 @@ pub async fn handle_hotkey_with_focus(engine: Engine, pre_captured_focus: Option
     //   1. `capture.anchor` — the UIA selection rect, computed during
     //      capture when text was actually selected. This is the TIGHTEST
     //      anchor (the selection itself), not the whole text element.
-    //   2. `Uia::element_bounds()` — the focused element's rect, used when
-    //      the user triggered the hotkey without a selection (free-text
+    //   2. `selection::focused_element_bounds()` — the focused element's rect,
+    //      used when the user triggered the hotkey without a selection (free-text
     //      flow). Still places the overlay over the user's input area.
     //   3. `None` — the bridge centers the overlay on the primary screen.
     //
@@ -115,14 +110,10 @@ pub async fn handle_hotkey_with_focus(engine: Engine, pre_captured_focus: Option
     let anchor_rect = if let Some(a) = capture.anchor {
         Some(a)
     } else {
-        tokio::task::spawn_blocking(|| {
-            crate::platform::uia::Uia::with(|uia| uia.element_bounds().ok().flatten())
-                .ok()
-                .flatten()
-        })
-        .await
-        .ok()
-        .flatten()
+        tokio::task::spawn_blocking(crate::platform::selection::focused_element_bounds)
+            .await
+            .ok()
+            .flatten()
     };
 
     // Reset per-session state BEFORE mutating with new data.

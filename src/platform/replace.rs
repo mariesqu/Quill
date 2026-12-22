@@ -2,7 +2,8 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use crate::core::clipboard::mute_default;
-use crate::platform::{PASTE_GENERATION, SHARED_ENIGO};
+use crate::platform::input::{ensure_supported, simulate_paste};
+use crate::platform::PASTE_GENERATION;
 
 /// Paste `text` into the currently focused application.
 /// Sets the clipboard to `text`, simulates Ctrl/Cmd+V, then restores the clipboard.
@@ -19,6 +20,10 @@ use crate::platform::{PASTE_GENERATION, SHARED_ENIGO};
 /// state intact. Before this, both threads would race to set the
 /// clipboard and one might win with stale data.
 pub fn paste_text(text: &str) -> Result<(), String> {
+    // Before anything else: don't replace the user's clipboard when the
+    // keystroke that would consume it can't be sent.
+    ensure_supported().map_err(|e| format!("Paste simulation failed: {e}"))?;
+
     mute_default();
 
     // Bump the generation BEFORE spawning the restore thread so any
@@ -61,42 +66,6 @@ pub fn paste_text(text: &str) -> Result<(), String> {
         }
     });
 
-    Ok(())
-}
-
-#[cfg(target_os = "macos")]
-fn simulate_paste() -> Result<(), String> {
-    use enigo::{Direction, Key, Keyboard};
-    let mut guard = SHARED_ENIGO
-        .lock()
-        .map_err(|e| format!("Enigo mutex poisoned: {e}"))?;
-    let e = guard
-        .as_mut()
-        .ok_or_else(|| "Enigo not available on this platform".to_string())?;
-    e.key(Key::Meta, Direction::Press)
-        .map_err(|e| e.to_string())?;
-    e.key(Key::Unicode('v'), Direction::Click)
-        .map_err(|e| e.to_string())?;
-    e.key(Key::Meta, Direction::Release)
-        .map_err(|e| e.to_string())?;
-    Ok(())
-}
-
-#[cfg(not(target_os = "macos"))]
-fn simulate_paste() -> Result<(), String> {
-    use enigo::{Direction, Key, Keyboard};
-    let mut guard = SHARED_ENIGO
-        .lock()
-        .map_err(|e| format!("Enigo mutex poisoned: {e}"))?;
-    let e = guard
-        .as_mut()
-        .ok_or_else(|| "Enigo not available on this platform".to_string())?;
-    e.key(Key::Control, Direction::Press)
-        .map_err(|e| e.to_string())?;
-    e.key(Key::Unicode('v'), Direction::Click)
-        .map_err(|e| e.to_string())?;
-    e.key(Key::Control, Direction::Release)
-        .map_err(|e| e.to_string())?;
     Ok(())
 }
 

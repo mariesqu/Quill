@@ -27,6 +27,7 @@ use std::sync::{Arc, Mutex};
 use slint::{ComponentHandle, Model};
 use tokio::sync::mpsc;
 
+use crate::platform::{screen, window as native_window};
 use crate::state::{AppState, UiCommand, UiEvent};
 use crate::ui::{AppBridge, OverlayWindow, PaletteWindow, WorkspaceWindow};
 
@@ -128,21 +129,25 @@ const OVERLAY_ANCHOR_GAP: i32 = 8;
 /// area. If no anchor is available, center the overlay on the monitor
 /// under the foreground window (fallback to primary).
 ///
-/// Multi-monitor + DPI-aware: resolves the monitor via `MonitorFromPoint`
-/// /`MonitorFromRect`, reads `rcWork` in physical pixels, and scales the
-/// overlay's logical dimensions by `window().scale_factor()` so the clamp
-/// holds on non-100% DPI displays.
+/// Multi-monitor + DPI-aware: `platform::screen` resolves the monitor's work
+/// area in physical pixels, and we scale the overlay's logical dimensions by
+/// `window().scale_factor()` so the clamp holds on non-100% DPI displays.
 ///
 /// Safe to call before `show()` — winit honors `set_position` on unshown
-/// windows, and the HWND materializes at the given coordinates.
+/// windows, and the native window materializes at the given coordinates.
 fn position_overlay(overlay: &OverlayWindow, anchor: Option<crate::platform::traits::ScreenRect>) {
     let scale = overlay.window().scale_factor().max(0.1);
     let overlay_w_phys = (OVERLAY_WIDTH_LOGICAL as f32 * scale).round() as i32;
     let overlay_h_phys = (OVERLAY_HEIGHT_EXPANDED_LOGICAL as f32 * scale).round() as i32;
 
     let work = match anchor {
-        Some(r) => monitor_work_area_for_rect(r.left, r.top, r.right, r.bottom),
-        None => monitor_work_area_for_foreground(),
+        Some(r) => screen::work_area_for_rect(r),
+        None => screen::work_area_for_foreground(),
+    };
+    // Without a known work area any coordinate would be a guess — leave the
+    // placement to the window system.
+    let Some(work) = work else {
+        return;
     };
 
     let (x, y) = match anchor {
@@ -170,106 +175,6 @@ fn position_overlay(overlay: &OverlayWindow, anchor: Option<crate::platform::tra
     };
 
     crate::ui::overlay_window::set_position(overlay, x, y);
-}
-
-/// Physical-pixel rectangle (monitor work area), using Win32 RECT semantics
-/// (right/bottom are exclusive).
-#[derive(Debug, Clone, Copy)]
-struct WorkRect {
-    left: i32,
-    top: i32,
-    right: i32,
-    bottom: i32,
-}
-
-impl WorkRect {
-    fn primary_fallback() -> Self {
-        use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
-        let (w, h) = unsafe {
-            (
-                GetSystemMetrics(SM_CXSCREEN).max(1),
-                GetSystemMetrics(SM_CYSCREEN).max(1),
-            )
-        };
-        Self {
-            left: 0,
-            top: 0,
-            right: w,
-            bottom: h,
-        }
-    }
-}
-
-fn monitor_work_area_for_rect(left: i32, top: i32, right: i32, bottom: i32) -> WorkRect {
-    use windows::Win32::Foundation::RECT;
-    use windows::Win32::Graphics::Gdi::{
-        GetMonitorInfoW, MonitorFromRect, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-    };
-    unsafe {
-        let rect = RECT {
-            left,
-            top,
-            right,
-            bottom,
-        };
-        let hmon = MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST);
-        let mut info = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        if GetMonitorInfoW(hmon, &mut info).as_bool() {
-            WorkRect {
-                left: info.rcWork.left,
-                top: info.rcWork.top,
-                right: info.rcWork.right,
-                bottom: info.rcWork.bottom,
-            }
-        } else {
-            WorkRect::primary_fallback()
-        }
-    }
-}
-
-fn monitor_work_area_for_foreground() -> WorkRect {
-    use windows::Win32::Foundation::{POINT, RECT};
-    use windows::Win32::Graphics::Gdi::{
-        GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
-    };
-    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowRect};
-    unsafe {
-        let hwnd = GetForegroundWindow();
-        let hmon = if hwnd.0.is_null() {
-            let pt = POINT { x: 0, y: 0 };
-            MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY)
-        } else {
-            // Prefer the window's containing monitor; if the window rect
-            // is invalid, fall back to MonitorFromWindow's own logic.
-            let mut wr = RECT::default();
-            if GetWindowRect(hwnd, &mut wr).is_ok() {
-                let center = POINT {
-                    x: (wr.left + wr.right) / 2,
-                    y: (wr.top + wr.bottom) / 2,
-                };
-                MonitorFromPoint(center, MONITOR_DEFAULTTOPRIMARY)
-            } else {
-                MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY)
-            }
-        };
-        let mut info = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        if GetMonitorInfoW(hmon, &mut info).as_bool() {
-            WorkRect {
-                left: info.rcWork.left,
-                top: info.rcWork.top,
-                right: info.rcWork.right,
-                bottom: info.rcWork.bottom,
-            }
-        } else {
-            WorkRect::primary_fallback()
-        }
-    }
 }
 
 // ── Event pump ────────────────────────────────────────────────────────────────
@@ -341,7 +246,7 @@ fn apply_event_on_ui_thread(
             // Position BEFORE show() so the window materializes at the
             // right spot on the first paint (no visible jump from origin).
             position_overlay(overlay, anchor_rect);
-            // Show the window so winit creates the HWND and Slint
+            // Show the window so winit creates the native window and Slint
             // finalizes component construction (including default-value
             // propagation through any two-way bindings). THEN write the
             // selected-text and other state. Order matters here: if we set
@@ -921,17 +826,10 @@ fn install_on_overlay(
     let window_weak = window.as_weak();
     bridge.on_drag_window(move || {
         if let Some(w) = window_weak.upgrade() {
-            // Reuse the same Win32 SC_MOVE trick the workspace window
-            // does not need (it has native chrome), but the overlay is
-            // frameless — manual drag.
-            if let Ok(hwnd) = crate::ui::overlay_window::hwnd_of(&w) {
-                use windows::Win32::Foundation::{LPARAM, WPARAM};
-                use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
-                use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_SYSCOMMAND};
-                unsafe {
-                    let _ = ReleaseCapture();
-                    let _ = PostMessageW(hwnd, WM_SYSCOMMAND, WPARAM(0xF012), LPARAM(0));
-                }
+            // The workspace window does not need this (it has native
+            // chrome), but the overlay is frameless — manual drag.
+            if let Err(e) = native_window::begin_drag(w.window()) {
+                tracing::debug!("overlay drag unavailable: {e:#}");
             }
         }
     });

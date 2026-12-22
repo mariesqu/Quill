@@ -6,9 +6,9 @@
 //! - Re-entrancy when UIA internally posts its own events
 //! - Blocking the tokio worker pool on synchronous COM calls
 //!
-//! The worker owns a single `Uia` instance constructed on its thread via
-//! `Uia::with` (a thread-local singleton — `Uia::new()` is called lazily on
-//! first access, which calls `CoInitializeEx` on that OS thread).
+//! The queries go through `platform::selection`, which on Windows keeps one
+//! thread-local `Uia` instance: COM is initialised on this worker's OS thread
+//! by its first query.
 //!
 //! The worker doubles as a selection-state poller. Because Windows does
 //! NOT emit focus events when the selection inside an already-focused
@@ -26,7 +26,8 @@ use std::time::Duration;
 use slint::ComponentHandle;
 
 use crate::platform::caret::FocusEvent;
-use crate::platform::uia::Uia;
+use crate::platform::selection::{self, CaretQuery};
+use crate::platform::window as native_window;
 use crate::ui::{pencil_window, PencilWindow};
 
 /// How often the worker wakes up to re-query UIA selection state when no
@@ -35,8 +36,8 @@ use crate::ui::{pencil_window, PencilWindow};
 /// negligible (one cross-process COM call per tick).
 const POLL_INTERVAL: Duration = Duration::from_millis(120);
 
-/// Thread-local flag: have we applied Win32 styles to the pencil window yet?
-/// Styles must be applied AFTER the event loop creates the native HWND (i.e.,
+/// Thread-local flag: have we applied native styles to the pencil window yet?
+/// Styles must be applied AFTER the event loop creates the native window (i.e.,
 /// after the first `show()`). We do it once on the Slint thread.
 use std::cell::Cell;
 thread_local! {
@@ -98,11 +99,10 @@ impl PencilController {
                         Err(RecvTimeoutError::Disconnected) => break,
                     };
 
-                    // Uia::with lazily initialises COM + IUIAutomation on
-                    // this thread's first call.
-                    let cmd = Uia::with(|uia| query_pencil_state(uia, got_event))
-                        .ok()
-                        .flatten();
+                    // `None`: the accessibility service is unavailable, so
+                    // leave the pencil as it is.
+                    let cmd = selection::editable_caret_or_element_bounds()
+                        .and_then(|query| query_pencil_state(query, got_event));
 
                     // Dedup: only cross the thread boundary when the command
                     // actually changes. Slint windows are cheap to update,
@@ -144,7 +144,7 @@ impl Drop for PencilController {
     }
 }
 
-/// Query the current pencil state from UIA and translate it into a command.
+/// Translate the state of the focused control into a pencil command.
 ///
 /// Option B semantics: the pencil is visible ONLY when the focused control
 /// is an editable text control AND the user has a non-empty selection
@@ -154,8 +154,8 @@ impl Drop for PencilController {
 /// `triggered_by_event` is purely for logging — the logic is identical
 /// regardless of whether this call was woken by a focus event or by the
 /// periodic poll.
-fn query_pencil_state(uia: &Uia, triggered_by_event: bool) -> Option<PencilCmd> {
-    match uia.editable_caret_or_element_bounds() {
+fn query_pencil_state(query: CaretQuery, triggered_by_event: bool) -> Option<PencilCmd> {
+    match query {
         Ok(Some((rect, true, true))) => {
             // Editable + non-empty selection → anchor next to the caret.
             let caret_height = (rect.bottom - rect.top).max(1);
@@ -200,22 +200,20 @@ fn query_pencil_state(uia: &Uia, triggered_by_event: bool) -> Option<PencilCmd> 
 fn apply_cmd(window: &PencilWindow, cmd: PencilCmd) {
     match cmd {
         PencilCmd::ShowAt { x, y } => {
-            // Materialise the native HWND first. Slint's winit backend creates
+            // Materialise the native window first. Slint's winit backend creates
             // the window lazily on the first `show()` call. Before that,
             // `Window::set_position()` is a silent no-op — which is why
             // positioning then showing (the old order) left the pencil at
             // Windows' default cascade position on the first ever focus event.
             let _ = window.show();
 
-            // Now that the HWND exists, apply Win32 extended styles (layered,
+            // Now that the native window exists, apply its styles (layered,
             // tool window, no-activate, click-through). Latched so we only
             // do it once per process.
             STYLES_APPLIED.with(|applied| {
                 if !applied.get() {
-                    if let Ok(hwnd) = pencil_window::hwnd_of(window) {
-                        pencil_window::apply_pencil_styles(hwnd, true);
-                        applied.set(true);
-                    }
+                    let styled = native_window::set_pencil_styles(window.window(), true);
+                    applied.set(styled.is_ok());
                 }
             });
 

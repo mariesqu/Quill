@@ -563,7 +563,7 @@ impl Engine {
                     //   2. Let the OS process the visibility change (small
                     //      sleep; winit's hide isn't instantly synchronous
                     //      with DefWindowProc's foreground reassignment).
-                    //   3. NOW restore the user's original HWND as
+                    //   3. NOW restore the user's original window as
                     //      foreground — our process no longer has a visible
                     //      window contending, so SetForegroundWindow
                     //      succeeds cleanly.
@@ -575,7 +575,9 @@ impl Engine {
                     self.emit(crate::state::UiEvent::DismissOverlay);
                     tokio::time::sleep(std::time::Duration::from_millis(60)).await;
                     if let Some(snapshot) = focus_target {
-                        restore_foreground_window(snapshot);
+                        if let Err(e) = crate::platform::focus::restore(snapshot) {
+                            tracing::warn!("{e:#}");
+                        }
                     }
                     tokio::time::sleep(std::time::Duration::from_millis(60)).await;
                     if let Err(e) = self.replace().paste(&text).await {
@@ -779,52 +781,6 @@ impl Engine {
                 }
             }
         }
-    }
-}
-
-// ── Foreground window restore ────────────────────────────────────────────────
-
-/// Restore foreground to a previously snapshotted HWND. Called right before
-/// `Replace`'s Ctrl+V simulation so the paste lands in the original app.
-///
-/// Windows' `SetForegroundWindow` is gated by UIPI: it only succeeds when
-/// the calling process is already foreground OR was granted permission via
-/// `AllowSetForegroundWindow`. In our case the overlay just had foreground
-/// (the user clicked Replace), so we satisfy rule 1 and the call works.
-/// If it still fails we fall back to `BringWindowToTop` which at least
-/// raises the Z-order.
-fn restore_foreground_window(snapshot: crate::state::FocusSnapshot) {
-    #[cfg(target_os = "windows")]
-    {
-        use windows::Win32::Foundation::HWND;
-        use windows::Win32::UI::WindowsAndMessaging::{
-            BringWindowToTop, IsWindow, SetForegroundWindow, ShowWindow, SW_RESTORE,
-        };
-
-        let hwnd = HWND(snapshot.hwnd_raw as *mut _);
-        unsafe {
-            if !IsWindow(hwnd).as_bool() {
-                tracing::warn!(
-                    "restore_foreground_window: stale HWND {:p} — window no longer exists",
-                    hwnd.0
-                );
-                return;
-            }
-            // Unminimize in case the user minimized the target after the
-            // hotkey fired but before clicking Replace.
-            let _ = ShowWindow(hwnd, SW_RESTORE);
-            let _ = BringWindowToTop(hwnd);
-            if !SetForegroundWindow(hwnd).as_bool() {
-                tracing::warn!(
-                    "SetForegroundWindow({:p}) returned false — paste may land on wrong window",
-                    hwnd.0
-                );
-            }
-        }
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = snapshot;
     }
 }
 

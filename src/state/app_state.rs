@@ -22,17 +22,17 @@ pub struct ChainProgress {
 
 /// Snapshot of the OS focus state captured at the instant the hotkey fires.
 ///
-/// `hwnd_raw` is the foreground window's HWND stored as `isize` so the
-/// snapshot can live in `AppState` (which is `Send + Sync`). HWND itself is
-/// `*mut c_void` and therefore not thread-safe; we cast back to `HWND` only
-/// at the moment we need to call Win32 APIs on the Slint main thread.
+/// `window` identifies the foreground window. It is opaque: only
+/// `platform::focus` creates and interprets it, and its meaning depends on
+/// the OS. It is a plain integer so the snapshot can live in `AppState`
+/// (which is `Send + Sync`).
 ///
-/// On Replace, the engine restores focus to this HWND before simulating
+/// On Replace, the engine restores focus to this window before simulating
 /// Ctrl+V so that the paste lands in the app the user was originally
 /// typing in (e.g. Teams, Outlook), not inside the overlay itself.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct FocusSnapshot {
-    pub hwnd_raw: isize,
+    pub window: isize,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -118,7 +118,7 @@ mod tests {
         s.stream_buffer = "partial".into();
         s.is_streaming = true;
         s.last_entry_id = Some(42);
-        s.focus_target = Some(FocusSnapshot { hwnd_raw: 123 });
+        s.focus_target = Some(FocusSnapshot { window: 123 });
 
         s.reset_session();
 

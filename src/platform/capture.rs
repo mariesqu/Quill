@@ -2,9 +2,10 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 
-use super::traits::{CaptureResult, CaptureSource, ScreenRect, TextCapture};
+use super::input::simulate_copy;
+use super::selection::selected_text_and_bounds;
+use super::traits::{CaptureResult, CaptureSource, TextCapture};
 use crate::core::clipboard::mute_default;
-use crate::platform::SHARED_ENIGO;
 
 /// Maximum time to wait for the user's physical hotkey modifiers to be
 /// released before we go ahead and inject the capture `Ctrl+C` anyway.
@@ -33,7 +34,7 @@ pub fn capture_selection_blocking() -> CaptureResult {
     wait_for_hotkey_modifiers_released();
 
     // Step 2: try UIA — no clipboard side effects.
-    if let Ok((Some(text), anchor_opt)) = uia_capture() {
+    if let Ok((Some(text), anchor_opt)) = selected_text_and_bounds() {
         return CaptureResult {
             text,
             anchor: anchor_opt,
@@ -53,20 +54,6 @@ pub fn capture_selection_blocking() -> CaptureResult {
     }
 
     CaptureResult::default()
-}
-
-/// Attempt to read the selected text (and its bounding rect) via UI Automation.
-///
-/// Returns `Ok((None, None))` when the focused element doesn't support the
-/// Text pattern or nothing is selected — NOT an error.  Returns `Err` only on
-/// COM initialisation or fatal UIA failures.
-fn uia_capture() -> anyhow::Result<(Option<String>, Option<ScreenRect>)> {
-    use super::uia::Uia;
-    Uia::with(|uia| {
-        let text = uia.selected_text().ok().flatten();
-        let anchor = uia.selection_bounds().ok().flatten();
-        (text, anchor)
-    })
 }
 
 /// Clipboard-hack fallback.
@@ -111,7 +98,10 @@ fn clipboard_capture_fallback() -> Option<String> {
     );
 
     // Trigger a copy and give the target app a moment to respond.
-    simulate_copy();
+    if let Err(e) = simulate_copy() {
+        tracing::warn!("clipboard_capture_fallback: {e}");
+        return None;
+    }
     std::thread::sleep(Duration::from_millis(80));
 
     // Read the (possibly updated) clipboard.
@@ -220,30 +210,6 @@ fn wait_for_hotkey_modifiers_released() {
     // in practice — the platform injection paths handle it — but a small
     // pause still helps avoid edge-case key-state flaps.
     std::thread::sleep(Duration::from_millis(30));
-}
-
-#[cfg(target_os = "macos")]
-fn simulate_copy() {
-    use enigo::{Direction, Key, Keyboard};
-    if let Ok(mut guard) = SHARED_ENIGO.lock() {
-        if let Some(e) = guard.as_mut() {
-            let _ = e.key(Key::Meta, Direction::Press);
-            let _ = e.key(Key::Unicode('c'), Direction::Click);
-            let _ = e.key(Key::Meta, Direction::Release);
-        }
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-fn simulate_copy() {
-    use enigo::{Direction, Key, Keyboard};
-    if let Ok(mut guard) = SHARED_ENIGO.lock() {
-        if let Some(e) = guard.as_mut() {
-            let _ = e.key(Key::Control, Direction::Press);
-            let _ = e.key(Key::Unicode('c'), Direction::Click);
-            let _ = e.key(Key::Control, Direction::Release);
-        }
-    }
 }
 
 /// Production implementation of `TextCapture`. Dispatches the synchronous

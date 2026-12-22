@@ -20,17 +20,16 @@ use std::sync::Once;
 
 use anyhow::{Context, Result};
 use slint::ComponentHandle;
-use windows::Win32::Foundation::HWND;
 
-use crate::platform::dwm_shadow;
+use crate::platform::window as native_window;
 use crate::ui::WorkspaceWindow;
 
-/// Guard so the DWM drop shadow attribute is written exactly once per
+/// Guard so the native drop shadow attribute is written exactly once per
 /// process lifetime — same pattern as `overlay_window::VISUAL_ONCE`.
 static VISUAL_ONCE: Once = Once::new();
 
-/// Build the workspace window. The OS HWND is not created until the event
-/// loop first spins and `show()` is called, so DWM shadow application is
+/// Build the workspace window. The native window is not created until the event
+/// loop first spins and `show()` is called, so native shadow application is
 /// deferred to `reapply_visual_treatment` after the first show.
 pub fn build() -> Result<WorkspaceWindow> {
     let window = WorkspaceWindow::new().context("WorkspaceWindow::new failed")?;
@@ -55,19 +54,12 @@ fn install_close_to_tray(window: &WorkspaceWindow) {
     });
 }
 
-/// Re-apply the DWM drop shadow after the workspace has been shown for
+/// Re-apply the native drop shadow after the workspace has been shown for
 /// the first time. No-op on subsequent calls (guarded by `Once`).
 pub fn reapply_visual_treatment(window: &WorkspaceWindow) {
-    VISUAL_ONCE.call_once(|| match hwnd_of(window) {
-        Ok(hwnd) => {
-            if let Err(e) = dwm_shadow::enable(hwnd) {
-                tracing::warn!("workspace DWM shadow enable failed (non-fatal): {e}");
-            }
-            tracing::debug!("workspace DWM shadow applied after first show");
-        }
-        Err(e) => {
-            tracing::warn!("workspace HWND unavailable after show — shadow skipped: {e}");
-        }
+    VISUAL_ONCE.call_once(|| match native_window::enable_shadow(window.window()) {
+        Ok(()) => tracing::debug!("workspace native shadow applied after first show"),
+        Err(e) => tracing::warn!("workspace native shadow skipped (non-fatal): {e:#}"),
     });
 }
 
@@ -75,32 +67,7 @@ pub fn reapply_visual_treatment(window: &WorkspaceWindow) {
 /// focus. Called from the tray summon path after `show()` so clicking
 /// "Open Workspace" while another app is focused actually surfaces it.
 pub fn bring_to_front(window: &WorkspaceWindow) {
-    use windows::Win32::UI::WindowsAndMessaging::{
-        BringWindowToTop, SetForegroundWindow, ShowWindow, SW_RESTORE,
-    };
-
-    let Ok(hwnd) = hwnd_of(window) else {
-        tracing::debug!("workspace bring_to_front: HWND unavailable");
-        return;
-    };
-    unsafe {
-        let _ = ShowWindow(hwnd, SW_RESTORE);
-        let _ = BringWindowToTop(hwnd);
-        let _ = SetForegroundWindow(hwnd);
-    }
-}
-
-/// Extract the native Win32 HWND. Returns an error before the event loop
-/// has spun and `show()` has been called (winit creates the HWND lazily).
-pub fn hwnd_of(window: &WorkspaceWindow) -> Result<HWND> {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-
-    let slint_handle = window.window().window_handle();
-    let rw_handle = slint_handle
-        .window_handle()
-        .context("workspace window has no raw window handle (not yet shown)")?;
-    match rw_handle.as_raw() {
-        RawWindowHandle::Win32(h) => Ok(HWND(h.hwnd.get() as *mut _)),
-        other => Err(anyhow::anyhow!("expected Win32 handle, got {:?}", other)),
+    if let Err(e) = native_window::bring_to_front(window.window(), native_window::Raise::Restore) {
+        tracing::debug!("workspace bring_to_front: {e:#}");
     }
 }

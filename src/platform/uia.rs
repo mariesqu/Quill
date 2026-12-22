@@ -254,7 +254,7 @@ fn selection_bounds_for(element: &IUIAutomationElement) -> Result<Option<ScreenR
         // SAFETY: rects_safearray is a raw SAFEARRAY pointer returned by Windows.
         let rects = unsafe { safearray_to_f64_vec(rects_safearray)? };
         // Each entry in the flat array is a (left, top, width, height) quad.
-        for chunk in rects.chunks_exact(4) {
+        for chunk in rects.as_chunks::<4>().0 {
             let l = chunk[0] as i32;
             let t = chunk[1] as i32;
             let w = chunk[2] as i32;
