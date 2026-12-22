@@ -1088,3 +1088,81 @@ async fn newer_tutor_replaces_the_older_one_silently() {
         "got {events:?}"
     );
 }
+
+// Streams that break off
+
+#[tokio::test]
+async fn broken_stream_is_an_error_and_leaves_nothing_to_replace() {
+    let mut config = test_config();
+    config.history.enabled = true;
+    config.tutor.enabled = true;
+    config.tutor.auto_explain = true;
+    let mut t = Live::with(config, Arc::new(FakeContext::default()));
+    t.spawn(mode("rewrite"));
+    t.call().await.break_off("partial", "cut off");
+    let events = t.events().await;
+    assert_eq!(
+        trace(&events),
+        ["start rewrite", "chunk partial", "error cut off"]
+    );
+    assert!(!t.ui.streaming && !t.ui.done);
+    assert_eq!(t.ui.buffer, "partial", "text already shown stays visible");
+    {
+        let s = t.state();
+        assert!(!s.is_streaming && !s.is_done);
+        assert_eq!(s.last_result, "");
+        assert_eq!(s.last_entry_id, None);
+    }
+    t.no_provider_call().await;
+    t.h.engine.handle_command(UiCommand::ConfirmReplace).await;
+    assert_eq!(t.h.replace.last(), None);
+}
+
+#[tokio::test]
+async fn broken_chain_step_stops_the_chain() {
+    let mut t = Live::new();
+    t.spawn(chain());
+    t.call().await.break_off("partial", "cut off");
+    let events = t.events().await;
+    assert_eq!(
+        trace(&events),
+        [
+            "start chain:polish",
+            "step 1/2 rewrite",
+            "chunk partial",
+            "error cut off"
+        ]
+    );
+    t.no_provider_call().await;
+    assert_eq!(t.state().last_result, "");
+}
+
+#[tokio::test]
+async fn compare_with_a_broken_arm_reports_the_error() {
+    let mut t = Live::new();
+    t.spawn(compare("rewrite", "translate"));
+    let a = t.call().await;
+    let b = t.call().await;
+    a.complete("A");
+    b.break_off("partial", "cut off");
+    let events = t.events().await;
+    assert_eq!(
+        trace(&events),
+        ["start compare", "error Mode 'translate' failed: cut off"]
+    );
+    assert!(!t.ui.streaming && !t.state().is_done);
+    assert_eq!(t.state().last_result, "");
+}
+
+#[tokio::test]
+async fn broken_tutor_stream_is_reported_and_keeps_the_primary_result() {
+    let (mut t, _tutor, call) = tutor_over_a_result().await;
+    call.break_off("partial", "cut off");
+    let events = t.events().await;
+    assert!(
+        matches!(&events[..], [UiEvent::Error { message }] if message == "cut off"),
+        "got {events:?}"
+    );
+    assert!(t.ui.done && t.state().is_done);
+    assert_eq!(t.state().last_result, "primary");
+}

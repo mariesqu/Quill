@@ -132,14 +132,14 @@ impl ContextProbe for GatedContext {
 // ── FakeProvider ──────────────────────────────────────────────────────────
 
 pub struct FakeProvider {
-    chunks: Vec<String>,
+    chunks: Vec<Result<String, String>>,
     err: Option<String>,
 }
 
 impl FakeProvider {
     pub fn with_chunks(chunks: impl IntoIterator<Item = impl Into<String>>) -> Self {
         Self {
-            chunks: chunks.into_iter().map(Into::into).collect(),
+            chunks: chunks.into_iter().map(|c| Ok(c.into())).collect(),
             err: None,
         }
     }
@@ -174,7 +174,7 @@ pub struct ControlledProvider {
 pub struct ProviderCall {
     pub user: String,
     connect: Option<oneshot::Sender<Result<(), String>>>,
-    chunks: mpsc::UnboundedSender<String>,
+    chunks: mpsc::UnboundedSender<Result<String, String>>,
 }
 
 impl ControlledProvider {
@@ -196,7 +196,14 @@ impl ProviderCall {
     }
 
     pub fn chunk(&self, text: &str) {
-        let _ = self.chunks.send(text.into());
+        let _ = self.chunks.send(Ok(text.into()));
+    }
+
+    /// Connect, stream `text` and then break the stream with an error.
+    pub fn break_off(mut self, text: &str, message: &str) {
+        self.connect();
+        self.chunk(text);
+        let _ = self.chunks.send(Err(message.into()));
     }
 
     /// Resolves once the engine has dropped the still-connecting future.

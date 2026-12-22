@@ -1,0 +1,367 @@
+//! Streaming behaviour of the HTTP providers against a server on 127.0.0.1.
+
+use std::time::Duration;
+
+use futures_util::StreamExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+use super::*;
+
+const HEAD: &str = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+
+/// Await something that must happen. The timeout only bounds a failure.
+async fn within<T>(what: &str, fut: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(5), fut)
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for {what}"))
+}
+
+async fn listen() -> (TcpListener, String) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    (listener, url)
+}
+
+fn provider(kind: &str, url: &str) -> Arc<dyn Provider> {
+    build_provider(&Config {
+        provider: kind.into(),
+        model: "m".into(),
+        base_url: Some(url.into()),
+        ..Config::default()
+    })
+}
+
+/// Read one request, headers and body.
+async fn read_request(socket: &mut TcpStream) {
+    let mut request = Vec::new();
+    loop {
+        let n = socket.read_buf(&mut request).await.unwrap();
+        assert_ne!(n, 0, "client closed before sending a request");
+        let text = String::from_utf8_lossy(&request).to_lowercase();
+        if let Some((head, body)) = text.split_once("\r\n\r\n") {
+            let length = head.split("content-length: ").nth(1).unwrap();
+            let length: usize = length.lines().next().unwrap().parse().unwrap();
+            if body.len() >= length {
+                return;
+            }
+        }
+    }
+}
+
+async fn send_part(socket: &mut TcpStream, part: &[u8]) {
+    let size = format!("{:x}\r\n", part.len());
+    let framed = [size.as_bytes(), part, b"\r\n"].concat();
+    socket.write_all(&framed).await.unwrap();
+    socket.flush().await.unwrap();
+}
+
+/// The text of a stream and the error it ended with, if any. Nothing may
+/// follow an error.
+async fn collect(mut stream: ChunkStream) -> (String, Option<String>) {
+    let mut text = String::new();
+    while let Some(item) = within("the next chunk", stream.next()).await {
+        match item {
+            Ok(chunk) => text.push_str(&chunk),
+            Err(e) => {
+                assert!(stream.next().await.is_none(), "an error ends the stream");
+                return (text, Some(e));
+            }
+        }
+    }
+    (text, None)
+}
+
+/// Serve `parts` as separate reads of one response body that ends cleanly.
+async fn run(kind: &str, parts: &[&[u8]]) -> (String, Option<String>) {
+    let (listener, url) = listen().await;
+    let parts: Vec<Vec<u8>> = parts.iter().map(|p| p.to_vec()).collect();
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        read_request(&mut socket).await;
+        socket.write_all(HEAD.as_bytes()).await.unwrap();
+        for part in parts {
+            send_part(&mut socket, &part).await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        socket.write_all(b"0\r\n\r\n").await.unwrap();
+    });
+    let stream = provider(kind, &url).stream_completion("s", "u").await;
+    collect(stream.unwrap()).await
+}
+
+async fn openai(body: &str) -> (String, Option<String>) {
+    run("generic", &[body.as_bytes()]).await
+}
+
+async fn ollama(body: &str) -> (String, Option<String>) {
+    run("ollama", &[body.as_bytes()]).await
+}
+
+fn complete(text: &str) -> (String, Option<String>) {
+    (text.into(), None)
+}
+
+fn failed(text: &str, error: &str) -> (String, Option<String>) {
+    (text.into(), Some(error.into()))
+}
+
+const HI: &str =
+    "data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"},\"finish_reason\":null}]}\n\n";
+const CLOSED: &str = "The answer was cut off: the connection closed before the model finished.";
+const LENGTH: &str = "The answer was cut off: the model reached its length limit.";
+
+fn finish(reason: &str) -> String {
+    format!("data: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"{reason}\"}}]}}\n\n")
+}
+
+// ── Completion ────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn openai_done_marker_completes() {
+    let body = format!("{HI}data: [DONE]\n\n");
+    assert_eq!(openai(&body).await, complete("Hi"));
+}
+
+#[tokio::test]
+async fn openai_finish_reason_completes_without_done_marker() {
+    assert_eq!(
+        openai(&(HI.to_string() + &finish("stop"))).await,
+        complete("Hi")
+    );
+}
+
+#[tokio::test]
+async fn openai_text_after_a_finish_reason_is_kept() {
+    // Some compatible servers put a finish reason on every chunk.
+    let chunk = HI.replace("null", "\"stop\"");
+    assert_eq!(openai(&(chunk.clone() + &chunk)).await, complete("HiHi"));
+}
+
+#[tokio::test]
+async fn openai_body_ending_early_is_cut_off() {
+    assert_eq!(openai(HI).await, failed("Hi", CLOSED));
+    assert_eq!(openai("").await, failed("", CLOSED));
+    // Servers that send an empty reason mean "not finished".
+    assert_eq!(
+        openai(&HI.replace("null", "\"\"")).await,
+        failed("Hi", CLOSED)
+    );
+}
+
+#[tokio::test]
+async fn openai_length_limit_is_reported() {
+    let body = HI.to_string() + &finish("length") + "data: [DONE]\n\n";
+    assert_eq!(openai(&body).await, failed("Hi", LENGTH));
+}
+
+#[tokio::test]
+async fn openai_content_filter_is_reported() {
+    let body = HI.to_string() + &finish("content_filter") + "data: [DONE]\n\n";
+    assert_eq!(
+        openai(&body).await,
+        failed(
+            "Hi",
+            "The answer was cut off by the provider's content filter."
+        )
+    );
+}
+
+#[tokio::test]
+async fn ollama_done_completes() {
+    let body = "{\"response\":\"Hi\",\"done\":false}\n{\"response\":\"!\",\"done\":true,\"done_reason\":\"stop\"}\n";
+    assert_eq!(ollama(body).await, complete("Hi!"));
+}
+
+#[tokio::test]
+async fn ollama_body_ending_early_is_cut_off() {
+    let body = "{\"response\":\"Hi\",\"done\":false}\n";
+    assert_eq!(ollama(body).await, failed("Hi", CLOSED));
+}
+
+#[tokio::test]
+async fn ollama_length_limit_is_reported() {
+    let body = "{\"response\":\"Hi\",\"done\":false}\n{\"response\":\"\",\"done\":true,\"done_reason\":\"length\"}\n";
+    assert_eq!(ollama(body).await, failed("Hi", LENGTH));
+}
+
+#[tokio::test]
+async fn dropped_connection_is_cut_off() {
+    for (kind, part) in [
+        ("generic", HI),
+        ("ollama", "{\"response\":\"Hi\",\"done\":false}\n"),
+    ] {
+        let (listener, url) = listen().await;
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            read_request(&mut socket).await;
+            socket.write_all(HEAD.as_bytes()).await.unwrap();
+            send_part(&mut socket, part.as_bytes()).await;
+            // Closed here, without the final chunk.
+        });
+        let stream = provider(kind, &url).stream_completion("s", "u").await;
+        let (text, error) = collect(stream.unwrap()).await;
+        assert_eq!(text, "Hi");
+        let error = error.expect("a dropped connection is an error");
+        assert!(
+            error.starts_with("The answer was cut off: the connection was lost ("),
+            "{error}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn silent_server_is_cut_off_unless_the_answer_had_finished() {
+    for (body, expected) in [
+        (
+            HI.to_string(),
+            failed(
+                "Hi",
+                "The answer was cut off: the provider sent nothing for too long.",
+            ),
+        ),
+        (HI.to_string() + &finish("stop"), complete("Hi")),
+    ] {
+        let (listener, url) = listen().await;
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            read_request(&mut socket).await;
+            socket.write_all(HEAD.as_bytes()).await.unwrap();
+            send_part(&mut socket, body.as_bytes()).await;
+            socket // kept open
+        });
+        let request = HTTP_CLIENT.post(url).body("x").send().await.unwrap();
+        let stream = openai_sse_stream(request, Duration::from_millis(100));
+        assert_eq!(collect(stream).await, expected);
+        drop(server.await.unwrap());
+    }
+}
+
+// ── Errors inside the stream ──────────────────────────────────────────────
+
+#[tokio::test]
+async fn openai_in_stream_error_is_surfaced() {
+    for (error, message) in [
+        (
+            "{\"code\":502,\"message\":\"Provider overloaded\"}",
+            "Provider overloaded",
+        ),
+        ("\"Model crashed\"", "Model crashed"),
+        ("{\"code\":502}", "Unexpected error from provider"),
+    ] {
+        let body = format!(
+            "{HI}data: {{\"error\":{error},\"choices\":[{{\"delta\":{{\"content\":\"\"}},\"finish_reason\":\"error\"}}]}}\n\ndata: [DONE]\n\n"
+        );
+        assert_eq!(openai(&body).await, failed("Hi", message));
+    }
+}
+
+#[tokio::test]
+async fn null_error_field_is_not_an_error() {
+    let body = HI.replace("{\"choices\"", "{\"error\":null,\"choices\"") + "data: [DONE]\n\n";
+    assert_eq!(openai(&body).await, complete("Hi"));
+}
+
+#[tokio::test]
+async fn ollama_in_stream_error_is_surfaced() {
+    let body = "{\"response\":\"Hi\",\"done\":false}\n{\"error\":\"model runner stopped\"}\n";
+    assert_eq!(ollama(body).await, failed("Hi", "model runner stopped"));
+}
+
+// ── Line parsing ──────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn openai_data_without_a_space() {
+    let body = format!("{HI}data: [DONE]\n\n").replace("data: ", "data:");
+    assert_eq!(openai(&body).await, complete("Hi"));
+}
+
+#[tokio::test]
+async fn openai_crlf_and_comment_lines() {
+    let body =
+        format!(": OPENROUTER PROCESSING\n\n{HI}: OPENROUTER PROCESSING\n\ndata: [DONE]\n\n");
+    assert_eq!(openai(&body.replace('\n', "\r\n")).await, complete("Hi"));
+}
+
+#[tokio::test]
+async fn final_line_without_a_newline() {
+    let body = HI.to_string() + finish("stop").trim_end();
+    assert_eq!(openai(&body).await, complete("Hi"));
+    assert_eq!(
+        openai(HI.replace("null", "\"stop\"").trim_end()).await,
+        complete("Hi")
+    );
+    let body = "{\"response\":\"Hi\",\"done\":true}";
+    assert_eq!(ollama(body).await, complete("Hi"));
+}
+
+#[tokio::test]
+async fn multi_byte_characters_split_across_reads() {
+    let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"né 日本 🎉\"}}]}\n\ndata: [DONE]\n\n";
+    let bytes: Vec<&[u8]> = sse.as_bytes().chunks(1).collect();
+    assert_eq!(run("generic", &bytes).await, complete("né 日本 🎉"));
+    let json = "{\"response\":\"né 日本 🎉\",\"done\":false}\n{\"done\":true}\n";
+    let bytes: Vec<&[u8]> = json.as_bytes().chunks(1).collect();
+    assert_eq!(run("ollama", &bytes).await, complete("né 日本 🎉"));
+}
+
+// ── Connections ───────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn dropping_the_stream_closes_the_connection() {
+    let (listener, url) = listen().await;
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        read_request(&mut socket).await;
+        socket.write_all(HEAD.as_bytes()).await.unwrap();
+        send_part(&mut socket, HI.as_bytes()).await;
+        let closed = socket.read(&mut [0; 16]).await;
+        assert!(matches!(closed, Ok(0) | Err(_)), "{closed:?}");
+    });
+    let mut stream = provider("generic", &url)
+        .stream_completion("s", "u")
+        .await
+        .unwrap();
+    assert_eq!(stream.next().await, Some(Ok("Hi".into())));
+    drop(stream);
+    within("the server to see the close", server).await.unwrap();
+}
+
+/// The end of the body often arrives after `[DONE]`. The answer must not wait
+/// for it, yet the connection must be reusable once it has arrived.
+#[tokio::test]
+async fn connection_is_reused_after_a_completed_answer() {
+    let (listener, url) = listen().await;
+    let (answered, on_answered) = tokio::sync::oneshot::channel::<()>();
+    let (freed, on_freed) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        read_request(&mut socket).await;
+        socket.write_all(HEAD.as_bytes()).await.unwrap();
+        send_part(&mut socket, format!("{HI}data: [DONE]\n\n").as_bytes()).await;
+        on_answered.await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let _ = socket.write_all(b"0\r\n\r\n").await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        freed.send(()).unwrap();
+        tokio::select! {
+            _ = listener.accept() => false,
+            _ = read_request(&mut socket) => {
+                socket.write_all(HEAD.as_bytes()).await.unwrap();
+                send_part(&mut socket, b"data: [DONE]\n\n").await;
+                true
+            }
+        }
+    });
+    let provider = provider("generic", &url);
+    let first = provider.stream_completion("s", "u").await.unwrap();
+    assert_eq!(collect(first).await, complete("Hi"));
+    answered.send(()).unwrap();
+    within("the first body to end", on_freed).await.unwrap();
+    let second = tokio::spawn(async move { provider.stream_completion("s", "u").await.is_ok() });
+    assert!(
+        within("the second request", server).await.unwrap(),
+        "the second request opened a new connection"
+    );
+    assert!(second.await.unwrap());
+}

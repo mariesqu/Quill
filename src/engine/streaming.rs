@@ -15,7 +15,8 @@ use crate::state::UiEvent;
 use super::Engine;
 
 /// Run one provider stream to completion, showing its text as it arrives.
-/// Returns the full (filtered) text.
+/// Returns the full (filtered) text, or an error if the stream broke off; the
+/// text shown until then stays visible but is no result.
 pub(crate) async fn run_single_stream(
     engine: &Engine,
     op: &Operation,
@@ -37,7 +38,7 @@ pub(crate) async fn run_single_stream(
     let mut stream = engine.provider().stream_completion(system, user).await?;
     let mut filter = ThinkFilter::new();
     while let Some(token) = stream.next().await {
-        show(filter.push(&token))?;
+        show(filter.push(&token?))?;
     }
     show(filter.flush())?;
     Ok(full_text)
@@ -125,6 +126,7 @@ pub(crate) async fn finalize_result(
 }
 
 /// Collect a whole stream without showing it. Used by compare and the tutor.
+/// A stream that breaks off is an error.
 pub(crate) async fn run_silent_stream(
     engine: &Engine,
     system: &str,
@@ -134,7 +136,7 @@ pub(crate) async fn run_silent_stream(
     let mut full = String::new();
     let mut filter = ThinkFilter::new();
     while let Some(token) = stream.next().await {
-        full.push_str(&filter.push(&token));
+        full.push_str(&filter.push(&token?));
     }
     full.push_str(&filter.flush());
     Ok(full)

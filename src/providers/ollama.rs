@@ -1,8 +1,8 @@
 use async_trait::async_trait;
-use futures_util::{stream, StreamExt};
 use serde_json::{json, Value};
 
-use super::{ChunkStream, Provider, HTTP_CLIENT, SSE_CHUNK_TIMEOUT};
+use super::line_stream::{line_stream, stream_error, End, Line, IDLE_TIMEOUT};
+use super::{ChunkStream, Provider, HTTP_CLIENT};
 use crate::core::config::Config;
 
 pub struct OllamaProvider {
@@ -46,50 +46,23 @@ impl Provider for OllamaProvider {
             return Err(format!("Ollama error (HTTP {status}): {body}"));
         }
 
-        // Byte-buffered line reader — identical reasoning to `openai_sse_stream`:
-        // we never decode partial UTF-8 sequences, which would otherwise corrupt
-        // non-Latin characters split across HTTP chunk boundaries.
-        let text_stream = stream::unfold(
-            (resp.bytes_stream(), Vec::<u8>::new()),
-            |(mut stream, mut buf)| async move {
-                loop {
-                    if let Some(nl) = buf.iter().position(|&b| b == b'\n') {
-                        let line_bytes: Vec<u8> = buf.drain(..=nl).collect();
-                        let line = std::str::from_utf8(&line_bytes[..line_bytes.len() - 1])
-                            .unwrap_or("")
-                            .to_string();
+        Ok(line_stream(resp, parse_line, IDLE_TIMEOUT))
+    }
+}
 
-                        if let Ok(json) = serde_json::from_str::<Value>(&line) {
-                            if json["done"].as_bool().unwrap_or(false) {
-                                return None;
-                            }
-                            if let Some(token) = json["response"].as_str() {
-                                if !token.is_empty() {
-                                    return Some((token.to_string(), (stream, buf)));
-                                }
-                            }
-                        }
-                        continue;
-                    }
-
-                    // Bound each chunk read. An Ollama server that opened
-                    // the connection then fell silent would otherwise park
-                    // this future indefinitely.
-                    match tokio::time::timeout(SSE_CHUNK_TIMEOUT, stream.next()).await {
-                        Ok(Some(Ok(bytes))) => buf.extend_from_slice(&bytes),
-                        Ok(_) => return None,
-                        Err(_) => {
-                            tracing::warn!(
-                                "Ollama stream chunk read exceeded {:?} — ending stream",
-                                SSE_CHUNK_TIMEOUT
-                            );
-                            return None;
-                        }
-                    }
-                }
-            },
-        );
-
-        Ok(Box::pin(text_stream))
+/// One line of Ollama's NDJSON body. The answer is complete at `"done": true`.
+fn parse_line(line: &[u8]) -> Line {
+    let Ok(json) = serde_json::from_slice::<Value>(line) else {
+        return Line::default();
+    };
+    let done = json["done"].as_bool().unwrap_or(false);
+    let end = stream_error(&json).or_else(|| match json["done_reason"].as_str() {
+        _ if !done => None,
+        Some("length") => Some(End::length_limit()),
+        _ => Some(End::Done),
+    });
+    Line {
+        text: json["response"].as_str().unwrap_or("").into(),
+        end,
     }
 }

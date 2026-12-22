@@ -5,7 +5,10 @@ use std::sync::LazyLock;
 
 use crate::core::config::Config;
 
-pub type ChunkStream = Pin<Box<dyn Stream<Item = String> + Send>>;
+/// The text of an answer as it arrives. An `Err` is the last item and means the
+/// text before it is incomplete; a stream that ends without one is complete.
+/// Dropping the stream aborts the request.
+pub type ChunkStream = Pin<Box<dyn Stream<Item = Result<String, String>> + Send>>;
 
 #[async_trait]
 pub trait Provider: Send + Sync {
@@ -14,6 +17,7 @@ pub trait Provider: Send + Sync {
 
 pub mod claude_cli;
 pub mod generic;
+mod line_stream;
 pub mod ollama;
 pub mod openai;
 pub mod openrouter;
@@ -25,12 +29,21 @@ pub mod openrouter;
 /// Only the TCP/TLS connect step is bounded — a 10s ceiling so an unreachable
 /// host fails fast instead of parking the streaming future indefinitely.
 /// We do NOT set a total request timeout: legitimate streaming responses take
-/// minutes and the engine has its own `cancel_tx` to abort user-cancelled
-/// streams (see `streaming::run_single_stream`).
+/// minutes, `line_stream` bounds the silence between two reads, and the engine
+/// aborts a request by dropping its future or stream (see `until_stopped` in
+/// `engine/mod.rs`).
+///
+/// Idle connections are kept for five minutes instead of the default 90 s,
+/// because people often read and edit for longer than that between requests.
+/// The HTTP/2 pings are sent only while a request is running; they make one on
+/// a dead connection fail instead of hanging.
 pub static HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
     reqwest::Client::builder()
         .user_agent(concat!("quill/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(std::time::Duration::from_secs(10))
+        .pool_idle_timeout(std::time::Duration::from_secs(300))
+        .http2_keep_alive_interval(std::time::Duration::from_secs(30))
+        .http2_keep_alive_timeout(std::time::Duration::from_secs(20))
         .build()
         .expect("failed to build shared reqwest client")
 });
@@ -49,75 +62,50 @@ pub fn build_provider(cfg: &Config) -> Arc<dyn Provider> {
     }
 }
 
-// ── Shared SSE parsing ────────────────────────────────────────────────────────
+// ── OpenAI-compatible streams ─────────────────────────────────────────────────
 
-use futures_util::{stream, StreamExt};
 use reqwest::Response;
 use serde_json::Value;
 
-/// Per-chunk read timeout for SSE streams. Catches providers that open a
-/// connection then stall without sending any data. 120 s is generous —
-/// legitimate models may pause mid-generation for reasoning or rate-limit
-/// retries, but never silently for two minutes.
-pub(crate) const SSE_CHUNK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+use line_stream::{line_stream, stream_error, End, Line, IDLE_TIMEOUT};
 
-/// Parse an OpenAI-compatible SSE stream.
-///
-/// Bytes are buffered in a `Vec<u8>` (NOT a `String`) so that multi-byte UTF-8
-/// characters split across HTTP chunk boundaries are reassembled correctly
-/// instead of being replaced with `U+FFFD` by `String::from_utf8_lossy`.
-/// We split on `\n` (0x0A) — because UTF-8 is self-synchronising, a `\n` byte
-/// never appears inside a multi-byte sequence, so slicing at newline positions
-/// is always safe.
-///
-/// Each chunk-read is bounded by `SSE_CHUNK_TIMEOUT`; a timeout ends the
-/// stream naturally (upstream `streaming::run_single_stream` already
-/// treats `None` as natural completion).
-pub fn openai_sse_stream(response: Response) -> ChunkStream {
-    let bytes_stream = response.bytes_stream();
-    let text_stream = stream::unfold(
-        (bytes_stream, Vec::<u8>::new()),
-        |(mut stream, mut buf)| async move {
-            loop {
-                // Try to extract one complete line from the byte buffer.
-                if let Some(nl) = buf.iter().position(|&b| b == b'\n') {
-                    let line_bytes: Vec<u8> = buf.drain(..=nl).collect();
-                    // Decode the line (without the trailing newline).
-                    let line = std::str::from_utf8(&line_bytes[..line_bytes.len() - 1])
-                        .map(|s| s.trim().to_string())
-                        .unwrap_or_default();
+/// Stream the text of an OpenAI-compatible SSE response. The answer is
+/// complete at `[DONE]`, or when the server closes after a `finish_reason`.
+/// A `finish_reason` alone does not end the stream, because some compatible
+/// servers put one on every chunk.
+fn openai_sse_stream(response: Response, idle: std::time::Duration) -> ChunkStream {
+    line_stream(response, parse_openai_line, idle)
+}
 
-                    if let Some(data) = line.strip_prefix("data: ") {
-                        if data.trim() == "[DONE]" {
-                            return None;
-                        }
-                        if let Ok(json) = serde_json::from_str::<Value>(data) {
-                            if let Some(content) = json["choices"][0]["delta"]["content"].as_str() {
-                                if !content.is_empty() {
-                                    return Some((content.to_string(), (stream, buf)));
-                                }
-                            }
-                        }
-                    }
-                    continue;
-                }
-
-                // No complete line yet — pull more bytes, bounded.
-                match tokio::time::timeout(SSE_CHUNK_TIMEOUT, stream.next()).await {
-                    Ok(Some(Ok(bytes))) => buf.extend_from_slice(&bytes),
-                    Ok(_) => return None,
-                    Err(_) => {
-                        tracing::warn!(
-                            "SSE stream chunk read exceeded {:?} — ending stream",
-                            SSE_CHUNK_TIMEOUT
-                        );
-                        return None;
-                    }
-                }
-            }
-        },
-    );
-    Box::pin(text_stream)
+fn parse_openai_line(line: &[u8]) -> Line {
+    // Everything else is a blank line, a comment such as OpenRouter's
+    // `: OPENROUTER PROCESSING`, or an SSE field that carries no text.
+    let Some(data) = line.strip_prefix(b"data:") else {
+        return Line::default();
+    };
+    if data.trim_ascii() == b"[DONE]" {
+        return Line {
+            end: Some(End::Done),
+            ..Line::default()
+        };
+    }
+    let Ok(json) = serde_json::from_slice::<Value>(data) else {
+        return Line::default();
+    };
+    let choice = &json["choices"][0];
+    let end = stream_error(&json).or_else(|| match choice["finish_reason"].as_str()? {
+        "" => None,
+        "length" => Some(End::length_limit()),
+        "content_filter" => Some(End::failed(
+            "The answer was cut off by the provider's content filter.",
+        )),
+        "error" => Some(End::failed("Unexpected error from provider")),
+        _ => Some(End::Finished),
+    });
+    Line {
+        text: choice["delta"]["content"].as_str().unwrap_or("").into(),
+        end,
+    }
 }
 
 /// Shared POST helper for OpenAI-compatible chat-completions endpoints.
@@ -152,7 +140,7 @@ pub async fn post_openai_chat(
         let body = resp.text().await.unwrap_or_default();
         return Err(friendly_error(status, &body));
     }
-    Ok(openai_sse_stream(resp))
+    Ok(openai_sse_stream(resp, IDLE_TIMEOUT))
 }
 
 /// Friendly error from HTTP status + body.
@@ -182,6 +170,9 @@ pub fn friendly_error(status: u16, body: &str) -> String {
         }
     }
 }
+
+#[cfg(test)]
+mod stream_tests;
 
 #[cfg(test)]
 mod tests {
