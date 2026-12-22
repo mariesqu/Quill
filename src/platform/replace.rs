@@ -105,11 +105,14 @@ pub fn restore_and_paste(text: &str, target: Option<FocusSnapshot>) -> Result<()
 
 /// Put the user's clipboard back now instead of half a second after a paste,
 /// and refuse later captures and pastes. Call it on the main thread when the
-/// event loop has ended. Does nothing on other systems.
+/// event loop has ended. When AppKit ends the process instead, the macOS
+/// backend calls it; calling it again is harmless. Does nothing on other
+/// systems.
 pub fn flush_clipboard() {
     #[cfg(target_os = "macos")]
-    if let Err(e) = crate::platform::macos::clipboard::close() {
-        tracing::error!("the clipboard was not put back: {e:#}");
+    match crate::platform::macos::clipboard::close() {
+        Ok(()) => tracing::info!("clipboard closed"),
+        Err(e) => tracing::error!("the clipboard was not put back: {e:#}"),
     }
 }
 

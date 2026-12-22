@@ -171,7 +171,7 @@ mod macos {
 
     use objc2_app_kit::{NSApplicationActivationPolicy, NSRunningApplication};
     use objc2_core_graphics::{
-        CGEvent, CGEventFlags, CGEventSource, CGEventSourceStateID, CGEventTapLocation,
+        CGEvent, CGEventFlags, CGEventSource, CGEventSourceStateID, CGEventTapLocation, CGEventType,
     };
     use quill::platform::traits::ScreenRect;
     use quill::platform::{capture, context, focus, permission, replace, screen, window};
@@ -282,7 +282,7 @@ mod macos {
             .current_dir(&home.0)
             .spawn()
             .expect("start quill");
-        let quill = App {
+        let mut quill = App {
             pid: child.id() as i32,
             child,
         };
@@ -307,6 +307,11 @@ mod macos {
         );
         assert!(!app.isActive(), "booting took the focus");
         assert!(log().contains("overlay hotkey registered"), "{}", log());
+
+        // The way another app, or a logout, asks Quill to quit.
+        assert!(app.terminate(), "the request was not sent");
+        wait_until("quill quits", || quill.child.try_wait().unwrap().is_some());
+        assert!(log().contains("clipboard closed"), "{}", log());
     }
 
     #[test]
@@ -504,7 +509,15 @@ mod macos {
         assert!(captured.text == "Hello smoke", "captured something else");
         assert!(captured.anchor.is_some());
 
+        // Quill's own keystrokes must not look like the user's. Fails as well
+        // when somebody types meanwhile.
+        let presses = || {
+            let hardware = CGEventSourceStateID::HIDSystemState;
+            CGEventSource::counter_for_event_type(hardware, CGEventType::KeyDown)
+        };
+        let before_paste = presses();
         replace::restore_and_paste("Pasted by Quill", Some(text_edit.target())).expect("paste");
+        assert_eq!(presses(), before_paste, "a posted key counts as pressed");
         std::thread::sleep(Duration::from_millis(800));
         assert!(clipboard() == before, "the clipboard was not restored");
         command_a();

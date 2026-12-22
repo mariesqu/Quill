@@ -34,13 +34,18 @@ const MODIFIER_POLL_INTERVAL: Duration = Duration::from_millis(5);
 ///      in a non-UIA control).
 ///
 /// A result without text can mean that nothing was selected or that capture
-/// failed; [`take_failure`] tells which.
+/// failed; after [`Capture::capture`], [`take_failure`] tells which.
+#[allow(dead_code)] // for the smoke tests
 pub fn capture_selection_blocking() -> CaptureResult {
-    set_failure(None);
+    capture_or_explain().0
+}
+
+/// The capture, and why it could not read the selection, in words for the
+/// user.
+fn capture_or_explain() -> (CaptureResult, Option<String>) {
     if let Err(e) = super::permission::request() {
         tracing::warn!("selection not captured: {e}");
-        set_failure(Some(e.to_string()));
-        return CaptureResult::default();
+        return (CaptureResult::default(), Some(e.to_string()));
     }
 
     // Step 1: wait for Ctrl/Shift/Alt modifiers to release before any
@@ -49,37 +54,49 @@ pub fn capture_selection_blocking() -> CaptureResult {
 
     // Step 2: try UIA — no clipboard side effects.
     if let Ok((Some(text), anchor_opt)) = selected_text_and_bounds() {
-        return CaptureResult {
+        let captured = CaptureResult {
             text,
             anchor: anchor_opt,
             source: CaptureSource::Uia,
         };
+        return (captured, None);
     }
 
     // Step 3: clipboard fallback.
-    if let Some(text) = clipboard_capture_fallback() {
-        if !text.is_empty() {
-            return CaptureResult {
-                text,
-                anchor: None,
-                source: CaptureSource::Clipboard,
-            };
+    #[cfg(not(target_os = "macos"))]
+    let (text, failure) = (clipboard_capture_fallback(), None);
+    #[cfg(target_os = "macos")]
+    let (text, failure) = match super::macos::clipboard::capture_selection() {
+        Ok(text) => (text, None),
+        Err(e) => {
+            tracing::warn!("clipboard capture: {e:#}");
+            (None, Some(format!("Could not read the selection: {e:#}")))
         }
-    }
-
-    CaptureResult::default()
+    };
+    let captured = match text.filter(|text| !text.is_empty()) {
+        Some(text) => CaptureResult {
+            text,
+            anchor: None,
+            source: CaptureSource::Clipboard,
+        },
+        None => CaptureResult::default(),
+    };
+    (captured, failure)
 }
 
-static FAILURE: Mutex<Option<String>> = Mutex::new(None);
-
-fn set_failure(message: Option<String>) {
-    *FAILURE.lock().unwrap() = message;
-}
+/// The failure of the last capture, and the task that asked for it.
+static FAILURE: Mutex<Option<(Option<tokio::task::Id>, String)>> = Mutex::new(None);
 
 /// Why the last capture could not read the selection, once, in words for the
-/// user. `None` if it worked or nothing was selected. Only macOS reports.
+/// user. `None` if it worked or nothing was selected, or if another tokio task
+/// asked for it: every hotkey press has a task of its own, and must not take
+/// the message of another one. Only macOS reports.
 pub fn take_failure() -> Option<String> {
-    FAILURE.lock().unwrap().take()
+    let task = tokio::task::try_id();
+    let mut failure = FAILURE.lock().unwrap();
+    failure
+        .take_if(|(asked_by, _)| *asked_by == task)
+        .map(|(_, message)| message)
 }
 
 /// Clipboard-hack fallback.
@@ -195,17 +212,6 @@ fn clipboard_capture_fallback() -> Option<String> {
     }
 }
 
-/// Same idea on macOS, where the pasteboard's change count says when, and
-/// whether, the app has copied something.
-#[cfg(target_os = "macos")]
-fn clipboard_capture_fallback() -> Option<String> {
-    super::macos::clipboard::capture_selection().unwrap_or_else(|e| {
-        tracing::warn!("clipboard_capture_fallback: {e:#}");
-        set_failure(Some(format!("Could not read the selection: {e:#}")));
-        None
-    })
-}
-
 /// Block until the user has physically released `Ctrl`, `Shift`, and `Alt`,
 /// or until `MODIFIER_WAIT_TIMEOUT` elapses.
 ///
@@ -264,8 +270,28 @@ pub struct Capture;
 #[async_trait]
 impl TextCapture for Capture {
     async fn capture(&self) -> CaptureResult {
-        tokio::task::spawn_blocking(capture_selection_blocking)
+        let (captured, failure) = tokio::task::spawn_blocking(capture_or_explain)
             .await
-            .unwrap_or_default()
+            .unwrap_or_default();
+        *FAILURE.lock().unwrap() = failure.map(|message| (tokio::task::try_id(), message));
+        captured
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_second_hotkey_press_does_not_take_the_first_ones_message() {
+        let first = tokio::spawn(async {
+            let asked_by = tokio::task::try_id();
+            *FAILURE.lock().unwrap() = Some((asked_by, "no permission".into()));
+            // A second press is refused while the first one is busy.
+            assert_eq!(tokio::spawn(async { take_failure() }).await.unwrap(), None);
+            (take_failure(), take_failure())
+        });
+        let message = Some("no permission".to_owned());
+        assert_eq!(first.await.unwrap(), (message, None));
     }
 }

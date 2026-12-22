@@ -11,7 +11,7 @@ use objc2_core_graphics::{
     CGEvent, CGEventFlags, CGEventSource, CGEventSourceStateID, CGEventType,
 };
 
-use super::{apps, main_thread};
+use super::apps;
 
 /// Same bounds as the Windows backend: a tap is released in 40–100 ms.
 const MODIFIER_WAIT_TIMEOUT: Duration = Duration::from_millis(300);
@@ -122,66 +122,50 @@ fn current_keycode(_mtm: MainThreadMarker, letter: char, ansi: u16) -> u16 {
     })
 }
 
-/// Notices when the user copies something, by keyboard or mouse. Reads the
-/// hardware state, which Quill's own events are not part of.
-pub struct CopyWatch {
-    /// Keys that copy or cut together with Command.
-    keys: [u16; 2],
-    clicks: u32,
-}
-
 const HARDWARE: CGEventSourceStateID = CGEventSourceStateID::HIDSystemState;
 
-impl CopyWatch {
-    fn start(mtm: MainThreadMarker) -> Self {
-        Self {
-            keys: [current_keycode(mtm, 'c', 8), current_keycode(mtm, 'x', 7)],
-            clicks: Self::clicks(),
-        }
-    }
-
-    fn clicks() -> u32 {
-        [CGEventType::LeftMouseDown, CGEventType::RightMouseDown]
-            .into_iter()
-            .map(|kind| CGEventSource::counter_for_event_type(HARDWARE, kind))
-            .fold(0, u32::wrapping_add)
-    }
-
-    /// Whether the user is pressing Cmd+C or Cmd+X, or has clicked anywhere
-    /// since the start: any click may be on a "Copy" button.
-    pub fn user_copied(&mut self) -> bool {
-        Self::clicks() != self.clicks
-            || (CGEventSource::flags_state(HARDWARE).contains(CGEventFlags::MaskCommand)
-                && self
-                    .keys
-                    .iter()
-                    .any(|key| CGEventSource::key_state(HARDWARE, *key)))
-    }
+/// How often the user has pressed a key or a mouse button. A difference means
+/// that the user may have copied something, no matter when anyone looks.
+///
+/// According to `CGEventSource.h` the count covers hardware only, so not the
+/// events Quill posts, and neither modifier keys nor the auto-repeat of a key
+/// that is held, such as the one of the hotkey.
+pub fn user_actions() -> u32 {
+    [
+        CGEventType::KeyDown,
+        CGEventType::LeftMouseDown,
+        CGEventType::RightMouseDown,
+        CGEventType::OtherMouseDown,
+        // Ends a menu that was opened by holding the button.
+        CGEventType::LeftMouseUp,
+    ]
+    .into_iter()
+    .map(|kind| CGEventSource::counter_for_event_type(HARDWARE, kind))
+    .fold(0, u32::wrapping_add)
 }
 
-/// Send the shortcut to `target`, or fail if it is no longer in front.
-pub fn post(shortcut: Shortcut, target: apps::Pid) -> Result<CopyWatch> {
-    main_thread::run(move |mtm| {
-        let (letter, ansi) = shortcut.key();
-        let key = current_keycode(mtm, letter, ansi);
-        // A private source and explicit flags: keys the user still holds
-        // must not turn Cmd+C into Cmd+Shift+C.
-        let source = CGEventSource::new(CGEventSourceStateID::Private);
-        let event = |down| {
-            let event = CGEvent::new_keyboard_event(source.as_deref(), key, down)
-                .ok_or_else(|| anyhow!("could not create a keyboard event"))?;
-            CGEvent::set_flags(Some(&event), CGEventFlags::MaskCommand);
-            Ok::<_, anyhow::Error>(event)
-        };
-        let (down, up) = (event(true)?, event(false)?);
-        let watch = CopyWatch::start(mtm);
-        apps::ensure_still_front(mtm, target)?;
-        for event in [&down, &up] {
-            // SAFETY: `event` is a valid event, and any pid is accepted.
-            unsafe { CGEventPostToPid(target, Some(event)) };
-        }
-        Ok(watch)
-    })?
+/// Send the shortcut to `target`, or fail if it is no longer in front. Runs
+/// on the main thread.
+pub fn post(shortcut: Shortcut, target: apps::Pid) -> Result<()> {
+    let mtm = MainThreadMarker::new().ok_or_else(|| anyhow!("not on the main thread"))?;
+    let (letter, ansi) = shortcut.key();
+    let key = current_keycode(mtm, letter, ansi);
+    // A private source and explicit flags: keys the user still holds
+    // must not turn Cmd+C into Cmd+Shift+C.
+    let source = CGEventSource::new(CGEventSourceStateID::Private);
+    let event = |down| {
+        let event = CGEvent::new_keyboard_event(source.as_deref(), key, down)
+            .ok_or_else(|| anyhow!("could not create a keyboard event"))?;
+        CGEvent::set_flags(Some(&event), CGEventFlags::MaskCommand);
+        Ok::<_, anyhow::Error>(event)
+    };
+    let (down, up) = (event(true)?, event(false)?);
+    apps::ensure_still_front(mtm, target)?;
+    for event in [&down, &up] {
+        // SAFETY: `event` is a valid event, and any pid is accepted.
+        unsafe { CGEventPostToPid(target, Some(event)) };
+    }
+    Ok(())
 }
 
 /// Block until no modifier is physically held, or the timeout has passed.

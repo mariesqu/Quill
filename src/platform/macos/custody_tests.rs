@@ -2,8 +2,8 @@
 //! depends on macOS with private pasteboards. The user's clipboard is never
 //! touched.
 
-use std::cell::Cell;
 use std::process::{Child, Command};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::MutexGuard;
 use std::time::Instant;
 
@@ -45,14 +45,17 @@ type Event = Box<dyn FnOnce(&mut World) + Send>;
 
 #[derive(Default)]
 struct World {
+    /// The simulated time, unless `started` makes it real.
     now: Duration,
+    started: Option<Instant>,
     count: isize,
     items: Items,
     script: Vec<(Duration, Event)>,
     /// Happens in the middle of the next read.
     during_read: Option<Event>,
-    /// The user is holding Cmd+C.
-    user_copying: bool,
+    /// Happens after this many more steps on the main thread.
+    after_step: Option<(u32, Event)>,
+    user_actions: u32,
     /// The next writes clear the clipboard and then fail.
     refusals: u32,
     unwritable: bool,
@@ -64,11 +67,21 @@ impl World {
         self.items = items;
         self.count += 1;
     }
+
+    /// The user presses Cmd+C and the app reacts.
+    fn user_copies(&mut self, items: Items) {
+        self.user_actions += 1;
+        self.write(items);
+    }
 }
 
 /// A clipboard and a clock. Other apps act when the clock reaches their time.
 #[derive(Clone, Default)]
-struct Fake(Arc<Mutex<World>>);
+struct Fake {
+    world: Arc<Mutex<World>>,
+    /// Locked during a step, like the main thread is busy with it.
+    main_thread: Arc<Mutex<()>>,
+}
 
 impl Fake {
     fn holding(items: Items) -> Self {
@@ -79,7 +92,7 @@ impl Fake {
     }
 
     fn world(&self) -> MutexGuard<'_, World> {
-        self.0.lock().unwrap()
+        self.world.lock().unwrap()
     }
 
     fn at(self, time: u64, event: impl FnOnce(&mut World) + Send + 'static) -> Self {
@@ -92,13 +105,8 @@ impl Fake {
         self.at(time, |w| w.write(items))
     }
 
-    /// The user presses Cmd+C at `time`, for 70 ms.
     fn user_copies_at(self, time: u64, items: Items) -> Self {
-        self.at(time, |w| {
-            w.user_copying = true;
-            w.write(items);
-        })
-        .at(time + 70, |w| w.user_copying = false)
+        self.at(time, |w| w.user_copies(items))
     }
 
     fn items(&self) -> Items {
@@ -106,10 +114,7 @@ impl Fake {
     }
 
     fn capture(&self, custody: &Custody) -> Result<Option<String>> {
-        custody.capture(self, || {
-            let user = self.clone();
-            Ok(Box::new(move || user.world().user_copying))
-        })
+        custody.capture(self, || Ok(()))
     }
 
     fn paste(&self, custody: &Custody, text: &str) -> Result<()> {
@@ -118,8 +123,16 @@ impl Fake {
 }
 
 impl Board for Fake {
+    fn now(&self) -> Duration {
+        Platform::now(self)
+    }
+
     fn count(&self) -> isize {
         self.world().count
+    }
+
+    fn user_actions(&self) -> u32 {
+        self.world().user_actions
     }
 
     fn outline(&self) -> Result<Outline> {
@@ -128,6 +141,7 @@ impl Board for Fake {
         Ok(Outline {
             count: world.count,
             items: world.items.iter().map(kinds).collect(),
+            asks: false,
         })
     }
 
@@ -138,8 +152,11 @@ impl Board for Fake {
         Ok(())
     }
 
-    fn replace(&self, items: &Items) -> Replaced {
+    fn replace(&self, items: &Items, over: isize) -> Replaced {
         let mut world = self.world();
+        if world.count != over {
+            return Replaced::Changed;
+        }
         if world.refusals > 0 {
             world.refusals -= 1;
             world.write(Items::new());
@@ -161,7 +178,17 @@ impl Platform for Fake {
         if self.world().main_thread_busy {
             bail!("the main thread is not responding");
         }
-        Ok(work(self))
+        let result = {
+            let _busy = self.main_thread.lock().unwrap();
+            work(self)
+        };
+        let mut world = self.world();
+        match world.after_step.take() {
+            Some((1, event)) => event(&mut world),
+            Some((steps, event)) => world.after_step = Some((steps - 1, event)),
+            None => {}
+        }
+        Ok(result)
     }
 
     fn read_all(&self, outline: &Outline) -> Result<Items> {
@@ -189,11 +216,16 @@ impl Platform for Fake {
     }
 
     fn now(&self) -> Duration {
-        self.world().now
+        let world = self.world();
+        world.started.map_or(world.now, |started| started.elapsed())
     }
 
     fn sleep(&self, duration: Duration) {
         let mut world = self.world();
+        if world.started.is_some() {
+            drop(world);
+            return std::thread::sleep(duration);
+        }
         world.now += duration;
         while let Some(due) = (world.script.iter()).position(|(at, _)| *at <= world.now) {
             let (_, event) = world.script.remove(due);
@@ -209,7 +241,7 @@ fn capture_returns_as_soon_as_the_copy_lands_and_restores() {
     let (board, custody) = (Fake::holding(text("old")), Custody::default());
     let board = board.writes_at(15, text(" new \n"));
     assert_eq!(board.capture(&custody).unwrap().as_deref(), Some("new"));
-    assert_eq!(board.now(), ms(15));
+    assert_eq!(Platform::now(&board), ms(15));
     assert_eq!(board.items(), text("old"));
 }
 
@@ -224,7 +256,7 @@ fn copying_the_text_already_on_the_clipboard_is_still_a_capture() {
 fn no_copy_means_no_capture_and_an_untouched_clipboard() {
     let (board, custody) = (Fake::holding(text("old")), Custody::default());
     assert_eq!(board.capture(&custody).unwrap(), None);
-    assert_eq!(board.now(), COPY_TIMEOUT);
+    assert_eq!(Platform::now(&board), COPY_TIMEOUT);
     custody.tend(&board);
     assert_eq!(board.count(), 40);
     assert!(custody.ledger.lock().unwrap().held.is_none());
@@ -247,7 +279,7 @@ fn text_added_after_the_clear_is_waited_for() {
         .writes_at(10, Items::new())
         .at(30, |w| w.items = text("late"));
     assert_eq!(board.capture(&custody).unwrap().as_deref(), Some("late"));
-    assert_eq!(board.now(), ms(30));
+    assert_eq!(Platform::now(&board), ms(30));
     assert_eq!(board.items(), image());
 }
 
@@ -262,13 +294,17 @@ fn text_announced_before_it_is_there_is_waited_for() {
 }
 
 #[test]
-fn a_copy_without_text_is_undone_and_captures_nothing() {
+fn a_copy_without_text_is_undone_and_explained() {
     let file = ("public.file-url".to_owned(), b"file:///a.txt".to_vec());
     let files = vec![vec![file, (TEXT.to_owned(), b"a.txt".to_vec())]];
     for copied in [image(), files] {
         let (board, custody) = (Fake::holding(text("old")), Custody::default());
         let board = board.writes_at(10, copied);
-        assert_eq!(board.capture(&custody).unwrap(), None);
+        let error = board.capture(&custody).unwrap_err().to_string();
+        assert_eq!(
+            error,
+            "files or an image are selected, and Quill works with text"
+        );
         assert_eq!(board.items(), text("old"));
     }
 }
@@ -283,7 +319,10 @@ fn a_late_copy_does_not_replace_the_users_clipboard() {
         assert_eq!(board.capture(&custody).unwrap(), None);
         custody.tend(&board);
         assert_eq!(board.items(), image(), "copied after {late} ms");
-        assert!(board.now() <= LATE_COPY_WINDOW + ms(100), "unbounded wait");
+        assert!(
+            Platform::now(&board) <= LATE_COPY_WINDOW + ms(100),
+            "unbounded wait"
+        );
     }
 }
 
@@ -327,9 +366,94 @@ fn a_copy_the_user_makes_is_never_overwritten() {
     for time in [100, 400, 1500] {
         let (board, custody) = (Fake::holding(image()), Custody::default());
         let board = board.user_copies_at(time, text("by hand"));
-        board.capture(&custody).unwrap();
+        let captured = board.capture(&custody);
+        // What is lost is the capture, and not in silence.
+        assert_eq!(captured.is_err(), time < 250, "{captured:?}");
         custody.tend(&board);
         assert_eq!(board.items(), text("by hand"), "copied after {time} ms");
+    }
+}
+
+/// Nobody looks while the key goes down and up again.
+#[test]
+fn a_copy_the_user_makes_while_the_main_thread_is_busy_is_noticed_later() {
+    for stall in [80, 200, 500] {
+        let (board, custody) = (Fake::holding(image()), Custody::default());
+        assert_eq!(board.capture(&custody).unwrap(), None);
+        let board = board
+            .at(260, |w| w.main_thread_busy = true)
+            .at(270, |w| w.user_actions += 1)
+            .at(290, |w| w.write(text("by hand")))
+            .at(260 + stall, |w| w.main_thread_busy = false);
+        custody.tend(&board);
+        assert_eq!(board.items(), text("by hand"), "busy for {stall} ms");
+    }
+}
+
+/// Any key or click counts, for example the Return key in a menu.
+#[test]
+fn anything_the_user_does_makes_later_content_theirs() {
+    let (board, custody) = (Fake::holding(image()), Custody::default());
+    let board = board
+        .at(300, |w| w.user_actions += 1)
+        .writes_at(900, text("from a menu"));
+    board.capture(&custody).unwrap();
+    custody.tend(&board);
+    assert_eq!(board.items(), text("from a menu"));
+}
+
+/// Our Cmd+C would only add to the confusion then.
+#[test]
+fn an_action_of_the_user_before_our_shortcut_ends_the_capture() {
+    let (board, custody) = (Fake::holding(text("old")), Custody::default());
+    board.world().during_read = Some(Box::new(|w| w.user_actions += 1));
+    let error = custody.capture(&board, || panic!("copied")).unwrap_err();
+    assert!(error.to_string().contains("was pressed"), "{error:#}");
+    assert_eq!((board.count(), board.items()), (40, text("old")));
+}
+
+/// A late copy lands between any two steps of the next operation, and the
+/// operation's own copy, with the same or another text, follows.
+#[test]
+fn a_late_copy_during_the_next_operation_is_never_taken_for_the_users() {
+    for step in 1..=11 {
+        for own in [None, Some("late"), Some("other")] {
+            let (board, custody) = (Fake::holding(image()), Custody::default());
+            assert_eq!(board.capture(&custody).unwrap(), None);
+            board.world().after_step = Some((step, Box::new(|w| w.write(text("late")))));
+            let board = match own {
+                Some(own) => board.writes_at(400, text(own)),
+                None => board,
+            };
+            let _ = board.capture(&custody);
+            custody.tend(&board);
+            assert_eq!(board.items(), image(), "capture, step {step}, {own:?}");
+        }
+
+        let (board, custody) = (Fake::holding(image()), Custody::default());
+        assert_eq!(board.capture(&custody).unwrap(), None);
+        board.world().after_step = Some((step, Box::new(|w| w.write(text("late")))));
+        board.paste(&custody, "result").unwrap();
+        custody.tend(&board);
+        assert_eq!(board.items(), image(), "paste, step {step}");
+    }
+}
+
+/// The same with a copy of the user, which must survive at every step.
+#[test]
+fn a_copy_the_user_makes_during_an_operation_survives_at_every_step() {
+    for step in 1..=11 {
+        for paste in [false, true] {
+            let (board, custody) = (Fake::holding(image()), Custody::default());
+            let event: Event = Box::new(|w| w.user_copies(text("by hand")));
+            board.world().after_step = Some((step, event));
+            let _ = match paste {
+                true => board.paste(&custody, "result"),
+                false => board.capture(&custody).map(|_| ()),
+            };
+            custody.tend(&board);
+            assert_eq!(board.items(), text("by hand"), "{paste}, step {step}");
+        }
     }
 }
 
@@ -345,7 +469,7 @@ fn content_marked_as_no_selection_is_neither_captured_nor_overwritten() {
         other[0].push((mark.to_owned(), Vec::new()));
         let (board, custody) = (Fake::holding(image()), Custody::default());
         let board = board.writes_at(100, other.clone());
-        assert_eq!(board.capture(&custody).unwrap(), None, "{mark}");
+        assert!(board.capture(&custody).is_err(), "{mark}");
         custody.tend(&board);
         assert_eq!(board.items(), other, "{mark}");
     }
@@ -359,26 +483,13 @@ fn a_clipboard_that_cannot_be_saved_is_not_touched() {
     partly[0].push((IMAGE.to_owned(), UNREADABLE.to_vec()));
     for before in [partly, item(IMAGE, UNREADABLE), item(IMAGE, STALLED)] {
         let (board, custody) = (Fake::holding(before.clone()), Custody::default());
-        let used = Cell::new(false);
-
-        let error = custody
-            .capture(&board, || {
-                used.set(true);
-                Ok(Box::new(|| false))
-            })
-            .unwrap_err();
+        let error = custody.capture(&board, || panic!("copied")).unwrap_err();
         assert!(format!("{error:#}").starts_with("your clipboard cannot be saved"));
-
-        let error = custody
-            .paste(&board, "result", || {
-                used.set(true);
-                Ok(())
-            })
-            .unwrap_err();
-        assert!(format!("{error:#}").starts_with("nothing was pasted, because your clipboard"));
+        let error = custody.paste(&board, "result", || panic!("pasted"));
+        let error = format!("{:#}", error.unwrap_err());
+        assert!(error.starts_with("your clipboard cannot be saved"));
 
         custody.tend(&board);
-        assert!(!used.get(), "a keystroke was sent");
         assert_eq!((board.count(), board.items()), (40, before));
     }
 }
@@ -410,7 +521,10 @@ fn pasting_puts_the_previous_content_back() {
     assert_eq!(board.items(), temporary_text("result"));
     custody.tend(&board);
     assert_eq!(board.items(), image());
-    assert!(board.now() >= PASTE_RESTORE_DELAY && board.now() < PASTE_RESTORE_DELAY + ms(50));
+    assert!(
+        Platform::now(&board) >= PASTE_RESTORE_DELAY
+            && Platform::now(&board) <= PASTE_RESTORE_DELAY + TEND_INTERVAL
+    );
 }
 
 #[test]
@@ -430,6 +544,31 @@ fn content_copied_after_the_paste_is_kept() {
     let board = board.writes_at(100, text("newer"));
     board.paste(&custody, "result").unwrap();
     custody.tend(&board);
+    assert_eq!(board.items(), text("newer"));
+}
+
+/// The thread of the paste must not interfere with what a capture has saved.
+#[test]
+fn a_tending_thread_does_not_drop_what_a_capture_has_just_saved() {
+    let (board, custody) = (Fake::holding(image()), Custody::default());
+    board.paste(&custody, "result").unwrap();
+    board.world().user_copies(text("newer"));
+    board.world().started = Some(Instant::now());
+    let threads = Arc::new(Mutex::new(Vec::new()));
+    let (held, user, started) = (custody.clone(), board.clone(), Arc::clone(&threads));
+    let captured = custody.capture(&board, move || {
+        // Between the save and our Cmd+C: the other thread gets its chance.
+        let (custody, board) = (held.clone(), user.clone());
+        let tending = std::thread::spawn(move || custody.tend(&board));
+        started.lock().unwrap().push(tending);
+        std::thread::sleep(3 * TEND_INTERVAL);
+        user.world().write(text("selection"));
+        Ok(())
+    });
+    assert_eq!(captured.unwrap().as_deref(), Some("selection"));
+    for thread in threads.lock().unwrap().drain(..) {
+        thread.join().unwrap();
+    }
     assert_eq!(board.items(), text("newer"));
 }
 
@@ -520,9 +659,12 @@ fn a_refused_second_paste_puts_the_users_content_back() {
 #[test]
 fn a_paste_without_its_keystroke_is_undone_at_once() {
     let (board, custody) = (Fake::holding(image()), Custody::default());
-    let error = custody.paste(&board, "result", || Err(anyhow!("wrong app")));
+    let error = custody.paste(&board, "result", || bail!("wrong app"));
     assert_eq!(error.unwrap_err().to_string(), "wrong app");
-    assert_eq!((board.now(), board.items()), (Duration::ZERO, image()));
+    assert_eq!(
+        (Platform::now(&board), board.items()),
+        (Duration::ZERO, image())
+    );
 }
 
 #[test]
@@ -532,11 +674,28 @@ fn content_that_could_not_be_put_back_for_long_returns_with_the_next_operation()
     board.world().refusals = u32::MAX;
     assert!(custody.needs_tending());
     custody.tend(&board);
-    assert!(board.now() < ms(60_000), "the retries are bounded");
+    assert!(
+        Platform::now(&board) < ms(60_000),
+        "the retries are bounded"
+    );
     board.world().refusals = 0;
     board.sleep(ms(10_000));
     board.capture(&custody).unwrap();
     assert!(custody.needs_tending());
+    assert_eq!(board.items(), image());
+}
+
+#[test]
+fn a_new_paste_has_all_its_retries() {
+    let (board, custody) = (Fake::holding(image()), Custody::default());
+    board.paste(&custody, "one").unwrap();
+    board.world().refusals = u32::MAX;
+    custody.tend(&board);
+    // "two" begins while the next attempt for "one" is still to come.
+    board.world().refusals = 0;
+    board.paste(&custody, "two").unwrap();
+    board.world().refusals = 5;
+    custody.tend(&board);
     assert_eq!(board.items(), image());
 }
 
@@ -548,7 +707,10 @@ fn closing_puts_a_pending_paste_back_and_ends_all_writing() {
     board.paste(&custody, "result").unwrap();
     board.world().refusals = 1;
     custody.close(&board).unwrap();
-    assert_eq!((board.now(), board.items()), (Duration::ZERO, image()));
+    assert_eq!(
+        (Platform::now(&board), board.items()),
+        (Duration::ZERO, image())
+    );
 
     let count = board.count();
     custody.tend(&board);
@@ -581,15 +743,195 @@ fn closing_keeps_newer_content_and_does_nothing_without_reason() {
     assert_eq!(board.items(), text("newer"));
 }
 
-/// The main thread closes while a worker is in the middle of a paste, which
-/// waits for the main thread in turn.
+/// A worker that has the turn may be waiting for the main thread, which is
+/// the one that closes.
 #[test]
-fn closing_does_not_wait_for_a_running_paste() {
+fn closing_does_not_wait_for_a_running_operation() {
     let (board, custody) = (Fake::holding(image()), Custody::default());
-    let closing = || custody.close(&board);
-    custody.paste(&board, "result", closing).unwrap();
+    board.paste(&custody, "result").unwrap();
+    let _turn = custody.turn.lock().unwrap();
+    custody.close(&board).unwrap();
     assert_eq!(board.items(), image());
-    assert!(custody.next(board.now()).is_none());
+}
+
+/// AppKit announces the end, and the event loop may return as well.
+#[test]
+fn closing_twice_is_harmless_and_retries_what_failed() {
+    let (board, custody) = (Fake::holding(image()), Custody::default());
+    board.paste(&custody, "result").unwrap();
+    board.world().refusals = 3;
+    assert!(custody.close(&board).is_err());
+    custody.close(&board).unwrap();
+    assert_eq!(board.items(), image());
+    board.world().write(text("newer"));
+    custody.close(&board).unwrap();
+    assert_eq!(board.items(), text("newer"));
+}
+
+// Real threads and random times.
+
+/// Small, reproducible and good enough to vary the times.
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, end: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % end
+    }
+
+    fn pause(&mut self, end: u64) {
+        std::thread::sleep(ms(self.below(end)));
+    }
+}
+
+/// Run `scenario` with many seeds, by default few of them. The main thread of
+/// each run is blocked now and then.
+fn at_random(scenario: fn(&Fake, &Custody, &mut Random) -> Items) {
+    let runs = std::env::var("QUILL_TEST_RUNS").ok();
+    let runs = runs.map_or(40, |runs| runs.parse().unwrap());
+    let next = AtomicU64::new(1);
+    let failures = Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for _ in 0..40 {
+            scope.spawn(|| loop {
+                let seed = next.fetch_add(1, Ordering::Relaxed);
+                if seed > runs {
+                    return;
+                }
+                let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                let (board, custody) = (Fake::holding(image()), Custody::default());
+                board.world().started = Some(Instant::now());
+                let done = AtomicBool::new(false);
+                let mut stalls = Random(random.below(u64::MAX) | 1);
+                let expected = std::thread::scope(|scope| {
+                    scope.spawn(|| {
+                        while !done.load(Ordering::Relaxed) {
+                            stalls.pause(400);
+                            let _busy = board.main_thread.lock().unwrap();
+                            stalls.pause(150);
+                        }
+                    });
+                    let expected = scenario(&board, &custody, &mut random);
+                    custody.tend(&board);
+                    done.store(true, Ordering::Relaxed);
+                    expected
+                });
+                if board.items() != expected {
+                    failures.lock().unwrap().push(seed);
+                }
+            });
+        }
+    });
+    let failures = failures.into_inner().unwrap();
+    println!("{runs} runs, lost content in {}", failures.len());
+    assert!(
+        failures.is_empty(),
+        "the content was lost with {failures:?}"
+    );
+}
+
+/// Cmd+C in an app that copies `copied` after `latency`, sometimes twice.
+fn capture_from(board: &Fake, custody: &Custody, copied: &'static str, latency: u64) {
+    let app = board.clone();
+    let _ = custody.capture(board, move || {
+        let app = app.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(ms(latency));
+            app.world().write(text(copied));
+            if latency.is_multiple_of(3) {
+                std::thread::sleep(ms(latency % 40));
+                app.world().write(text(copied));
+            }
+        });
+        Ok(())
+    });
+}
+
+#[test]
+fn overlapping_captures_and_pastes_return_the_content() {
+    at_random(|board, custody, random| {
+        std::thread::scope(|scope| {
+            for operation in 0..4 {
+                let mut random = Random(random.below(u64::MAX) | 1);
+                scope.spawn(move || {
+                    random.pause(500);
+                    if operation % 2 == 0 {
+                        let copied = ["first", "second"][operation / 2];
+                        capture_from(board, custody, copied, random.below(700));
+                    } else {
+                        let _ = board.paste(custody, "result");
+                    }
+                });
+            }
+        });
+        image()
+    });
+}
+
+#[test]
+fn a_users_copy_between_a_paste_and_a_capture_survives() {
+    at_random(|board, custody, random| {
+        board.paste(custody, "result").unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| custody.tend(board));
+            random.pause(700);
+            // The key press first, and the app reacts to it.
+            board.world().user_actions += 1;
+            random.pause(60);
+            board.world().write(text("newer"));
+            random.pause(100);
+            capture_from(board, custody, "selection", random.below(1700));
+        });
+        text("newer")
+    });
+}
+
+/// An app handles Cmd+C in the order of the key presses, so the user's copy
+/// comes after ours.
+#[test]
+fn a_users_copy_at_any_time_after_our_shortcut_survives() {
+    at_random(|board, custody, random| {
+        let (delay, latency) = (random.below(1800), random.below(60));
+        // Without a selection only the user's copy arrives.
+        let selected = random.below(2) == 0;
+        let newer = ["newer", "selection"][random.below(2) as usize];
+        let app = board.clone();
+        let _ = custody.capture(board, move || {
+            let app = app.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(ms(latency));
+                if selected {
+                    app.world().write(text("selection"));
+                }
+                std::thread::sleep(ms(delay));
+                app.world().user_actions += 1;
+                std::thread::sleep(ms(latency));
+                app.world().write(text(newer));
+            });
+            Ok(())
+        });
+        custody.tend(board);
+        std::thread::sleep(ms(500));
+        text(newer)
+    });
+}
+
+#[test]
+fn late_copies_at_any_time_are_undone() {
+    at_random(|board, custody, random| {
+        capture_from(board, custody, "first", 250 + random.below(1400));
+        for _ in 0..2 {
+            random.pause(400);
+            if random.below(2) == 0 {
+                let _ = board.paste(custody, "result");
+            } else {
+                capture_from(board, custody, "second", 250 + random.below(1400));
+            }
+        }
+        image()
+    });
 }
 
 // Private pasteboards.
@@ -597,10 +939,38 @@ fn closing_does_not_wait_for_a_running_paste() {
 /// AppKit in a test process has no main thread to run on.
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
+/// Without what the person at this computer is typing.
+struct Idle(Pasteboard);
+
+impl Board for Idle {
+    fn now(&self) -> Duration {
+        self.0.now()
+    }
+
+    fn count(&self) -> isize {
+        self.0.count()
+    }
+
+    fn user_actions(&self) -> u32 {
+        0
+    }
+
+    fn outline(&self) -> Result<Outline> {
+        self.0.outline()
+    }
+
+    fn rehearse(&self, items: &Items) -> Result<()> {
+        self.0.rehearse(items)
+    }
+
+    fn replace(&self, items: &Items, over: isize) -> Replaced {
+        self.0.replace(items, over)
+    }
+}
+
 /// A private pasteboard, used by the thread of the test only.
 struct Private {
     board: Retained<NSPasteboard>,
-    started: Instant,
     /// The longest time the main thread would have been busy.
     longest_step: Arc<Mutex<Duration>>,
     _alone: MutexGuard<'static, ()>,
@@ -608,10 +978,10 @@ struct Private {
 
 impl Private {
     fn new() -> Self {
-        let _alone = ONE_AT_A_TIME.lock().unwrap();
+        // A failed test must not fail the others.
+        let _alone = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         Self {
             board: NSPasteboard::pasteboardWithUniqueName(),
-            started: Instant::now(),
             longest_step: Arc::default(),
             _alone,
         }
@@ -621,13 +991,17 @@ impl Private {
         self.board.name().to_string()
     }
 
+    fn pasteboard(&self) -> Pasteboard {
+        Pasteboard(self.board.clone())
+    }
+
     fn write(&self, items: &Items) {
-        let outcome = Pasteboard(self.board.clone()).replace(items);
+        let outcome = self.pasteboard().replace(items, self.pasteboard().count());
         assert!(matches!(outcome, Replaced::Written(_)), "{outcome:?}");
     }
 
     fn outline(&self) -> Outline {
-        Pasteboard(self.board.clone()).outline().unwrap()
+        self.pasteboard().outline().unwrap()
     }
 
     fn items(&self) -> Items {
@@ -648,7 +1022,7 @@ impl Platform for Private {
         work: impl FnOnce(&dyn Board) -> R + Send + 'static,
     ) -> Result<R> {
         let started = Instant::now();
-        let result = work(&Pasteboard(self.board.clone()));
+        let result = work(&Idle(self.pasteboard()));
         let mut longest = self.longest_step.lock().unwrap();
         *longest = longest.max(started.elapsed());
         Ok(result)
@@ -663,7 +1037,7 @@ impl Platform for Private {
     }
 
     fn now(&self) -> Duration {
-        self.started.elapsed()
+        pasteboard::now()
     }
 
     fn sleep(&self, duration: Duration) {
@@ -696,9 +1070,12 @@ fn a_real_pasteboard_returns_all_types_of_all_items_after_a_paste() {
 fn a_real_pasteboard_captures_text_and_returns_an_empty_clipboard() {
     let private = Private::new();
     let custody = Custody::default();
-    let captured = custody.capture(&private, || {
-        private.write(&text(" first\n"));
-        Ok(Box::new(|| false))
+    let name = private.name();
+    let captured = custody.capture(&private, move || {
+        let board = NSPasteboard::pasteboardWithName(&NSString::from_str(&name));
+        let board = Pasteboard(board);
+        board.replace(&text(" first\n"), board.count());
+        Ok(())
     });
     assert_eq!(captured.unwrap().as_deref(), Some("first"));
     assert_eq!(private.items(), Items::new());
@@ -721,10 +1098,10 @@ fn text_that_exists_only_as_utf16_is_read_and_saved() {
 fn a_type_the_system_rejects_is_noticed_before_anything_is_cleared() {
     let private = Private::new();
     private.write(&text("old"));
-    let board = Pasteboard(private.board.clone());
+    let board = private.pasteboard();
     let (count, bad) = (board.count(), item("not a type", b"x"));
     assert!(board.rehearse(&bad).is_err());
-    assert!(matches!(board.replace(&bad), Replaced::Refused { count: c, .. } if c == count));
+    assert!(matches!(board.replace(&bad, count), Replaced::Refused { count: c, .. } if c == count));
     assert_eq!(private.items(), text("old"));
 }
 
@@ -826,17 +1203,96 @@ fn a_hung_app_blocks_neither_quill_nor_the_clipboard() {
     );
 }
 
+/// Every hung app blocks one thread, and none of them blocks another read.
 #[test]
-fn promised_data_that_never_comes_counts_as_unreadable() {
+fn many_hung_apps_do_not_disable_later_reads() {
+    let private = Private::new();
+    let mut apps = Vec::new();
+    for _ in 0..6 {
+        apps.push(StalledApp::copies_to(&private));
+        let error = private.read_all(&private.outline()).unwrap_err();
+        assert!(error.to_string().contains("not answering"), "{error:#}");
+        private.write(&Items::new());
+    }
+    private.write(&text("fine"));
+    assert_eq!(private.items(), text("fine"));
+}
+
+/// The second attempt would hang as well, so it does not even start.
+#[test]
+fn content_that_is_stuck_is_not_read_twice() {
     let private = Private::new();
     let mut app = StalledApp::copies_to(&private);
-    let before = private.outline();
-    // The read of the image is stuck by then, and ends without data.
-    let quit = std::thread::spawn(move || {
-        std::thread::sleep(ms(100));
+    let outline = private.outline();
+    assert!(private.read_all(&outline).is_err());
+    let started = Instant::now();
+    assert!(private.read_all(&outline).is_err());
+    assert!(started.elapsed() < ms(100));
+    // Once the app has ended, the same content can be read again.
+    app.quit();
+    std::thread::sleep(ms(100));
+    assert_eq!(private.read_all(&outline).unwrap(), item(TEXT, b"caption"));
+}
+
+/// The app has quit without delivering, so no app could paste the image.
+#[test]
+fn a_type_with_no_data_behind_it_does_not_block_a_paste() {
+    let private = Private::new();
+    StalledApp::copies_to(&private).quit();
+    let listed = private.outline().items;
+    assert!(listed[0].iter().any(|kind| kind == IMAGE), "{listed:?}");
+    let custody = Custody::default();
+    custody.paste(&private, "result", || Ok(())).unwrap();
+    custody.tend(&private);
+    assert_eq!(private.items(), item(TEXT, b"caption"));
+}
+
+#[test]
+fn data_that_follows_its_declaration_is_waited_for() {
+    let private = Private::new();
+    let kinds = NSArray::from_retained_slice(&[NSString::from_str(TEXT)]);
+    // SAFETY: no owner, so nothing is promised.
+    unsafe { private.board.declareTypes_owner(&kinds, None) };
+    let (name, outline) = (private.name(), private.outline());
+    let reading = std::thread::spawn(move || pasteboard::read_all(&name, &outline));
+    std::thread::sleep(ms(40));
+    let later = NSString::from_str("later");
+    assert!(private
+        .board
+        .setString_forType(&later, &NSString::from_str(TEXT)));
+    assert_eq!(reading.join().unwrap().unwrap(), text("later"));
+}
+
+/// The app does answer, but only macOS knows whether Quill may see it.
+#[test]
+fn when_macos_asks_about_access_the_message_says_so() {
+    let private = Private::new();
+    let mut app = StalledApp::copies_to(&private);
+    let mut outline = private.outline();
+    outline.asks = true;
+    let place = "System Settings > Privacy & Security > Paste from Other Apps";
+    // Waiting for the answer, and refused.
+    for _ in 0..2 {
+        let started = Instant::now();
+        let error = private.read_all(&outline).unwrap_err().to_string();
+        assert!(error.starts_with(place), "{error}");
+        assert!(started.elapsed() < ms(600));
         app.quit();
+        std::thread::sleep(ms(100));
+    }
+}
+
+#[test]
+fn newer_content_survives_an_expensive_write() {
+    let private = Private::new();
+    private.write(&text("old"));
+    let (large, over) = (item(IMAGE, &vec![7; 200 << 20]), private.outline().count);
+    let name = private.name();
+    let writer = std::thread::spawn(move || {
+        std::thread::sleep(ms(5));
+        pasteboard::testing::write_elsewhere(&name, TEXT, b"newer");
     });
-    let error = private.read_all(&before).unwrap_err().to_string();
-    quit.join().unwrap();
-    assert!(error.contains("cannot be read"), "{error}");
+    let outcome = private.pasteboard().replace(&large, over);
+    writer.join().unwrap();
+    assert_eq!(private.items(), text("newer"), "{outcome:?}");
 }

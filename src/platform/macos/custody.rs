@@ -3,15 +3,22 @@
 //!
 //! The content is saved completely, or the clipboard is not touched. From
 //! then on [`Custody`] holds it until it is back, or until somebody else has
-//! copied something newer. Every step that looks at the clipboard and acts on
-//! it runs as one closure on the main thread, so steps cannot interleave.
+//! copied something newer.
+//!
+//! macOS does not say who wrote to the clipboard. New content is taken for
+//! the copy Quill asked for only if the user has not pressed a key or a mouse
+//! button since. Otherwise it is theirs, and stays.
+//!
+//! Every step that looks at the clipboard and acts on it runs as one closure
+//! on the main thread, so that steps cannot interleave. Only the holder of the
+//! turn changes what is held; [`Custody::close`] is the one exception.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 
-use super::pasteboard::{temporary_text, Board, Items, Outline, Replaced, SharedItems};
+use super::pasteboard::{temporary_text, Board, Items, Outline, Replaced};
 
 /// Longest wait for the app to react to Cmd+C. All of it is spent only when
 /// nothing is selected.
@@ -21,19 +28,16 @@ const CONTENT_TIMEOUT: Duration = Duration::from_millis(100);
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
 /// How long after Cmd+C a copy may still arrive and be undone.
 pub const LATE_COPY_WINDOW: Duration = Duration::from_secs(2);
-/// Often enough to notice a Cmd+C typed by the user, about 70 ms long.
-const LATE_POLL_INTERVAL: Duration = Duration::from_millis(20);
 /// Time the target app gets to read the pasted text.
 pub const PASTE_RESTORE_DELAY: Duration = Duration::from_millis(500);
+/// How often [`Custody::tend`] looks while something is held.
+const TEND_INTERVAL: Duration = Duration::from_millis(50);
 /// Doubles with every failure, up to 64 times this.
 const RETRY_DELAY: Duration = Duration::from_millis(50);
 /// About 45 seconds. The content is kept even then, for the next operation.
-const MAX_RETRIES: u32 = 20;
-/// How often the clipboard may change while it is being saved.
-const SAVE_ATTEMPTS: u32 = 3;
-
-/// Tells whether the user may have copied something since our Cmd+C.
-pub type UserCopied = Box<dyn FnMut() -> bool + Send>;
+const MAX_FAILURES: u32 = 20;
+/// Longest wait for a clipboard that keeps changing.
+const BUSY_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// The system around [`Custody`]; tests replace it.
 pub trait Platform {
@@ -51,26 +55,25 @@ pub trait Platform {
 
 struct Held {
     /// The user's content.
-    items: SharedItems,
-    /// Change count when Quill last looked. The user's content may be put
-    /// back only over content with this count, or over a copy Quill asked for.
+    items: Items,
+    /// Change count of what Quill knows to be on the clipboard.
     count: isize,
-    /// Whether Quill's content is on the clipboard, rather than the user's.
-    replaced: bool,
-    /// When to put the content back, if `replaced`.
-    restore_at: Duration,
+    /// When to put the content back. `None` while it is on the clipboard.
+    due: Option<Duration>,
+    /// Failed attempts of the current operation to put it back.
     failures: u32,
-    copy: Option<ExpectedCopy>,
+    copies: Option<ExpectedCopies>,
 }
 
-/// Quill has sent Cmd+C, and the result may arrive until `until`.
-struct ExpectedCopy {
+/// Quill has sent Cmd+C, and results may arrive until `until`.
+struct ExpectedCopies {
     until: Duration,
-    /// The copied text, once known. An app may write it more than once.
-    text: Option<String>,
-    user_copied: UserCopied,
-    /// `user_copied` was true once.
-    overruled: bool,
+    /// [`Board::user_actions`] when the operation started.
+    actions: u32,
+    /// How many of them have not arrived yet.
+    missing: u32,
+    /// The texts of those that have. An app may write one more than once.
+    texts: Vec<String>,
     /// Since when the clipboard holds something new, but no text or file.
     changed_at: Option<Duration>,
 }
@@ -82,38 +85,19 @@ enum Change {
     Filling,
     /// Newer content of the user or another app. It stays.
     Theirs,
-    /// Probably the copy Quill asked for.
+    /// Probably a copy Quill asked for.
     Copy(Outline),
 }
 
-/// What [`Custody::undo`] found.
-struct Undone {
-    text: Result<Option<String>>,
-    /// The content changed again, so nothing was undone yet.
-    changed_again: bool,
-}
-
-#[derive(Default)]
-struct Ledger {
-    held: Option<Held>,
-    /// A thread runs [`Custody::tend`].
-    tended: bool,
-    /// Quill is quitting: nothing may be written any more.
-    closed: bool,
-}
-
 impl Held {
-    fn look(&mut self, board: &dyn Board, now: Duration) -> Change {
-        let changed = board.count() != self.count;
-        if let Some(copy) = &mut self.copy {
-            // After reading the count, so that a copy already counted cannot
-            // be one the user makes after this check.
-            copy.overruled |= (copy.user_copied)();
-        }
-        if !changed {
+    fn look(&mut self, board: &dyn Board) -> Change {
+        if board.count() == self.count {
             return Change::None;
         }
-        let Some(copy) = self.copy.as_mut().filter(|copy| !copy.overruled) else {
+        // Read after the count, so that the key press behind a copy that has
+        // been counted is always included.
+        let actions = board.user_actions();
+        let Some(copies) = self.copies.as_mut().filter(|c| c.actions == actions) else {
             return Change::Theirs;
         };
         let outline = board.outline();
@@ -125,7 +109,8 @@ impl Held {
                 return Change::Copy(outline.clone());
             }
         }
-        if now - *copy.changed_at.get_or_insert(now) < CONTENT_TIMEOUT {
+        let now = board.now();
+        if now - *copies.changed_at.get_or_insert(now) < CONTENT_TIMEOUT {
             return Change::Filling;
         }
         match outline {
@@ -137,164 +122,136 @@ impl Held {
         }
     }
 
-    /// Put the user's content back over the content with count `over`.
-    fn put_back(&mut self, board: &dyn Board, now: Duration, over: isize) -> Result<()> {
-        if board.count() != over {
-            return Ok(()); // the next look decides about the newer content
-        }
-        match board.replace(&self.items) {
+    /// Put the user's content back over the content with count `over`. `false`
+    /// if that has changed: the next look decides about the newer content.
+    fn put_back(&mut self, board: &dyn Board, over: isize) -> bool {
+        match board.replace(&self.items, over) {
             Replaced::Written(count) => {
                 self.count = count;
-                self.replaced = false;
+                self.due = None;
                 self.failures = 0;
-                if let Some(copy) = &mut self.copy {
-                    copy.changed_at = None;
+                if let Some(copies) = &mut self.copies {
+                    copies.changed_at = None;
                 }
-                Ok(())
             }
-            Replaced::Lost => {
-                // Whoever wrote just now decides; `count` no longer matches.
-                self.count = over;
-                self.replaced = true;
-                self.copy = None;
-                Ok(())
-            }
+            Replaced::Changed => return false,
             Replaced::Refused { count, error } => {
+                tracing::warn!("could not put the clipboard back yet: {error:#}");
                 self.count = count;
-                self.replaced = true;
-                self.restore_at = now + RETRY_DELAY * (1 << self.failures.min(6));
+                self.due = Some(board.now() + RETRY_DELAY * (1 << self.failures.min(6)));
                 self.failures += 1;
-                Err(error).context("could not put your clipboard back yet")
             }
         }
+        true
     }
 }
 
-impl Ledger {
-    /// Nothing of the user's is missing and no late copy is expected.
-    fn drop_if_done(&mut self, now: Duration) {
-        if let Some(held) = &mut self.held {
-            held.copy.take_if(|copy| copy.until <= now);
-            if held.copy.is_none() && !held.replaced {
-                self.held = None;
-            }
-        }
-    }
+/// What the holder of the turn has to do next.
+enum Next {
+    /// Nothing is held: what is on the clipboard is the user's.
+    Save,
+    /// The content is held, and nothing unknown is on the clipboard.
+    Ready,
+    /// Look again in a moment.
+    Wait,
+    /// Read the text of this copy, then undo it.
+    Undo(Outline),
+}
 
-    /// First half of [`Custody::settle`]: do all that needs no reading.
-    fn review(&mut self, board: &dyn Board, now: Duration) -> Result<Option<Outline>> {
-        let Some(held) = self.held.as_mut().filter(|_| !self.closed) else {
-            return Ok(None);
+#[derive(Default)]
+struct Ledger {
+    held: Option<Held>,
+    /// A thread runs [`Custody::tend`].
+    tended: bool,
+    /// Quill is quitting: nothing may be written any more.
+    closed: bool,
+}
+
+impl Ledger {
+    /// Do everything that is due and needs no reading.
+    fn review(&mut self, board: &dyn Board) -> Next {
+        let Some(held) = &mut self.held else {
+            return Next::Save;
         };
-        let outcome = match held.look(board, now) {
+        match held.look(board) {
             Change::Theirs => {
                 tracing::debug!("newer clipboard content stays");
                 self.held = None;
-                return Ok(None);
+                return Next::Save;
             }
-            Change::Copy(outline) => return Ok(Some(outline)),
-            Change::Filling => return Ok(None),
-            Change::None if held.replaced && now >= held.restore_at => {
-                held.put_back(board, now, held.count)
-            }
-            Change::None => Ok(()),
-        };
-        self.drop_if_done(now);
-        outcome.map(|()| None)
+            Change::Copy(outline) => return Next::Undo(outline),
+            Change::Filling => return Next::Wait,
+            Change::None => {}
+        }
+        if held.due.is_some_and(|due| due <= board.now()) {
+            held.put_back(board, held.count);
+            return Next::Wait;
+        }
+        held.copies.take_if(|copies| copies.until <= board.now());
+        if held.copies.is_none() && held.due.is_none() {
+            self.held = None;
+            return Next::Save;
+        }
+        Next::Ready
     }
 
-    /// Second half: undo the copy with count `over` and this `text`, unless
-    /// it turns out to be somebody else's. `true` if it changed again.
-    fn undo_copy(
-        &mut self,
-        board: &dyn Board,
-        now: Duration,
-        over: isize,
-        text: Option<String>,
-    ) -> Result<bool> {
-        let Some(held) = self.held.as_mut().filter(|_| !self.closed) else {
-            return Ok(false);
-        };
-        if let Change::Theirs = held.look(board, now) {
-            self.held = None;
-            return Ok(false);
-        }
-        let Some(copy) = &mut held.copy else {
-            return Ok(false);
+    /// Undo the copy with count `over` and this `text`, unless it turns out to
+    /// be somebody else's. `false` if the content has changed again.
+    fn undo(&mut self, board: &dyn Board, over: isize, text: Option<String>) -> bool {
+        let Some(held) = &mut self.held else {
+            return true;
         };
         if board.count() != over {
-            copy.text = copy.text.take().or(text);
-            return Ok(true);
+            return false;
         }
-        match (&copy.text, text) {
-            // The app wrote its copy a second time.
-            (Some(known), Some(text)) if *known == text => {}
-            (Some(_), _) => {
-                tracing::debug!("the clipboard changed again after the copy");
-                self.held = None;
-                return Ok(false);
-            }
-            (None, Some(text)) => copy.text = Some(text),
-            // Without a text, a second write could not be recognised.
-            (None, None) => held.copy = None,
-        }
-        let outcome = held.put_back(board, now, over);
-        self.drop_if_done(now);
-        outcome.map(|()| false)
-    }
-
-    /// Replace the clipboard content with `text`. `false` if the content
-    /// changed since it was saved.
-    fn lend(&mut self, board: &dyn Board, now: Duration, text: &Items) -> Result<bool> {
-        if self.closed {
-            bail!("Quill is quitting");
-        }
-        let Some(held) = self.held.as_mut().filter(|h| h.count == board.count()) else {
-            return Ok(false);
+        let actions = board.user_actions();
+        let known = |copies: &ExpectedCopies| copies.texts.iter().any(|t| Some(t) == text.as_ref());
+        let ours = |copies: &ExpectedCopies| {
+            copies.actions == actions && (copies.missing > 0 || known(copies))
         };
-        match board.replace(text) {
-            Replaced::Written(count) => {
-                held.count = count;
-                held.replaced = true;
-                held.restore_at = now + PASTE_RESTORE_DELAY;
-                Ok(true)
-            }
-            Replaced::Lost => {
-                self.held = None;
-                Ok(false)
-            }
-            Replaced::Refused { count, error } => {
-                if count != held.count {
-                    held.count = count;
-                    held.replaced = true;
-                }
-                if let Err(e) = held.put_back(board, now, count) {
-                    tracing::warn!("{e:#}");
-                }
-                Err(error)
-            }
+        if !held.copies.as_ref().is_some_and(ours) {
+            tracing::debug!("newer clipboard content stays");
+            self.held = None;
+            return true;
         }
+        if !held.put_back(board, over) {
+            return false;
+        }
+        if let Some(copies) = held.copies.as_mut().filter(|copies| !known(copies)) {
+            copies.missing -= 1;
+            copies.texts.extend(text);
+        }
+        true
     }
 
     /// Put the content back at once and refuse everything from now on.
-    fn close(&mut self, board: &dyn Board, now: Duration) -> Result<()> {
+    fn close(&mut self, board: &dyn Board) -> Result<()> {
         self.closed = true;
-        let Some(mut held) = self.held.take() else {
-            return Ok(());
-        };
-        let over = match held.look(board, now) {
-            Change::None if held.replaced => held.count,
-            // Nothing may be read here. A second write of a known text can't
-            // be told from newer content, so that stays.
-            Change::Copy(outline) if held.copy.as_ref().is_some_and(|c| c.text.is_none()) => {
-                outline.count
-            }
-            Change::Filling => board.count(),
-            _ => return Ok(()),
-        };
-        held.put_back(board, now, over)
-            .or_else(|_| held.put_back(board, now, held.count))
-            .or_else(|_| held.put_back(board, now, held.count))
+        for _ in 0..3 {
+            let Some(held) = &mut self.held else {
+                return Ok(());
+            };
+            let over = match held.look(board) {
+                Change::None if held.due.is_some() => held.count,
+                Change::Filling => board.count(),
+                // Nothing may be read here, so a second write of a known text
+                // can't be told from newer content, and stays.
+                Change::Copy(outline) if held.copies.as_ref().is_some_and(|c| c.missing > 0) => {
+                    outline.count
+                }
+                _ => {
+                    self.held = None;
+                    return Ok(());
+                }
+            };
+            held.put_back(board, over);
+        }
+        ensure!(
+            self.held.as_ref().is_none_or(|held| held.due.is_none()),
+            "the system refused to write to the clipboard"
+        );
+        self.held = None;
+        Ok(())
     }
 }
 
@@ -309,29 +266,32 @@ pub struct Custody {
 }
 
 impl Custody {
+    /// Work on the ledger and the clipboard at once, unless Quill is quitting.
     fn step<R: Send + 'static>(
         &self,
         platform: &impl Platform,
-        work: impl FnOnce(&mut Ledger, &dyn Board) -> R + Send + 'static,
+        work: impl FnOnce(&mut Ledger, &dyn Board) -> Result<R> + Send + 'static,
     ) -> Result<R> {
         let ledger = Arc::clone(&self.ledger);
-        platform.on_main(move |board| work(&mut ledger.lock().unwrap(), board))
+        platform.on_main(move |board| {
+            let mut ledger = ledger.lock().unwrap();
+            ensure!(!ledger.closed, "Quill is quitting");
+            work(&mut ledger, board)
+        })?
     }
 
-    /// Deal with everything that is due: a late copy, a restore, a retry.
-    fn settle(&self, platform: &impl Platform) -> Result<()> {
-        let now = platform.now();
-        let Some(outline) = self.step(platform, move |l, board| l.review(board, now))?? else {
-            return Ok(());
-        };
-        self.undo(platform, &outline);
-        Ok(())
+    fn review(&self, platform: &impl Platform) -> Result<Next> {
+        self.step(platform, |l, board| Ok(l.review(board)))
     }
 
-    /// Read the text of the copy in `outline`, then undo the copy. What fails
-    /// is logged, and tried again by [`Custody::settle`].
-    fn undo(&self, platform: &impl Platform, outline: &Outline) -> Undone {
-        let started = platform.now();
+    /// Read the text of the copy in `outline`, then undo the copy. `None` if
+    /// the content has changed again, so that it has to be reviewed again.
+    fn undo(
+        &self,
+        platform: &impl Platform,
+        outline: &Outline,
+    ) -> Result<Option<Result<Option<String>>>> {
+        let (started, count) = (platform.now(), outline.count);
         let text = loop {
             if !outline.has_text() {
                 break Ok(None);
@@ -346,190 +306,158 @@ impl Custody {
             }
         };
         let known = text.as_ref().ok().cloned().flatten();
-        let (now, count) = (platform.now(), outline.count);
-        let changed_again = self
-            .step(platform, move |l, board| {
-                l.undo_copy(board, now, count, known)
-            })
-            .and_then(|outcome| outcome)
-            .unwrap_or_else(|e| {
-                tracing::warn!("{e:#}");
-                false
-            });
-        Undone {
-            text,
-            changed_again,
-        }
-    }
-
-    /// Settle until it is clear whose content is on the clipboard.
-    fn settle_fully(&self, platform: &impl Platform) -> Result<()> {
-        let started = platform.now();
-        loop {
-            if let Err(e) = self.settle(platform) {
-                tracing::warn!("{e:#}");
-            }
-            let clear = self.step(platform, |l, board| {
-                l.held.as_ref().is_none_or(|h| h.count == board.count())
-            })?;
-            if clear {
-                return Ok(());
-            }
-            if platform.now() - started > 2 * CONTENT_TIMEOUT {
-                bail!("another app is using it");
-            }
-            platform.sleep(POLL_INTERVAL);
-        }
+        let undone = self.step(platform, move |l, board| Ok(l.undo(board, count, known)))?;
+        Ok(undone.then_some(text))
     }
 
     /// Make sure the content on the clipboard is saved, or fail without
     /// having touched it.
     fn hold(&self, platform: &impl Platform) -> Result<()> {
-        self.settle_fully(platform)?;
-        for _ in 0..SAVE_ATTEMPTS {
-            let outline = self.step(platform, |l, board| {
-                if l.closed {
-                    bail!("Quill is quitting");
+        let started = platform.now();
+        while platform.now() - started < BUSY_TIMEOUT {
+            match self.review(platform)? {
+                Next::Ready => return Ok(()),
+                Next::Wait => platform.sleep(POLL_INTERVAL),
+                Next::Undo(outline) => {
+                    self.undo(platform, &outline)?;
                 }
-                // Content saved for an earlier operation is still the user's.
-                if l.held.as_ref().is_some_and(|h| h.count == board.count()) {
-                    return Ok(None);
+                Next::Save => {
+                    let outline = self.step(platform, |_, board| board.outline())?;
+                    let count = outline.count;
+                    let items = match platform.read_all(&outline) {
+                        Ok(items) => items,
+                        // Replaced while it was being read.
+                        Err(_) if platform.on_main(move |b| b.count() != count)? => continue,
+                        Err(e) => return Err(e),
+                    };
+                    let saved = self.step(platform, move |l, board| {
+                        board.rehearse(&items)?;
+                        let unchanged = board.count() == count;
+                        l.held = unchanged.then_some(Held {
+                            items,
+                            count,
+                            due: None,
+                            failures: 0,
+                            copies: None,
+                        });
+                        Ok(unchanged)
+                    })?;
+                    if saved {
+                        return Ok(());
+                    }
                 }
-                board.outline().map(Some)
-            })??;
-            let Some(outline) = outline else {
-                return Ok(());
-            };
-            let count = outline.count;
-            let items = match platform.read_all(&outline) {
-                Ok(items) => Arc::new(items),
-                // Replaced while it was being read.
-                Err(_) if platform.on_main(move |board| board.count() != count)? => continue,
-                Err(e) => return Err(e),
-            };
-            let saved: Result<bool> = self.step(platform, move |l, board| {
-                if board.count() != count {
-                    return Ok(false);
-                }
-                board.rehearse(&items)?;
-                l.held = Some(Held {
-                    items,
-                    count,
-                    replaced: false,
-                    restore_at: Duration::ZERO,
-                    failures: 0,
-                    copy: None,
-                });
-                Ok(true)
-            })?;
-            if saved? {
-                return Ok(());
             }
         }
-        bail!("it keeps changing")
+        bail!("another app keeps using it")
+    }
+
+    /// Hold the content and run `work` in one step with a check that nothing
+    /// has changed since.
+    fn borrow<R: Send + 'static>(
+        &self,
+        platform: &impl Platform,
+        work: impl Fn(&mut Held, &dyn Board) -> Result<Option<R>> + Send + Sync + 'static,
+    ) -> Result<R> {
+        if let Some(held) = &mut self.ledger.lock().unwrap().held {
+            held.failures = 0;
+        }
+        let work = Arc::new(work);
+        let started = platform.now();
+        while platform.now() - started < BUSY_TIMEOUT {
+            self.hold(platform)
+                .context("your clipboard cannot be saved, so Quill did not use it")?;
+            let work = Arc::clone(&work);
+            let done = self.step(platform, move |l, board| match &mut l.held {
+                Some(held) if held.count == board.count() => work(held, board),
+                _ => Ok(None),
+            })?;
+            if let Some(done) = done {
+                return Ok(done);
+            }
+            platform.sleep(POLL_INTERVAL);
+        }
+        bail!("another app keeps using the clipboard")
     }
 
     /// The text that `copy` puts on the clipboard, or `None` when it copies
-    /// none. Call [`Custody::tend`] afterwards, also after an error.
+    /// nothing. `copy` runs on the main thread. Call [`Custody::tend`]
+    /// afterwards, also after an error.
     pub fn capture(
         &self,
         platform: &impl Platform,
-        copy: impl FnOnce() -> Result<UserCopied>,
+        copy: impl Fn() -> Result<()> + Send + Sync + 'static,
     ) -> Result<Option<String>> {
         let _turn = self.turn.lock().unwrap();
-        self.hold(platform)
-            .context("your clipboard cannot be saved, so the selection was not copied")?;
-        let user_copied = copy()?;
-        let copied_at = platform.now();
-        if let Some(held) = &mut self.ledger.lock().unwrap().held {
-            held.copy = Some(ExpectedCopy {
-                until: copied_at + LATE_COPY_WINDOW,
-                text: None,
-                user_copied,
-                overruled: false,
+        // From here on, so that a Cmd+C of the user just before ours counts.
+        let actions = platform.on_main(|board| board.user_actions())?;
+        self.borrow(platform, move |held, board| {
+            ensure!(
+                board.user_actions() == actions,
+                "a key or mouse button was pressed meanwhile; try again"
+            );
+            copy()?;
+            let earlier = held.copies.take();
+            held.copies = Some(ExpectedCopies {
+                until: board.now() + LATE_COPY_WINDOW,
+                actions,
+                missing: earlier.as_ref().map_or(0, |copies| copies.missing) + 1,
+                texts: earlier.map_or_else(Vec::new, |copies| copies.texts),
                 changed_at: None,
             });
-        }
+            Ok(Some(()))
+        })?;
+        let copied_at = platform.now();
 
-        let mut captured = None;
         loop {
-            let now = platform.now();
-            let waited = now - copied_at;
-            let change = self.step(platform, move |l, board| {
-                let change = match &mut l.held {
-                    Some(held) => held.look(board, now),
-                    None => Change::Theirs,
-                };
-                if let Change::Theirs = change {
-                    l.held = None;
-                }
-                change
-            })?;
-            match change {
-                Change::None if waited >= COPY_TIMEOUT => return Ok(None),
-                _ if waited >= 4 * COPY_TIMEOUT => return Ok(captured),
-                Change::None | Change::Filling => platform.sleep(POLL_INTERVAL),
-                Change::Theirs => return Ok(captured),
-                Change::Copy(outline) => {
-                    let undone = self.undo(platform, &outline);
-                    // A file copied in Finder also carries its name as text.
-                    let text = undone
-                        .text
-                        .map(|text| text.filter(|text| !text.is_empty() && !outline.has_files()));
-                    if undone.changed_again {
-                        captured = captured.or(text.ok().flatten());
+            let waited = platform.now() - copied_at;
+            match self.review(platform)? {
+                Next::Undo(outline) => {
+                    let Some(text) = self.undo(platform, &outline)? else {
                         continue;
+                    };
+                    if outline.has_files() || !(outline.has_text() || outline.is_empty()) {
+                        bail!("files or an image are selected, and Quill works with text");
                     }
-                    return captured.map_or(text, |text| Ok(Some(text)));
+                    return text.map(|text| text.filter(|text| !text.is_empty()));
                 }
+                Next::Save => bail!("something else was copied at the same time; try again"),
+                Next::Ready if waited >= COPY_TIMEOUT => return Ok(None),
+                _ if waited >= BUSY_TIMEOUT => bail!("another app keeps using the clipboard"),
+                Next::Ready | Next::Wait => platform.sleep(POLL_INTERVAL),
             }
         }
     }
 
-    /// Put `text` on the clipboard and run `paste`. Call [`Custody::tend`]
-    /// afterwards, also after an error.
+    /// Put `text` on the clipboard and run `paste` on the main thread. Call
+    /// [`Custody::tend`] afterwards, also after an error.
     pub fn paste(
         &self,
         platform: &impl Platform,
         text: &str,
-        paste: impl FnOnce() -> Result<()>,
+        paste: impl Fn() -> Result<()> + Send + Sync + 'static,
     ) -> Result<()> {
         let _turn = self.turn.lock().unwrap();
-        let text = Arc::new(temporary_text(text));
-        let rehearsed = Arc::clone(&text);
-        platform.on_main(move |board| board.rehearse(&rehearsed))??;
-
-        let mut lent = false;
-        for _ in 0..SAVE_ATTEMPTS {
-            self.hold(platform).context(
-                "nothing was pasted, because your clipboard cannot be saved; \
-                 use Copy and paste the text yourself",
-            )?;
-            let (now, text) = (platform.now(), Arc::clone(&text));
-            lent = self.step(platform, move |l, board| l.lend(board, now, &text))??;
-            if lent {
-                break;
+        let text = temporary_text(text);
+        self.borrow(platform, move |held, board| {
+            board.rehearse(&text)?;
+            match board.replace(&text, held.count) {
+                Replaced::Written(count) => {
+                    held.count = count;
+                    held.due = Some(board.now() + PASTE_RESTORE_DELAY);
+                    if let Err(e) = paste() {
+                        // Nobody is going to read the text.
+                        held.put_back(board, count);
+                        return Err(e);
+                    }
+                    Ok(Some(()))
+                }
+                Replaced::Changed => Ok(None),
+                Replaced::Refused { count, error } => {
+                    held.put_back(board, count);
+                    Err(error)
+                }
             }
-        }
-        if !lent {
-            bail!("nothing was pasted, because another app keeps using the clipboard");
-        }
-
-        let pasted = paste();
-        // Without a paste nobody has to read the text: put back at once.
-        let delay = match &pasted {
-            Ok(()) => PASTE_RESTORE_DELAY,
-            Err(_) => Duration::ZERO,
-        };
-        if let Some(held) = &mut self.ledger.lock().unwrap().held {
-            held.restore_at = platform.now() + delay;
-        }
-        if pasted.is_err() {
-            if let Err(e) = self.settle(platform) {
-                tracing::warn!("{e:#}");
-            }
-        }
-        pasted
+        })
     }
 
     /// `true` if the caller has to start a thread for [`Custody::tend`].
@@ -541,43 +469,34 @@ impl Custody {
     /// Stay until nothing is held any more: undo late copies, put the content
     /// back when it is time, and retry what failed.
     pub fn tend(&self, platform: &impl Platform) {
-        while let Some(wait) = self.next(platform.now()) {
-            // Short, because a capture may begin while this thread sleeps.
-            platform.sleep(wait.min(LATE_POLL_INTERVAL));
-            if wait > LATE_POLL_INTERVAL {
-                continue;
-            }
+        loop {
+            platform.sleep(TEND_INTERVAL);
             let _turn = self.turn.lock().unwrap();
-            if let Err(e) = self.settle(platform) {
+            let outcome = self.review(platform).and_then(|next| match next {
+                Next::Undo(outline) => self.undo(platform, &outline).map(|_| ()),
+                _ => Ok(()),
+            });
+            if let Err(e) = outcome {
                 tracing::warn!("{e:#}");
+            }
+            let mut ledger = self.ledger.lock().unwrap();
+            let failures = ledger.held.as_ref().map(|held| held.failures);
+            if failures.is_some_and(|failures| failures >= MAX_FAILURES) {
+                tracing::error!("giving up on putting the clipboard back until its next use");
+            }
+            if ledger.closed || failures.is_none_or(|failures| failures >= MAX_FAILURES) {
+                ledger.tended = false;
+                return;
             }
         }
     }
 
-    /// When [`Custody::settle`] has to run next, or `None` to stop tending.
-    fn next(&self, now: Duration) -> Option<Duration> {
-        let mut ledger = self.ledger.lock().unwrap();
-        ledger.drop_if_done(now);
-        let wait = match &ledger.held {
-            Some(held) if !ledger.closed && held.failures < MAX_RETRIES => Some(match held.copy {
-                Some(_) => LATE_POLL_INTERVAL,
-                None => held.restore_at.saturating_sub(now).max(POLL_INTERVAL),
-            }),
-            Some(_) if !ledger.closed => {
-                tracing::error!("giving up on putting the clipboard back until its next use");
-                None
-            }
-            _ => None,
-        };
-        ledger.tended = wait.is_some();
-        wait
-    }
-
     /// Put the user's content back now, for good. Does not wait for a running
-    /// capture or paste, which can't write anything afterwards.
+    /// capture or paste, which can't write anything afterwards. May be called
+    /// again, and then retries what failed.
     pub fn close(&self, platform: &impl Platform) -> Result<()> {
-        let now = platform.now();
-        self.step(platform, move |l, board| l.close(board, now))?
+        let ledger = Arc::clone(&self.ledger);
+        platform.on_main(move |board| ledger.lock().unwrap().close(board))?
     }
 }
 

@@ -14,4 +14,5 @@ pub(super) mod keys;
 pub(super) mod main_thread;
 mod pasteboard;
 pub(super) mod screens;
+mod termination;
 pub(super) mod windows;

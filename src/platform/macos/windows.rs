@@ -14,7 +14,7 @@ use slint::winit_030::winit::platform::macos::{ActivationPolicy, EventLoopBuilde
 use slint::winit_030::{EventResult, WinitWindowAccessor};
 use slint::Window;
 
-use super::{main_thread, screens};
+use super::{main_thread, screens, termination};
 use crate::platform::window::Raise;
 
 /// Select Slint's backend with no Dock icon, and without taking the focus
@@ -32,6 +32,7 @@ pub fn init_event_loop() -> Result<()> {
         .context("create the winit backend")?;
     slint::platform::set_platform(Box::new(backend)).context("select the winit backend")?;
     main_thread::mark_event_loop();
+    termination::before_termination(crate::platform::replace::flush_clipboard);
     Ok(())
 }
 

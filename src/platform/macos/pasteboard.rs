@@ -4,7 +4,9 @@
 //! read. If that app hangs, the read blocks for two minutes, nothing can
 //! cancel it, and nothing tells promised data from real data beforehand. So:
 //!
-//! - data is read on a thread of its own, which is left behind at a deadline;
+//! - data is read on a thread of its own, which is left behind at a deadline.
+//!   That also keeps the main thread free while macOS asks the user whether
+//!   Quill may read the clipboard;
 //! - that thread uses the Pasteboard Manager, with a reference of its own.
 //!   `NSPasteboard` crashes when two threads use the same pasteboard;
 //! - everything else runs on the main thread through `NSPasteboard`, and does
@@ -12,33 +14,38 @@
 
 use std::ffi::c_void;
 use std::ptr::{self, NonNull};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc};
-use std::time::Duration;
+use std::sync::{mpsc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, ensure, Result};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
-use objc2::{msg_send, AnyThread};
+use objc2::{msg_send, sel, AnyThread};
 use objc2_app_kit::{
-    NSPasteboard, NSPasteboardContentsOptions, NSPasteboardItem, NSPasteboardWriting,
+    NSPasteboard, NSPasteboardAccessBehavior, NSPasteboardContentsOptions, NSPasteboardItem,
+    NSPasteboardWriting,
 };
 use objc2_core_foundation::{CFData, CFRetained, CFString, CFType};
-use objc2_foundation::{NSArray, NSData, NSString};
+use objc2_foundation::{NSArray, NSData, NSObjectProtocol, NSString};
+
+use super::keys;
+use crate::core::clipboard::mute_default;
 
 /// Longest wait of a worker for the data of all types together.
 pub const READ_TIMEOUT: Duration = Duration::from_millis(300);
 /// More than this is not saved: writing it back would hold up the main thread.
 const MAX_BYTES: usize = 256 << 20;
-/// Reader threads that may be stuck at the same time.
-const MAX_READERS: usize = 4;
+/// An app may declare a type and add its data a moment later.
+const DECLARED_DATA_TIMEOUT: Duration = Duration::from_millis(100);
+/// Stuck reader threads, each for different content and holding no data. The
+/// system ends them after two minutes.
+const MAX_STUCK_READERS: usize = 32;
 
 const UTF8: &str = "public.utf8-plain-text";
-/// Native byte order, and big-endian unless marked otherwise.
-const UTF16: [&str; 2] = [
-    "public.utf16-plain-text",
-    "public.utf16-external-plain-text",
-];
+const UTF16_NATIVE: &str = "public.utf16-plain-text";
+/// Big-endian unless marked otherwise.
+const UTF16_EXTERNAL: &str = "public.utf16-external-plain-text";
+const TEXTS: [&str; 3] = [UTF8, UTF16_NATIVE, UTF16_EXTERNAL];
 const FILE_URL: &str = "public.file-url";
 
 /// Conventions of nspasteboard.org: clipboard managers skip such content.
@@ -57,6 +64,8 @@ pub struct Outline {
     pub count: isize,
     /// The types of every item.
     pub items: Vec<Vec<String>>,
+    /// macOS asks the user before it lets Quill read the data.
+    pub asks: bool,
 }
 
 impl Outline {
@@ -67,13 +76,12 @@ impl Outline {
             .any(|kind| wanted.contains(&kind.as_str()))
     }
 
-    /// Apps clear the pasteboard first and add the content a moment later.
     pub fn is_empty(&self) -> bool {
         self.items.iter().all(Vec::is_empty)
     }
 
     pub fn has_text(&self) -> bool {
-        self.has(&[UTF8, UTF16[0], UTF16[1]])
+        self.has(&TEXTS)
     }
 
     pub fn has_files(&self) -> bool {
@@ -91,32 +99,54 @@ impl Outline {
 pub enum Replaced {
     /// The new content is there, with this change count.
     Written(isize),
-    /// Another app wrote in the middle; its content is there now.
-    Lost,
+    /// Somebody else wrote; their content is there and stays.
+    Changed,
     /// The system refused. With a new count, the pasteboard is empty now.
     Refused { count: isize, error: anyhow::Error },
 }
 
-/// The part of a pasteboard that never waits for another app.
+/// The part of the system that never waits for another app.
 pub trait Board {
+    fn now(&self) -> Duration;
     /// Goes up whenever any app replaces the content.
     fn count(&self) -> isize;
+    /// Goes up whenever the user presses a key or a mouse button.
+    fn user_actions(&self) -> u32;
+    /// Fails if macOS denies Quill the data.
     fn outline(&self) -> Result<Outline>;
     /// Check that `items` can be written, without touching this pasteboard.
     fn rehearse(&self, items: &Items) -> Result<()>;
-    fn replace(&self, items: &Items) -> Replaced;
+    /// Replace the content if its change count is still `over`.
+    fn replace(&self, items: &Items, over: isize) -> Replaced;
+}
+
+/// Time since the first call.
+pub fn now() -> Duration {
+    static STARTED: LazyLock<Instant> = LazyLock::new(Instant::now);
+    STARTED.elapsed()
 }
 
 /// Use on one thread only: the main thread for the general pasteboard.
 pub struct Pasteboard(pub Retained<NSPasteboard>);
 
 impl Board for Pasteboard {
+    fn now(&self) -> Duration {
+        now()
+    }
+
     fn count(&self) -> isize {
         self.0.changeCount()
     }
 
+    fn user_actions(&self) -> u32 {
+        keys::user_actions()
+    }
+
     fn outline(&self) -> Result<Outline> {
         let count = self.0.changeCount();
+        // Since macOS 15.4.
+        let asks = self.0.respondsToSelector(sel!(accessBehavior))
+            && asks_before_reading(self.0.accessBehavior())?;
         let items = self
             .0
             .pasteboardItems()
@@ -126,7 +156,7 @@ impl Board for Pasteboard {
             .map(|item| item.types().iter().map(|kind| kind.to_string()).collect())
             .collect();
         let types = self.0.types().map_or(0, |types| types.count());
-        let outline = Outline { count, items };
+        let outline = Outline { count, items, asks };
         ensure!(
             types == 0 || !outline.is_empty(),
             "the system does not say what is on the clipboard"
@@ -136,40 +166,39 @@ impl Board for Pasteboard {
 
     fn rehearse(&self, items: &Items) -> Result<()> {
         let board = Self(NSPasteboard::pasteboardWithUniqueName());
-        let outcome = board.replace(items);
+        let outcome = board.replace(items, board.count());
         // SAFETY: `releaseGlobally` takes and returns nothing. It frees the
         // content in the pasteboard server; the object itself stays valid.
         let () = unsafe { msg_send![&*board.0, releaseGlobally] };
         match outcome {
             Replaced::Written(_) => Ok(()),
             Replaced::Refused { error, .. } => Err(error),
-            Replaced::Lost => bail!("the clipboard is in use"),
+            Replaced::Changed => bail!("the clipboard is in use"),
         }
     }
 
-    fn replace(&self, items: &Items) -> Replaced {
-        let before = self.0.changeCount();
-        // Built completely before the old content is cleared.
-        let items = match items.iter().map(|types| build_item(types)).collect() {
-            Ok(items) => items,
-            Err(error) => {
-                return Replaced::Refused {
-                    count: before,
-                    error,
-                }
-            }
+    fn replace(&self, items: &Items, over: isize) -> Replaced {
+        let built: Result<Vec<_>> = items.iter().map(|types| build_item(types)).collect();
+        let items = match built {
+            Ok(items) => NSArray::from_retained_slice(&items),
+            Err(error) => return Replaced::Refused { count: over, error },
         };
-        let items: Vec<Retained<ProtocolObject<dyn NSPasteboardWriting>>> = items;
+        // Keep Quill's clipboard monitor from reporting this write.
+        mute_default();
+        // The system has no "replace if unchanged", so nothing may come
+        // between this check and the clearing below.
+        if self.0.changeCount() != over {
+            return Replaced::Changed;
+        }
         // Nothing Quill writes may travel to the user's other devices. This
         // clears the content and returns the change count of our own write.
         let count = self
             .0
             .prepareForNewContentsWithOptions(NSPasteboardContentsOptions::CurrentHostOnly);
-        if count != before + 1 {
-            // The system has no "replace if unchanged".
+        if count != over + 1 {
             tracing::warn!("another app wrote to the clipboard at the same instant");
         }
-        if items.is_empty() || self.0.writeObjects(&NSArray::from_retained_slice(&items)) {
+        if items.is_empty() || self.0.writeObjects(&items) {
             Replaced::Written(count)
         } else if self.0.changeCount() == count {
             Replaced::Refused {
@@ -177,9 +206,27 @@ impl Board for Pasteboard {
                 error: anyhow!("the system refused to write to the clipboard"),
             }
         } else {
-            Replaced::Lost
+            Replaced::Changed
         }
     }
+}
+
+/// Fails if macOS never lets Quill read data copied by other apps.
+fn asks_before_reading(access: NSPasteboardAccessBehavior) -> Result<bool> {
+    match access {
+        NSPasteboardAccessBehavior::AlwaysDeny => Err(no_access()),
+        NSPasteboardAccessBehavior::AlwaysAllow => Ok(false),
+        // The general pasteboard asks by default.
+        _ => Ok(true),
+    }
+}
+
+fn no_access() -> anyhow::Error {
+    // The place comes first: a toast cuts long messages off.
+    anyhow!(
+        "System Settings > Privacy & Security > Paste from Other Apps: always allow Quill, \
+         so that it can read the clipboard and put it back"
+    )
 }
 
 fn build_item(
@@ -205,123 +252,158 @@ pub fn temporary_text(text: &str) -> Items {
 }
 
 /// Everything `outline` lists on the pasteboard called `name`, or an error if
-/// any of it is missing. Waits at most [`READ_TIMEOUT`].
+/// any of it exists and cannot be read. A type without any data is left out:
+/// no app could have pasted it either.
 pub fn read_all(name: &str, outline: &Outline) -> Result<Items> {
-    let types = outline.items.clone();
-    read(name, move |reader| {
-        let mut bytes = 0;
-        let mut items = Items::new();
-        for (index, types) in types.iter().enumerate() {
-            let mut item = Vec::new();
-            let mut unreadable = Vec::new();
-            for kind in types {
-                match reader.data(index, kind) {
-                    Some(data) => {
-                        bytes += data.len();
-                        ensure!(bytes <= MAX_BYTES, "it is too large");
-                        item.push((kind.clone(), data));
-                    }
-                    None => unreadable.push(kind),
-                }
-            }
-            // AppKit also lists UTF-8 for text that is only there as UTF-16.
-            // It will do so again after the UTF-16 has been written back.
-            let has_utf16 = item.iter().any(|(kind, _)| UTF16.contains(&kind.as_str()));
-            unreadable.retain(|kind| !(has_utf16 && *kind == UTF8));
-            if let Some(kind) = unreadable.first() {
-                bail!("the data of type {kind} cannot be read");
-            }
-            items.push(item);
+    let kinds = |(index, item): (usize, &Vec<String>)| {
+        let wanted = item.iter().map(move |kind| (index, kind.clone()));
+        wanted.collect::<Vec<_>>()
+    };
+    let mut wanted: Vec<Wanted> = outline.items.iter().enumerate().flat_map(kinds).collect();
+    let mut found = read(name, outline, &wanted)?;
+    if found.contains(&None) {
+        ensure!(!outline.asks, no_access());
+        std::thread::sleep(DECLARED_DATA_TIMEOUT);
+        found = read(name, outline, &wanted)?;
+    }
+
+    let mut items: Items = vec![Vec::new(); outline.items.len()];
+    for ((index, kind), data) in wanted.drain(..).zip(found) {
+        match data {
+            Some(data) => items[index].push((kind, data)),
+            None => tracing::debug!("nothing behind the clipboard type {kind}"),
         }
-        Ok(items)
-    })
+    }
+    items.retain(|item| !item.is_empty());
+    Ok(items)
 }
 
-/// The text of all items. Waits at most [`READ_TIMEOUT`].
+/// The text of all items.
 pub fn read_text(name: &str, outline: &Outline) -> Result<String> {
-    let types = outline.items.clone();
-    read(name, move |reader| {
-        let mut texts = Vec::new();
-        for (index, types) in types.iter().enumerate() {
-            let listed = |wanted: &str| types.iter().any(|kind| kind == wanted);
-            let utf8 = || {
-                let data = reader.data(index, UTF8)?;
-                Some(String::from_utf8_lossy(&data).into_owned())
-            };
-            let utf16 = |kind: &str, big_endian| {
-                let data = listed(kind).then(|| reader.data(index, kind))??;
-                Some(decode_utf16(&data, big_endian))
-            };
-            if !listed(UTF8) && !UTF16.iter().any(|kind| listed(kind)) {
-                continue;
-            }
-            texts.push(
-                utf8()
-                    .or_else(|| utf16(UTF16[0], cfg!(target_endian = "big")))
-                    .or_else(|| utf16(UTF16[1], true))
-                    .ok_or_else(|| anyhow!("the copied text cannot be read"))?,
-            );
+    let mut texts = Vec::new();
+    for (index, types) in outline.items.iter().enumerate() {
+        let listed = |text: &&str| types.iter().any(|kind| kind == text);
+        let wanted: Vec<Wanted> = TEXTS
+            .iter()
+            .filter(|text| listed(text))
+            .map(|text| (index, (*text).to_owned()))
+            .collect();
+        if wanted.is_empty() {
+            continue;
         }
-        Ok(texts.join("\n"))
-    })
+        // AppKit also lists UTF-8 for text that is only there as UTF-16.
+        let found = wanted.iter().zip(read(name, outline, &wanted)?);
+        let text = found
+            .filter_map(|((_, kind), data)| Some(decode(kind, &data?)))
+            .next();
+        texts.push(text.ok_or_else(|| {
+            if outline.asks {
+                no_access()
+            } else {
+                anyhow!("the copied text cannot be read")
+            }
+        })?);
+    }
+    Ok(texts.join("\n"))
 }
 
-/// A byte order mark wins over `big_endian`.
-fn decode_utf16(data: &[u8], big_endian: bool) -> String {
+fn decode(kind: &str, data: &[u8]) -> String {
+    if kind == UTF8 {
+        return String::from_utf8_lossy(data).into_owned();
+    }
+    // A byte order mark wins.
     let (data, big_endian) = match data {
         [0xFE, 0xFF, rest @ ..] => (rest, true),
         [0xFF, 0xFE, rest @ ..] => (rest, false),
-        _ => (data, big_endian),
+        _ => (data, kind == UTF16_EXTERNAL || cfg!(target_endian = "big")),
     };
-    let units: Vec<u16> = data
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|pair| {
-            if big_endian {
-                u16::from_be_bytes(*pair)
-            } else {
-                u16::from_le_bytes(*pair)
-            }
-        })
-        .collect();
+    let unit = |pair: &[u8; 2]| {
+        if big_endian {
+            u16::from_be_bytes(*pair)
+        } else {
+            u16::from_le_bytes(*pair)
+        }
+    };
+    let units: Vec<u16> = data.as_chunks::<2>().0.iter().map(unit).collect();
     String::from_utf16_lossy(&units)
 }
 
-/// Run `work` on a new thread and wait for it until the deadline. A thread
-/// that is still stuck then ends when the other app answers, quits, or the
-/// system gives up.
-fn read<R: Send + 'static>(
-    name: &str,
-    work: impl FnOnce(&Reader) -> Result<R> + Send + 'static,
-) -> Result<R> {
-    static RUNNING: AtomicUsize = AtomicUsize::new(0);
-    struct Running;
-    impl Drop for Running {
-        fn drop(&mut self) {
-            RUNNING.fetch_sub(1, Ordering::AcqRel);
+/// Index of an item, and one of its types.
+type Wanted = (usize, String);
+
+/// Pasteboard name and change count of the content a thread is reading.
+static READING: Mutex<Vec<(String, isize)>> = Mutex::new(Vec::new());
+
+/// The data for each of `wanted`, `None` where there is none. Waits at most
+/// [`READ_TIMEOUT`].
+///
+/// A thread that is stuck then blocks further reads of the same content only:
+/// they would get stuck as well. It ends when the other app answers or quits.
+fn read(name: &str, outline: &Outline, wanted: &[Wanted]) -> Result<Vec<Option<Vec<u8>>>> {
+    let stuck = || {
+        if outline.asks {
+            no_access()
+        } else {
+            anyhow!("the app it was copied from is not answering")
         }
+    };
+    let content = (name.to_owned(), outline.count);
+    {
+        let mut reading = READING.lock().unwrap();
+        ensure!(!reading.contains(&content), stuck());
+        ensure!(
+            reading.len() < MAX_STUCK_READERS,
+            "too many apps are not answering"
+        );
+        reading.push(content.clone());
     }
 
-    let others = RUNNING.fetch_add(1, Ordering::AcqRel);
-    let running = Running;
-    ensure!(
-        others < MAX_READERS,
-        "another app has not delivered its copied data yet"
-    );
-    let name = name.to_owned();
+    /// Removes its entry also when the thread could not be started.
+    struct Reading((String, isize));
+    impl Drop for Reading {
+        fn drop(&mut self) {
+            READING.lock().unwrap().retain(|content| *content != self.0);
+        }
+    }
+    let entry = Reading(content);
+    let requests = wanted.to_vec();
+    // The data is collected here, so a thread that is left behind keeps none.
     let (tx, rx) = mpsc::channel();
     std::thread::Builder::new()
         .name("quill-clipboard-read".into())
         .spawn(move || {
-            let _running = running;
-            let _ = tx.send(Reader::open(&name).and_then(|reader| work(&reader)));
+            let reader = Reader::open(&entry.0 .0);
+            for (item, kind) in requests {
+                let data = match &reader {
+                    Ok(reader) => reader.data(item, &kind),
+                    Err(e) => Err(anyhow!("{e:#}")),
+                };
+                if tx.send(data).is_err() {
+                    return;
+                }
+            }
+            // Before `tx`, so that the next read finds the entry gone.
+            drop(entry);
         })?;
-    rx.recv_timeout(READ_TIMEOUT)
-        .map_err(|_| anyhow!("the app it was copied from is not answering"))?
+
+    let deadline = Instant::now() + READ_TIMEOUT;
+    let mut bytes = 0;
+    let mut found = Vec::with_capacity(wanted.len());
+    for _ in wanted {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let data = rx.recv_timeout(left).map_err(|_| stuck())??;
+        bytes += data.as_ref().map_or(0, Vec::len);
+        ensure!(bytes <= MAX_BYTES, "it is too large");
+        found.push(data);
+    }
+    // Wait for the end of the thread, which is not stuck any more.
+    let _ = rx.recv_timeout(READ_TIMEOUT);
+    Ok(found)
 }
 
 type OSStatus = i32;
+/// `badPasteboardFlavorErr`: the answer for declared types without data.
+const NO_SUCH_DATA: OSStatus = -25133;
 
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
@@ -361,23 +443,26 @@ impl Reader {
         Ok(Self(pasteboard))
     }
 
-    /// `None` if the data can't be had. Empty data is `Some`.
-    fn data(&self, item: usize, kind: &str) -> Option<Vec<u8>> {
+    /// `None` if there is no such data. Empty data is `Some`.
+    fn data(&self, item: usize, kind: &str) -> Result<Option<Vec<u8>>> {
         let mut id = ptr::null_mut();
         let mut data = ptr::null();
         // SAFETY: `self.0` is a PasteboardRef, the out pointers are valid,
         // and `id` is used only after the call that sets it succeeded. The
         // data follows the create rule.
-        let data = unsafe {
-            if PasteboardGetItemIdentifier(&self.0, item as isize + 1, &mut id) != 0 {
-                return None;
-            }
+        let (status, data) = unsafe {
+            let status = PasteboardGetItemIdentifier(&self.0, item as isize + 1, &mut id);
+            ensure!(status == 0, "the clipboard cannot be read ({status})");
             let status =
                 PasteboardCopyItemFlavorData(&self.0, id, &CFString::from_str(kind), &mut data);
             let data = NonNull::new(data.cast_mut()).map(|new| CFRetained::from_raw(new));
-            data.filter(|_| status == 0)?
+            (status, data)
         };
-        Some(data.to_vec())
+        match (status, data) {
+            (0, Some(data)) => Ok(Some(data.to_vec())),
+            (NO_SUCH_DATA, _) => Ok(None),
+            _ => bail!("the data of type {kind} cannot be read ({status})"),
+        }
     }
 }
 
@@ -387,5 +472,42 @@ pub fn general_name() -> String {
     unsafe { objc2_app_kit::NSPasteboardNameGeneral }.to_string()
 }
 
-/// Shared, because the saved content can be large.
-pub type SharedItems = Arc<Items>;
+#[cfg(test)]
+pub mod testing {
+    use super::*;
+
+    extern "C" {
+        fn PasteboardClear(pasteboard: &CFType) -> OSStatus;
+        fn PasteboardPutItemFlavor(
+            pasteboard: &CFType,
+            item: usize,
+            flavor: &CFString,
+            data: &CFData,
+            flags: u32,
+        ) -> OSStatus;
+    }
+
+    /// Write from another thread than the one that uses the `NSPasteboard`.
+    pub fn write_elsewhere(name: &str, kind: &str, data: &[u8]) {
+        let board = Reader::open(name).unwrap().0;
+        let (kind, data) = (CFString::from_str(kind), CFData::from_bytes(data));
+        // SAFETY: `board` is a PasteboardRef; the others are valid objects.
+        let status = unsafe {
+            PasteboardClear(&board);
+            PasteboardSynchronize(&board);
+            PasteboardPutItemFlavor(&board, 1, &kind, &data, 0)
+        };
+        assert_eq!(status, 0);
+    }
+
+    #[test]
+    fn access_is_denied_asked_for_or_free() {
+        let asks = asks_before_reading;
+        assert!(!asks(NSPasteboardAccessBehavior::AlwaysAllow).unwrap());
+        assert!(asks(NSPasteboardAccessBehavior::Default).unwrap());
+        assert!(asks(NSPasteboardAccessBehavior::Ask).unwrap());
+        let error = asks(NSPasteboardAccessBehavior::AlwaysDeny).unwrap_err();
+        let place = "System Settings > Privacy & Security > Paste from Other Apps";
+        assert!(error.to_string().starts_with(place), "{error}");
+    }
+}
