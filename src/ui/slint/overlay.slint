@@ -8,6 +8,7 @@ import { Theme } from "./theme.slint";
 import { AppBridge } from "./app_bridge.slint";
 import { CardBridge, CardPhase } from "./card_bridge.slint";
 import { ButtonKind, CardButton, FocusRing, Message, ScrollBar } from "./components/card_controls.slint";
+import { ChangesView, Legend, ViewSwitch } from "./components/changes.slint";
 import { ChoiceMenu } from "./components/action_menu.slint";
 import { Plume } from "./components/plume.slint";
 
@@ -54,9 +55,18 @@ export component OverlayWindow inherits Window {
     property <length> footer-height: 50px;
     property <length> notice-height: CardBridge.notice.visible ? notice.preferred-height + 10px : 0px;
     // Everything but the text.
-    property <length> chrome-height: root.header-height + root.notice-height + 15px + root.footer-height;
+    property <length> chrome-height: root.header-height + root.notice-height + root.legend-height + 15px + root.footer-height;
+    // What the marks of a correction mean, below the text.
+    property <length> legend-height: root.has-changes ? 28px : 0px;
     property <length> max-reading: max(24px, CardBridge.max-height - root.chrome-height);
-    property <length> text-height: root.editable ? editor.preferred-height : reader.preferred-height;
+    property <length> text-height: root.editable ? editor.preferred-height
+        : root.marks-shown ? CardBridge.marks-height : reader.preferred-height;
+    // For Rust, which places the words of the changes view.
+    out property <length> text-width: reading.width;
+    in property <string> measured-text;
+    in property <bool> measured-bold;
+    // Larger than drawn, because Slint rounds the width of a text up.
+    out property <length> measured-width: probe.preferred-width / 16;
     property <length> fitting: clamp(root.text-height, min(96px, root.max-reading), root.max-reading);
     // While text arrives the window keeps its size. It doubles when the text
     // no longer fits, so even the longest answer takes three steps.
@@ -82,6 +92,11 @@ export component OverlayWindow inherits Window {
     property <bool> finished: CardBridge.phase == CardPhase.finished;
     property <bool> editable: CardBridge.phase == CardPhase.ready || CardBridge.phase == CardPhase.error;
     property <bool> can-run: CardBridge.describe(AppBridge.selected-text, "") != "";
+    // The result was compared with the original, and there are differences.
+    property <bool> has-changes: root.finished && CardBridge.changes > 0;
+    out property <bool> marks-shown: root.has-changes && CardBridge.marked;
+    out property <int> focused-change: -1;
+    property <int> wanted-change: -1;
     property <bool> show-original;
     property <bool> menu-open;
     // Tab was pressed, and the keyboard has not moved yet.
@@ -104,7 +119,7 @@ export component OverlayWindow inherits Window {
     out property <string> main-label:
           CardBridge.phase == CardPhase.ready ? CardBridge.action-label
         : root.streaming ? "Stop"
-        : root.finished ? (CardBridge.is-advice ? "Copy" : "Replace")
+        : root.finished ? CardBridge.main-label
         : "Try again";
 
     // Follow the text while it arrives, until the user scrolls away from the
@@ -123,8 +138,37 @@ export component OverlayWindow inherits Window {
         root.user-scrolled();
     }
 
+    // Give the keyboard to the next change, or to the one before.
+    function go-to-change(step: int) {
+        if (root.focused-change < 0) {
+            root.wanted-change = step > 0 ? 0 : CardBridge.changes - 1;
+        } else {
+            root.wanted-change = mod(root.focused-change + step, CardBridge.changes);
+        }
+    }
+    function toggle-change(change: int) {
+        CardBridge.toggle-change(change);
+        // The keyboard stays with its change, also when the words move.
+        if (root.focused-change >= 0) {
+            root.wanted-change = root.focused-change;
+        }
+    }
+    function show-marks(shown: bool) {
+        // What has the keyboard is about to go away.
+        if (root.focused-change >= 0 || reader.has-focus) {
+            root.focus-main();
+        }
+        root.focused-change = -1;
+        root.wanted-change = -1;
+        reader.clear-selection();
+        reading.content-y = 0px;
+        CardBridge.show-marks(shown);
+    }
+
     changed streaming => {
         root.show-original = false;
+        root.focused-change = -1;
+        root.wanted-change = -1;
         reader.clear-selection();
         if (root.streaming) {
             root.following = true;
@@ -231,8 +275,19 @@ export component OverlayWindow inherits Window {
                 }
                 return accept;
             }
+            if (root.marks-shown && event.modifiers.alt && !event.modifiers.control
+                && (event.text == Key.DownArrow || event.text == Key.UpArrow)) {
+                root.go-to-change(event.text == Key.DownArrow ? 1 : -1);
+                return accept;
+            }
             if (!event.modifiers.control || event.modifiers.alt || event.modifiers.shift) {
                 return reject;
+            }
+            if (event.text == "d" && root.has-changes) {
+                if (!event.repeat) {
+                    root.show-marks(!CardBridge.marked);
+                }
+                return accept;
             }
             if (event.text == Key.Return) {
                 if (!event.repeat) {
@@ -333,12 +388,20 @@ export component OverlayWindow inherits Window {
                 }
             }
 
+            // How many changes there are, and for a moment what happened.
+            full-count := Text {
+                visible: false;
+                text: CardBridge.change-count;
+                accessible-role: none;
+            }
             Text {
                 x: mode.x + mode.width + 4px;
                 y: 11px;
-                width: max(0px, (original.visible ? original.x : close.x) - self.x - 4px);
+                width: max(0px, (root.has-changes ? switch.x : original.visible ? original.x : close.x) - self.x - 4px);
                 height: 34px;
-                text: CardBridge.status;
+                text: CardBridge.status != "" || !root.finished ? CardBridge.status
+                    : full-count.preferred-width <= self.width ? CardBridge.change-count : CardBridge.short-count;
+                accessible-label: CardBridge.status != "" || !root.finished ? CardBridge.status : CardBridge.change-count;
                 color: Theme.text-secondary;
                 vertical-alignment: center;
                 overflow: elide;
@@ -349,11 +412,19 @@ export component OverlayWindow inherits Window {
                 triggered => { CardBridge.status-shown(); }
             }
 
+            switch := ViewSwitch {
+                visible: root.has-changes;
+                x: close.x - self.width - 2px;
+                y: 13px;
+                chosen(marked) => { root.show-marks(marked); }
+            }
+
+            // The changes view shows the original as well.
             original := CardButton {
-                visible: root.finished;
+                visible: root.finished && !CardBridge.compared;
                 x: close.x - self.width - 2px;
                 y: 11px;
-                enabled: root.finished;
+                enabled: root.finished && !CardBridge.compared;
                 label: root.show-original ? "Show result" : "Show original";
                 clicked => {
                     root.show-original = !root.show-original;
@@ -366,7 +437,7 @@ export component OverlayWindow inherits Window {
             close := CardButton {
                 x: parent.width - self.width - 9px;
                 y: 11px;
-                hint: CardBridge.hints.escape;
+                hint: root.has-changes ? "" : CardBridge.hints.escape;
                 icon: @image-url("icons/close.svg");
                 description: "Close Quill";
                 clicked => { CardBridge.close(); }
@@ -418,8 +489,8 @@ export component OverlayWindow inherits Window {
 
                 reader := TextInput {
                     changed has-focus => { if (!self.has-focus) { root.reader-ring = false; } }
-                    visible: !root.editable;
-                    enabled: !root.editable;
+                    visible: !root.editable && !root.marks-shown;
+                    enabled: !root.editable && !root.marks-shown;
                     height: reading.content-height;
                     text: root.streaming ? AppBridge.stream-buffer
                         : root.show-original ? AppBridge.selected-text
@@ -436,6 +507,35 @@ export component OverlayWindow inherits Window {
                     accessible-label: root.show-original ? "Original" : "Result";
                     accessible-read-only: true;
                 }
+
+                if root.marks-shown: ChangesView {
+                    x: 0;
+                    y: 0;
+                    width: reading.width;
+                    height: reading.content-height;
+                    focused-change <=> root.focused-change;
+                    wanted <=> root.wanted-change;
+                    toggled(change) => { root.toggle-change(change); }
+                    // With a little room for the ring.
+                    reveal(y, end) => {
+                        reading.content-y = clamp(
+                            reading.content-y,
+                            min(0px, max(-root.scroll-range, reading.height - end - 6px)),
+                            min(0px, -y + 6px));
+                    }
+                }
+            }
+            probe := Text {
+                visible: false;
+                text: root.measured-text;
+                font-size: 16 * Theme.size-reading;
+                font-weight: root.measured-bold ? Theme.semibold : 400;
+                accessible-role: none;
+            }
+            if root.has-changes: Legend {
+                x: 15px;
+                y: reading.y + reading.height + 8px;
+                width: parent.width - 30px;
             }
 
             // The text has no cursor of its own to show.
@@ -464,7 +564,7 @@ export component OverlayWindow inherits Window {
                 width: 0px;
                 height: 0px;
                 read-only: true;
-                text: AppBridge.last-result;
+                text: AppBridge.last-result; // with undone changes
                 accessible-role: none;
             }
 

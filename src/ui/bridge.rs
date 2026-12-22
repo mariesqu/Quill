@@ -16,15 +16,19 @@
 
 use std::sync::{Arc, Mutex};
 
-use slint::ComponentHandle;
+use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use tokio::sync::mpsc;
 
+use crate::core::config::ThemeChoice;
 use crate::platform::traits::ScreenRect;
 use crate::platform::{screen, window as native_window};
-use crate::state::{AppState, UiCommand, UiEvent};
+use crate::state::{AppState, Form, UiCommand, UiEvent};
 use crate::ui::card::{self, Card, Phase, Placement};
 use crate::ui::event_pump::{self, Work};
-use crate::ui::{workspace, AppBridge, CardBridge, OverlayWindow, WorkspaceWindow};
+use crate::ui::review::{Review, Style, LINE};
+use crate::ui::{
+    workspace, workspace_window, AppBridge, CardBridge, OverlayWindow, WorkspaceWindow,
+};
 
 // ── Seed ──────────────────────────────────────────────────────────────────────
 
@@ -38,6 +42,7 @@ pub fn seed_bridge(
     modes: &std::collections::HashMap<String, crate::core::modes::ModeConfig>,
     chains: &std::collections::HashMap<String, crate::core::modes::ChainConfig>,
 ) -> SharedCard {
+    show_theme(workspace, overlay, config.ui.theme);
     workspace::seed(workspace, config, modes);
 
     let hints = card::key_hints(cfg!(target_os = "macos"));
@@ -48,7 +53,10 @@ pub fn seed_bridge(
         escape: hints.escape.into(),
         copy: hints.copy.into(),
         retry: hints.retry.into(),
+        view: hints.view.into(),
+        next: hints.next.into(),
     });
+    bridge.set_marks(ModelRc::new(VecModel::default()));
     bridge.on_describe(|text, app| card::describe(&text, &app).into());
     let card = Card::new(
         modes,
@@ -59,6 +67,17 @@ pub fn seed_bridge(
     show_actions(workspace, overlay, &card);
     show_card(overlay, &card);
     Arc::new(Mutex::new(card))
+}
+
+/// Both windows change in the same turn of the event loop.
+fn show_theme(workspace: &WorkspaceWindow, overlay: &OverlayWindow, theme: ThemeChoice) {
+    let choice = match theme {
+        ThemeChoice::System => crate::ui::ThemeChoice::System,
+        ThemeChoice::Light => crate::ui::ThemeChoice::Light,
+        ThemeChoice::Dark => crate::ui::ThemeChoice::Dark,
+    };
+    overlay.global::<crate::ui::Theme>().set_choice(choice);
+    workspace_window::set_theme(workspace, choice);
 }
 
 // ── The card ──────────────────────────────────────────────────────────────────
@@ -110,8 +129,76 @@ fn show_card(overlay: &OverlayWindow, card: &Card) {
         },
         None => crate::ui::CardNotice::default(),
     });
+    let changes = card.review.as_ref().map_or(0, Review::total);
+    let accepted = card.review.as_ref().map_or(0, Review::accepted);
+    b.set_compared(card.review.is_some());
+    b.set_changes(changes as i32);
+    b.set_any_undone(accepted < changes);
+    b.set_marked(card.review.as_ref().is_some_and(|r| r.marked));
+    let [count, short] = card.change_count();
+    b.set_change_count(count.into());
+    b.set_short_count(short.into());
+    b.set_main_label(card.main_label().into());
     b.set_settling(card.settling);
     b.set_max_height(card.place.max_height());
+}
+
+/// Show what the user chose of a correction. Call it after every change of
+/// that, and before `show_card`.
+fn show_review(overlay: &OverlayWindow, card: &mut Card) {
+    let Some(review) = &mut card.review else {
+        return;
+    };
+    // The clean text, and what Copy takes.
+    let app = overlay.global::<AppBridge>();
+    app.set_last_result(review.text().into());
+    if !review.marked {
+        return;
+    }
+    let measure = |text: &str, bold: bool| {
+        overlay.set_measured_text(text.into());
+        overlay.set_measured_bold(bold);
+        overlay.get_measured_width()
+    };
+    let marks = review.layout(overlay.get_text_width(), measure);
+    let b = overlay.global::<CardBridge>();
+    let lines = marks.last().map_or(0, |mark| mark.line + 1);
+    b.set_marks_height(lines as f32 * LINE);
+    let marks = marks.into_iter().map(|mark| crate::ui::Mark {
+        x: mark.x,
+        y: mark.line as f32 * LINE,
+        width: mark.width,
+        text: mark.text.into(),
+        style: match mark.style {
+            Style::Same => crate::ui::MarkStyle::Same,
+            Style::Removed => crate::ui::MarkStyle::Removed,
+            Style::Added => crate::ui::MarkStyle::Added,
+            Style::Undone => crate::ui::MarkStyle::Undone,
+        },
+        change: mark.change.map_or(-1, |change| change as i32),
+        is_first: mark.first.is_some(),
+        end: mark
+            .first
+            .as_ref()
+            .map_or(0.0, |f| (f.last_line + 1) as f32 * LINE),
+        label: mark.first.map(|f| f.label).unwrap_or_default().into(),
+    });
+    // Undoing one change moves only what follows it.
+    let model = b.get_marks();
+    let shown = model.as_any().downcast_ref::<VecModel<crate::ui::Mark>>();
+    let shown = shown.expect("the list is made in `seed_bridge`");
+    let mut count = 0;
+    for mark in marks {
+        match shown.row_data(count) {
+            Some(old) if old == mark => {}
+            Some(_) => shown.set_row_data(count, mark),
+            None => shown.push(mark),
+        }
+        count += 1;
+    }
+    while shown.row_count() > count {
+        shown.remove(shown.row_count() - 1);
+    }
 }
 
 pub(super) fn toast_kind(kind: crate::state::ToastKind) -> crate::ui::ToastKind {
@@ -304,10 +391,17 @@ pub(super) fn apply_event_on_ui_thread(
         }
         UiEvent::StreamDone { full_text, .. } => {
             if card.phase == Phase::Finished {
+                // The text field was locked since the run began.
+                card.compare(&app.get_selected_text(), &full_text);
                 app.set_last_result(full_text.into());
+                show_review(overlay, &mut card);
             }
         }
         UiEvent::StreamCancelled => app.set_stream_buffer("".into()),
+        UiEvent::ConfigSaved {
+            form: Form::Settings,
+            error: None,
+        } => show_theme(workspace, overlay, workspace::chosen_theme(workspace)),
         UiEvent::ReplaceFailed { result, .. } => {
             // Undo what DismissOverlay cleared: the result is still there.
             app.set_last_result(result.into());
@@ -400,8 +494,20 @@ fn install_on_overlay(
     });
     let tx_replace = tx.clone();
     on!(on_replace, |w, card| {
-        if card.start_replace() {
-            let _ = tx_replace.send(UiCommand::ConfirmReplace);
+        if let Some(command) = card.start_replace() {
+            let _ = tx_replace.send(command);
+        }
+    });
+    on!(on_toggle_change, |w, card, change| {
+        if let (Some(review), Ok(change)) = (&mut card.review, usize::try_from(change)) {
+            review.toggle(change);
+            show_review(&w, &mut card);
+        }
+    });
+    on!(on_show_marks, |w, card, marked| {
+        if let Some(review) = card.review.as_mut().filter(|r| r.total() > 0) {
+            review.marked = marked;
+            show_review(&w, &mut card);
         }
     });
     on!(on_copied, |w, card| {

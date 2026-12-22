@@ -146,6 +146,8 @@ export global WorkspaceBridge {
     in property <[Choice]> translations-b;
     in-out property <int> translate-a-row;
     in-out property <int> translate-b-row;
+    in property <[Choice]> themes;
+    in-out property <int> theme-row;
     in-out property <Problems> problems;
     in-out property <SaveResult> settings-saved;
     callback choose-provider(row: int);

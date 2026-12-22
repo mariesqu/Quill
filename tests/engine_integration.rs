@@ -34,6 +34,9 @@ async fn call_handle_hotkey(engine: quill::engine::Engine) {
     quill::engine::hotkey_flow::handle_hotkey(engine).await;
 }
 
+/// Replace with the result as it is.
+const REPLACE: UiCommand = UiCommand::ConfirmReplace { chosen: None };
+
 fn test_modes() -> HashMap<String, ModeConfig> {
     let mut m = HashMap::new();
     m.insert(
@@ -354,9 +357,40 @@ async fn confirm_replace_pastes_last_result() {
         .await;
     let _ = drain_events(&mut h.rx).await;
 
-    h.engine.handle_command(UiCommand::ConfirmReplace).await;
+    h.engine.handle_command(REPLACE).await;
 
     assert_eq!(h.replace.last().as_deref(), Some("Hola mundo"));
+}
+
+/// A Replace with only some of the changes of the result.
+fn replace_with(chosen: &str) -> UiCommand {
+    let chosen = Some(chosen.into());
+    UiCommand::ConfirmReplace { chosen }
+}
+
+#[tokio::test]
+async fn replace_pastes_what_the_user_chose_and_keeps_the_result() {
+    let mut h = harness_with_failing_replace().await;
+    h.engine.handle_command(replace_with("Hello mundo")).await;
+    let events = drain_events(&mut h.rx).await;
+    assert!(
+        matches!(
+            &events[..],
+            [UiEvent::DismissOverlay, UiEvent::ReplaceFailed { result, .. }]
+                if result == "Hello mundo"
+        ),
+        "{events:?}"
+    );
+
+    *h.replace.failure.lock().unwrap() = None;
+    h.engine.handle_command(replace_with("Hello mundo")).await;
+    assert_eq!(h.replace.last().as_deref(), Some("Hello mundo"));
+    assert_eq!(h.state.lock().unwrap().last_result, "Hola mundo");
+
+    // There is nothing to choose from before there is a result.
+    h.state.lock().unwrap().reset_session();
+    h.engine.handle_command(replace_with("other")).await;
+    assert_eq!(h.replace.pasted.lock().unwrap().len(), 1);
 }
 
 /// The palette window is gone, but the setting is still in many user.yaml files.
@@ -393,8 +427,8 @@ async fn replace_goes_to_the_window_the_text_came_from() {
     h.state.lock().unwrap().focus_target = Some(target);
 
     // Also after a failure: a second attempt must not guess.
-    h.engine.handle_command(UiCommand::ConfirmReplace).await;
-    h.engine.handle_command(UiCommand::ConfirmReplace).await;
+    h.engine.handle_command(REPLACE).await;
+    h.engine.handle_command(REPLACE).await;
 
     let targets = h.replace.targets.lock().unwrap();
     let windows: Vec<_> = targets.iter().map(|t| t.map(|t| t.window)).collect();
@@ -425,7 +459,7 @@ async fn an_entry_that_cannot_be_explained_is_reported() {
 async fn failed_replace_returns_the_result_with_the_reason() {
     let mut h = harness_with_failing_replace().await;
 
-    h.engine.handle_command(UiCommand::ConfirmReplace).await;
+    h.engine.handle_command(REPLACE).await;
 
     let events = drain_events(&mut h.rx).await;
     assert!(
@@ -441,7 +475,7 @@ async fn failed_replace_returns_the_result_with_the_reason() {
 
     // The result is still there, so a second Replace can succeed.
     *h.replace.failure.lock().unwrap() = None;
-    h.engine.handle_command(UiCommand::ConfirmReplace).await;
+    h.engine.handle_command(REPLACE).await;
     assert_eq!(h.replace.last().as_deref(), Some("Hola mundo"));
 }
 
@@ -450,7 +484,7 @@ async fn failed_replace_does_not_bring_an_old_result_into_a_new_capture() {
     let mut h = harness_with_failing_replace().await;
     let replacing = {
         let engine = h.engine.clone();
-        tokio::spawn(async move { engine.handle_command(UiCommand::ConfirmReplace).await })
+        tokio::spawn(async move { engine.handle_command(REPLACE).await })
     };
     settle().await; // the card is hidden, the paste not yet tried
     call_handle_hotkey(h.engine.clone()).await;
@@ -1290,7 +1324,7 @@ async fn broken_stream_is_an_error_and_leaves_nothing_to_replace() {
         assert_eq!(s.last_entry_id, None);
     }
     t.no_provider_call().await;
-    t.h.engine.handle_command(UiCommand::ConfirmReplace).await;
+    t.h.engine.handle_command(REPLACE).await;
     assert_eq!(t.h.replace.last(), None);
 }
 

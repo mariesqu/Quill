@@ -7,6 +7,7 @@ use crate::core::config::PinnedTranslate;
 use crate::core::modes::{chains_list, modes_list, ChainConfig, ModeConfig};
 use crate::platform::traits::ScreenRect;
 use crate::state::{Source, ToastKind, UiCommand, UiEvent};
+use crate::ui::review::Review;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
@@ -117,6 +118,10 @@ pub struct Card {
     replacing: bool,
     /// The run belongs to the workspace, and so do its events.
     in_workspace: bool,
+    /// The text as it is in the other app.
+    captured: String,
+    /// The result of Fix Grammar next to its original.
+    pub review: Option<Review>,
     pub place: Placement,
 }
 
@@ -149,6 +154,8 @@ impl Card {
             app: String::new(),
             replacing: false,
             in_workspace: false,
+            captured: String::new(),
+            review: None,
             place: Placement::default(),
         };
         card.list_actions();
@@ -264,9 +271,64 @@ impl Card {
         )
     }
 
-    /// Whether to send a Replace now. True once per result.
-    pub fn start_replace(&mut self) -> bool {
-        self.phase == Phase::Finished && !std::mem::replace(&mut self.replacing, true)
+    /// What the main button of a finished run does, once per result.
+    pub fn start_replace(&mut self) -> Option<UiCommand> {
+        if self.phase != Phase::Finished || std::mem::replace(&mut self.replacing, true) {
+            return None;
+        }
+        Some(if self.keeps_the_text() {
+            UiCommand::Dismiss
+        } else {
+            UiCommand::ConfirmReplace {
+                chosen: self.review.as_ref().map(Review::text),
+            }
+        })
+    }
+
+    /// Compare the result of a finished run. Only of a correction: every other
+    /// action writes a new text, where marks say nothing.
+    pub fn compare(&mut self, original: &str, result: &str) {
+        let is_correction = self.action.0 == "mode:fix_grammar";
+        self.review = is_correction
+            .then(|| Review::new(original, result))
+            .flatten();
+    }
+
+    /// No change is left, and the other app has this text already.
+    fn keeps_the_text(&self) -> bool {
+        let is_kept = |r: &Review| r.accepted() == 0 && r.text() == self.captured;
+        self.review.as_ref().is_some_and(is_kept)
+    }
+
+    fn accepted_and_total(&self) -> Option<(usize, usize)> {
+        self.review.as_ref().map(|r| (r.accepted(), r.total()))
+    }
+
+    /// The name of the main button of a finished run.
+    pub fn main_label(&self) -> String {
+        match self.accepted_and_total() {
+            _ if self.is_advice() => "Copy".into(),
+            _ if self.keeps_the_text() => "Keep my text".into(),
+            None | Some((0, _)) => "Replace".into(),
+            Some((accepted, total)) if accepted == total => "Accept all and replace".into(),
+            Some((accepted, _)) => format!("Accept {accepted} and replace"),
+        }
+    }
+
+    /// How many changes there are, and the same for less room.
+    pub fn change_count(&self) -> [String; 2] {
+        let text = match self.accepted_and_total() {
+            None => String::new(),
+            Some((_, 0)) => "No changes".into(),
+            Some((1, 1)) => "1 change".into(),
+            Some((accepted, total)) if accepted == total => format!("{total} changes"),
+            Some((accepted, total)) => {
+                let short = format!("{accepted} of {total}");
+                let unit = if total == 1 { "change" } else { "changes" };
+                return [format!("{short} {unit}"), short];
+            }
+        };
+        [text.clone(), text]
     }
 
     /// Advice is to be read, not pasted over the text it is about.
@@ -277,8 +339,15 @@ impl Card {
     /// Follow what the engine reports. Returns whether the card changed.
     pub fn apply(&mut self, event: &UiEvent) -> bool {
         match event {
-            UiEvent::StreamStart { in_workspace, .. } => self.in_workspace = *in_workspace,
-            UiEvent::ShowOverlay { .. } => self.in_workspace = false,
+            UiEvent::StreamStart { in_workspace, .. } => {
+                self.in_workspace = *in_workspace;
+                self.review = None;
+            }
+            UiEvent::ShowOverlay { text, .. } => {
+                self.in_workspace = false;
+                self.review = None;
+                self.captured = text.clone();
+            }
             _ => {}
         }
         match event {
@@ -506,6 +575,10 @@ pub struct KeyHints {
     pub escape: &'static str,
     pub copy: &'static str,
     pub retry: &'static str,
+    /// Changes or clean text.
+    pub view: &'static str,
+    /// The next change.
+    pub next: &'static str,
 }
 
 pub fn key_hints(macos: bool) -> KeyHints {
@@ -516,6 +589,8 @@ pub fn key_hints(macos: bool) -> KeyHints {
             escape: "esc",
             copy: "⌘C",
             retry: "⌘R",
+            view: "⌘D",
+            next: "⌥↓",
         }
     } else {
         KeyHints {
@@ -524,6 +599,8 @@ pub fn key_hints(macos: bool) -> KeyHints {
             escape: "Esc",
             copy: "Ctrl+C",
             retry: "Ctrl+R",
+            view: "Ctrl+D",
+            next: "Alt+Down",
         }
     }
 }
@@ -787,7 +864,8 @@ mod tests {
             language: "auto".into(),
             in_workspace: true,
         });
-        assert!(!c.start_replace(), "that result is not for the other app");
+        let replace = c.start_replace();
+        assert!(replace.is_none(), "that result is not for the other app");
         for event in [
             done("elsewhere"),
             UiEvent::StreamCancelled,
@@ -899,10 +977,10 @@ mod tests {
     #[test]
     fn replace_is_sent_once_and_again_only_after_it_failed() {
         let mut c = card();
-        assert!(!c.start_replace(), "there is no result yet");
+        assert!(c.start_replace().is_none(), "there is no result yet");
         let mut c2 = finished();
-        assert!(c2.start_replace());
-        assert!(!c2.start_replace());
+        assert!(c2.start_replace().is_some());
+        assert!(c2.start_replace().is_none());
 
         c2.apply(&UiEvent::DismissOverlay);
         c2.apply(&UiEvent::ReplaceFailed {
@@ -914,7 +992,7 @@ mod tests {
         assert_eq!(notice.title, "Your text was not replaced");
         assert_eq!(notice.detail, "The app has quit");
         assert!(!notice.fades());
-        assert!(c2.start_replace());
+        assert!(c2.start_replace().is_some());
     }
 
     #[test]

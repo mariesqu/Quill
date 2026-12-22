@@ -348,12 +348,13 @@ impl Engine {
             GenerateLesson { period } => {
                 tutor_flow::generate_lesson(self.clone(), period).await;
             }
-            ConfirmReplace => {
-                let (text, focus_target) = {
+            ConfirmReplace { chosen } => {
+                let (last_result, focus_target) = {
                     let s = self.state().lock().unwrap();
                     (s.last_result.clone(), s.focus_target)
                 };
-                if !text.is_empty() {
+                let text = chosen.unwrap_or_else(|| last_result.clone());
+                if !last_result.is_empty() && !text.is_empty() {
                     // ORDER MATTERS here. SetForegroundWindow is gated by
                     // UIPI — the calling process must already be foreground
                     // (or have been granted permission via
@@ -385,7 +386,7 @@ impl Engine {
                         // Under the lock, so that a new capture either comes
                         // first and is seen here, or is shown after this.
                         let s = self.state().lock().unwrap();
-                        self.emit(if s.is_done && s.last_result == text {
+                        self.emit(if s.is_done && s.last_result == last_result {
                             crate::state::UiEvent::ReplaceFailed {
                                 result: text,
                                 message: e.to_string(),

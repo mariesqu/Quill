@@ -164,7 +164,11 @@ pub enum UiCommand {
     GenerateLesson {
         period: String,
     },
-    ConfirmReplace,
+    /// Paste the last result where its text came from.
+    ConfirmReplace {
+        /// What the user made of the result by undoing some of its changes.
+        chosen: Option<String>,
+    },
     CancelStream,
     /// User asked to close the ephemeral overlay. The engine
     /// cancels any running stream and emits `UiEvent::DismissOverlay`.

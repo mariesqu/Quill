@@ -17,12 +17,29 @@ export struct CardNotice {
     id: int,
 }
 
+export enum MarkStyle { same, removed, added, undone }
+
+// Words of the changes view that are drawn as one piece, within one line.
+export struct Mark {
+    x: length,
+    y: length,
+    width: length,
+    text: string,
+    style: MarkStyle,
+    change: int,        // its number, or -1
+    is-first: bool,     // the first piece of its change
+    end: length,        // where the change ends, only for that piece
+    label: string,      // what a screen reader says for the change
+}
+
 export struct KeyHints {
     enter: string,
     run: string,    // Enter while the text field has the keyboard
     escape: string,
     copy: string,
     retry: string,
+    view: string,
+    next: string,
 }
 
 export global CardBridge {
@@ -35,6 +52,24 @@ export global CardBridge {
     // The answer is advice about the text, not a new version of it.
     in property <bool> is-advice;
     in property <string> status;
+    // The main button after a run.
+    in property <string> main-label;
+
+    // ── The changes of a correction (src/ui/review.rs) ───────────────────
+    // Whether the result was compared with the original.
+    in property <bool> compared;
+    in property <int> changes;
+    // They are shown, instead of the clean text.
+    in property <bool> marked;
+    in property <bool> any-undone;
+    in property <string> change-count;
+    in property <string> short-count;
+    in property <[Mark]> marks;
+    in property <length> marks-height;
+    // Undo a change, or make it again.
+    callback toggle-change(change: int);
+    callback show-marks(shown: bool);
+
     // The run has only just ended: ignore what was meant for it.
     in property <bool> settling;
     in property <CardNotice> notice;

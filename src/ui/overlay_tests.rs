@@ -83,8 +83,12 @@ impl Ui {
     }
 
     pub(super) fn start(&self) {
+        self.start_mode("rewrite");
+    }
+
+    fn start_mode(&self, mode: &str) {
         self.apply(UiEvent::StreamStart {
-            mode: "rewrite".into(),
+            mode: mode.into(),
             language: "auto".into(),
             in_workspace: false,
         });
@@ -143,6 +147,7 @@ impl Ui {
         let text = |command| match command {
             UiCommand::ExecuteMode { mode, language, .. } => format!("{mode} {language}"),
             UiCommand::ExecuteChain { chain_id, .. } => format!("chain {chain_id}"),
+            UiCommand::ConfirmReplace { chosen: None } => "ConfirmReplace".into(),
             other => format!("{other:?}"),
         };
         self.all_commands().into_iter().map(text).collect()
@@ -631,6 +636,355 @@ fn reading_text_has_24px_lines() {
     assert_eq!(ui.overlay.get_card_height(), 116.0 + 240.0);
     ui.capture(&["今日は良い天気です。"; 10].join("\n"));
     assert_eq!(ui.overlay.get_card_height(), 116.0 + 240.0);
+}
+
+// ── The changes of a correction ─────────────────────────────────────────────
+
+const WRONG: &str = "The workshop were held in the old library, which has recieved over 400 visitors since it’s reopening. Participants learned how to repair bindings, and each of them have taken home a restored book. We hope to run it again in spring, if the the funding allow it.";
+const RIGHT: &str = "The workshop was held in the old library, which has received over 400 visitors since its reopening. Participants learned how to repair bindings, and each of them has taken home a restored book. We hope to run it again in spring, if the funding allows it.";
+
+impl Ui {
+    /// A finished Fix Grammar, drawn once: only then its words exist.
+    fn corrected(original: &str, result: &str) -> Self {
+        let ui = Self::with_capture(original);
+        ui.start_mode("fix_grammar");
+        ui.done(result);
+        ui.look();
+        ui
+    }
+
+    fn look(&self) -> Vec<u8> {
+        let height = self.overlay.get_window_height().round() as u32;
+        picture(&self.overlay, 460, height).as_bytes().to_vec()
+    }
+
+    fn next_change(&self, key: Key) {
+        let option = Key::Alt.into();
+        let window = self.overlay.window();
+        window.dispatch_event(slint::platform::WindowEvent::KeyPressed { text: option });
+        self.press(key);
+        let option = Key::Alt.into();
+        window.dispatch_event(slint::platform::WindowEvent::KeyReleased { text: option });
+        self.look();
+    }
+
+    /// The marked words of the view, in order.
+    fn marks(&self) -> Vec<super::Mark> {
+        use slint::Model;
+        self.bridge()
+            .get_marks()
+            .iter()
+            .filter(|m| m.change >= 0)
+            .collect()
+    }
+
+    fn click_mark(&self, text: &str) {
+        let mark = self.marks().into_iter().find(|m| m.text == text);
+        let mark = mark.unwrap_or_else(|| panic!("no mark {text:?}"));
+        let at = (15.0 + mark.x + mark.width / 2.0, 51.0 + mark.y + 12.0);
+        drag(&self.overlay, at, at);
+        self.look();
+    }
+
+    fn copied(&self) -> String {
+        self.command("c");
+        clipboard()
+    }
+
+    fn count(&self) -> String {
+        self.bridge().get_change_count().into()
+    }
+}
+
+#[test]
+fn a_correction_shows_its_changes_and_replaces_with_all_of_them() {
+    let mut ui = Ui::with_capture(WRONG);
+    ui.start_mode("fix_grammar");
+    ui.stream_text(&RIGHT[..60]);
+    assert!(!ui.overlay.get_marks_shown(), "never while it arrives");
+    assert_eq!(ui.shown(), &RIGHT[..60]);
+    ui.done(RIGHT);
+    ui.look();
+    assert!(ui.overlay.get_marks_shown());
+    assert_eq!(ui.count(), "6 changes");
+    assert_eq!(ui.overlay.get_main_label(), "Accept all and replace");
+    assert_eq!(ui.copied(), RIGHT);
+    ui.press(Key::Return);
+    ui.press(Key::Return);
+    let expected = format!(
+        "{:?}",
+        UiCommand::ConfirmReplace {
+            chosen: Some(RIGHT.into())
+        }
+    );
+    assert_eq!(ui.sent(), [expected], "once");
+}
+
+#[test]
+fn a_change_is_undone_and_made_again_with_the_keyboard() {
+    let mut ui = Ui::corrected(WRONG, RIGHT);
+    let before = ui.look();
+    ui.next_change(Key::DownArrow);
+    assert_eq!(ui.overlay.get_focused_change(), 0);
+    assert!(ui.look() != before, "the ring can be seen");
+    ui.next_change(Key::DownArrow);
+    assert_eq!(ui.overlay.get_focused_change(), 1);
+    ui.press(Key::Return);
+    ui.look();
+    assert!(ui.sent().is_empty(), "Enter is for the change");
+    assert_eq!(ui.overlay.get_focused_change(), 1, "it keeps the keyboard");
+    assert_eq!(ui.count(), "5 of 6 changes");
+    assert_eq!(ui.overlay.get_main_label(), "Accept 5 and replace");
+    let chosen = RIGHT.replace("received", "recieved");
+    assert_eq!(ui.copied(), chosen);
+
+    // Replace from wherever the keyboard is.
+    ui.command(Key::Return);
+    let expected = format!(
+        "{:?}",
+        UiCommand::ConfirmReplace {
+            chosen: Some(chosen.clone())
+        }
+    );
+    assert_eq!(ui.sent(), [expected]);
+    ui.apply(UiEvent::DismissOverlay);
+    ui.apply(UiEvent::ReplaceFailed {
+        result: chosen.clone(),
+        message: "the app has quit".into(),
+    });
+    ui.look();
+    assert_eq!(ui.count(), "5 of 6 changes", "the choice is not lost");
+    assert_eq!(ui.copied(), chosen);
+
+    ui.next_change(Key::UpArrow);
+    assert_eq!(ui.overlay.get_focused_change(), 5, "the last one");
+    ui.next_change(Key::DownArrow);
+    ui.next_change(Key::DownArrow);
+    ui.press(Key::Space);
+    assert_eq!(ui.count(), "6 changes");
+    assert_eq!(ui.copied(), RIGHT);
+}
+
+#[test]
+fn a_change_is_undone_and_made_again_with_the_mouse() {
+    let ui = Ui::corrected(WRONG, RIGHT);
+    ui.click_mark("was");
+    assert_eq!(ui.copied(), RIGHT.replace("workshop was", "workshop were"));
+    assert_eq!(ui.overlay.get_focused_change(), -1, "no ring after a click");
+    assert_eq!(ui.marks()[0].text, "were");
+    ui.click_mark("were");
+    // A word that was only removed.
+    ui.click_mark("the");
+    assert_eq!(ui.copied(), RIGHT.replace("the funding", "the the funding"));
+}
+
+#[test]
+fn without_a_change_left_the_text_stays_as_it_is() {
+    let mut ui = Ui::corrected("we was here  now\r\n", "we were here now");
+    ui.click_mark("was");
+    ui.click_mark("␣");
+    assert_eq!(ui.overlay.get_main_label(), "Keep my text");
+    assert_eq!(ui.copied(), "we was here  now\r\n");
+    ui.press(Key::Return);
+    assert_eq!(ui.sent(), ["Dismiss"], "nothing is pasted");
+
+    let mut ui = Ui::corrected("all is well\n", "all is well");
+    assert_eq!(ui.count(), "No changes");
+    assert!(!ui.overlay.get_marks_shown());
+    ui.command("d");
+    assert!(
+        !ui.overlay.get_marks_shown(),
+        "there is nothing to switch to"
+    );
+    ui.press(Key::Return);
+    assert_eq!(ui.sent(), ["Dismiss"]);
+
+    // A text that was typed here is not in the other app yet.
+    let mut ui = Ui::with_capture("");
+    ui.press("o");
+    ui.press("k");
+    ui.start_mode("fix_grammar");
+    ui.done("ok");
+    assert_eq!(ui.overlay.get_main_label(), "Replace");
+    ui.press(Key::Return);
+    let expected = format!(
+        "{:?}",
+        UiCommand::ConfirmReplace {
+            chosen: Some("ok".into())
+        }
+    );
+    assert_eq!(ui.sent(), [expected]);
+}
+
+#[test]
+fn the_clean_text_has_the_choices_and_can_be_selected() {
+    let ui = Ui::corrected("one wrng line\nand too", "one wrong line\nand two");
+    let height = ui.overlay.get_card_height();
+    ui.click_mark("two");
+    ui.command("d");
+    ui.look();
+    assert!(!ui.overlay.get_marks_shown());
+    assert_eq!(ui.shown(), "one wrong line\nand too");
+    assert_eq!(ui.overlay.get_card_height(), height, "nothing jumps");
+    ui.next_change(Key::DownArrow);
+    assert_eq!(ui.overlay.get_focused_change(), -1);
+    drag(&ui.overlay, (16.0, 60.0), (440.0, 60.0));
+    assert_eq!(ui.copied(), "one wrong line");
+    ui.command("d");
+    assert!(ui.overlay.get_marks_shown());
+    assert_eq!(ui.copied(), "one wrong line\nand too");
+}
+
+#[test]
+fn only_corrections_are_compared_and_large_ones_open_as_clean_text() {
+    let ui = Ui::with_result("the changed original");
+    assert_eq!((ui.count().as_str(), ui.bridge().get_changes()), ("", 0));
+    assert_eq!(ui.overlay.get_main_label(), "Replace");
+
+    let text = |word: &str| format!("{word} but this stays as it is ").repeat(12);
+    let ui = Ui::corrected(&text("a b c"), &text("x y z"));
+    assert!(ui.bridge().get_changes() > 0 && !ui.overlay.get_marks_shown());
+    ui.command("d");
+    assert!(
+        ui.overlay.get_marks_shown(),
+        "the marks are there if wanted"
+    );
+    // The next run starts without them.
+    ui.start();
+    assert_eq!(ui.bridge().get_changes(), 0);
+    ui.done("another text");
+    assert_eq!(ui.shown(), "another text");
+}
+
+#[test]
+fn tab_goes_through_the_changes_and_scrolls_to_them() {
+    let long = |word: &str| format!("{word}{} end.\n", " and some words".repeat(4)).repeat(30);
+    let ui = Ui::corrected(&long("teh"), &long("the"));
+    assert_eq!(ui.count(), "30 changes");
+    assert_eq!(ui.overlay.get_card_height(), 560.0);
+    ui.next_change(Key::UpArrow);
+    assert_eq!(ui.overlay.get_focused_change(), 29);
+    assert!(ui.overlay.get_scroll_position() > 100.0);
+    ui.next_change(Key::DownArrow);
+    assert_eq!(ui.overlay.get_scroll_position(), 0.0);
+    ui.press(Key::Tab);
+    assert_eq!(
+        ui.overlay.get_focused_change(),
+        1,
+        "in the order of the text"
+    );
+    let end = ui.overlay.get_scroll_range();
+
+    // A change that goes on in the next line is shown whole.
+    let paragraphs = |text: &str| format!("{text}\n\n").repeat(5);
+    let long = Ui::corrected(&paragraphs(WRONG), &paragraphs(RIGHT));
+    long.next_change(Key::UpArrow);
+    let [.., removed, added] = &long.marks()[..] else {
+        panic!("no marks");
+    };
+    assert!(removed.y < added.y);
+    let bottom = long.overlay.get_scroll_position() + 560.0 - 116.0 - 28.0;
+    assert!(added.y + 24.0 <= bottom, "{} {bottom}", added.y);
+    ui.press(Key::PageDown);
+    assert!(ui.overlay.get_scroll_position() > 100.0 && end > 100.0);
+}
+
+/// How long the window is busy until the changes are drawn.
+#[test]
+#[ignore = "a measurement, not a check"]
+fn measure_changes() {
+    for words in [100, 1_000, 2_000] {
+        let word = |i: usize| format!("word{} ", i * 7919 % 1500);
+        let old: String = (0..words).map(word).collect();
+        let new = |i| {
+            if i % 20 == 0 {
+                format!("new{i} ")
+            } else {
+                word(i)
+            }
+        };
+        let new: String = (0..words).map(new).collect();
+        let mut times: Vec<[f64; 3]> = (0..7)
+            .map(|_| {
+                let ui = Ui::with_capture(&old);
+                ui.look();
+                ui.start_mode("fix_grammar");
+                let ms = |s: std::time::Instant| s.elapsed().as_secs_f64() * 1000.0;
+                let start = std::time::Instant::now();
+                ui.done_just_now(&new);
+                let placed = ms(start);
+                ui.look();
+                let drawn = ms(start);
+                let start = std::time::Instant::now();
+                ui.bridge().invoke_toggle_change(0);
+                ui.look();
+                [placed, drawn, ms(start)]
+            })
+            .collect();
+        times.sort_by(|a, b| a[1].total_cmp(&b[1]));
+        let [placed, drawn, undone] = times[3];
+        println!(
+            "{words} words: placed {placed:.1} ms, drawn {drawn:.1} ms, one undone {undone:.1} ms"
+        );
+    }
+}
+
+/// Writes a picture of every state of the changes view to QUILL_PICTURES.
+#[test]
+#[ignore = "for looking at, not a check"]
+fn pictures_of_changes() {
+    let dir = std::path::PathBuf::from(std::env::var_os("QUILL_PICTURES").unwrap());
+    let save = |ui: &Ui, name: &str, dark: bool| {
+        ui.overlay.global::<super::Theme>().set_dark(dark);
+        settle();
+        let height = ui.overlay.get_window_height().round() as u32;
+        let image = picture(&ui.overlay, 460, height);
+        let theme = if dark { "dark" } else { "light" };
+        save_picture(&image, &dir.join(format!("{name}-{theme}.png")));
+    };
+    let ui = Ui::corrected(WRONG, RIGHT);
+    save(&ui, "changes", false);
+    save(&ui, "changes", true);
+    ui.next_change(Key::DownArrow);
+    ui.press(Key::Return);
+    ui.look();
+    save(&ui, "undone-and-focus", false);
+    save(&ui, "undone-and-focus", true);
+    ui.command("d");
+    save(&ui, "clean", false);
+    // As on Windows and Linux, where the names of the keys are longer.
+    ui.command("d");
+    ui.click_mark("were");
+    ui.look();
+    ui.bridge().set_hints(super::KeyHints {
+        enter: "Enter".into(),
+        run: "Ctrl+Enter".into(),
+        escape: "Esc".into(),
+        copy: "Ctrl+C".into(),
+        retry: "Ctrl+R".into(),
+        view: "Ctrl+D".into(),
+        next: "Alt+Down".into(),
+    });
+    save(&ui, "windows-keys", false);
+    save(
+        &Ui::corrected("The lift is fine.", "The lift is fine."),
+        "no-changes",
+        false,
+    );
+    let ja = "昨日わ学校え行きました。新しいコンピュータを買ったので,とても嬉しいです。我们希望在星期五之前确认预定。Mixed text わ here.";
+    let fixed = "昨日は学校へ行きました。新しいコンピューターを買ったので、とても嬉しいです。我们希望在星期五之前确认预订。Mixed text は here.";
+    save(&Ui::corrected(ja, fixed), "japanese", true);
+    let long = |text: &str| format!("{text}\n\n").repeat(5);
+    let ui = Ui::corrected(&long(WRONG), &long(RIGHT));
+    ui.next_change(Key::UpArrow);
+    save(&ui, "long-end", true);
+    // White space and additions, undone and not.
+    let ui = Ui::corrected(
+        "yes but no  or\nmaybe go home",
+        "yes, but no or maybe go back home",
+    );
+    ui.click_mark("back");
+    save(&ui, "spaces", false);
 }
 
 // ── Looks ───────────────────────────────────────────────────────────────────

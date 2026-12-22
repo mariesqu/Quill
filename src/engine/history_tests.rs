@@ -259,3 +259,24 @@ async fn a_result_is_explained_by_itself_when_the_user_wants_that() {
     let entry = history::get_entry(id).unwrap();
     assert_eq!(entry.tutor_explanation.as_deref(), Some("answer"));
 }
+
+/// What the user undoes in the card is for the other app only.
+#[tokio::test]
+async fn history_keeps_the_whole_result_when_a_part_of_it_was_chosen() {
+    let _db = test_store::open();
+    let (engine, mut rx) = engine(Config::default());
+    engine.state().lock().unwrap().selected_text = "question".into();
+    let (mode, language) = ("fix_grammar".into(), "auto".into());
+    engine.execute_mode(mode, language, Source::Card).await;
+    let chosen = Some("chosen".into());
+    let replace = UiCommand::ConfirmReplace { chosen };
+    engine.handle_command(replace).await;
+    let events = std::iter::from_fn(|| rx.try_recv().ok());
+    let id = events.filter_map(|event| match event {
+        UiEvent::StreamDone { entry_id, .. } => entry_id,
+        _ => None,
+    });
+    let entry = history::get_by_id(id.last().unwrap()).unwrap().unwrap();
+    assert_eq!(entry.original_text, "question");
+    assert_eq!(entry.output_text, "answer");
+}

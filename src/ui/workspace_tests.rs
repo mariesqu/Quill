@@ -136,8 +136,10 @@ fn count_stops(ui: &Workspace, size: (u32, u32)) -> usize {
         ui.press(Key::Tab);
         let now = ui.look_at(size.0, size.1);
         if let Some(at) = seen.iter().position(|old| *old == now) {
-            assert_eq!(at, 0, "stop {} looks like stop {at}", seen.len());
-            return seen.len();
+            // A form stays scrolled to its end after the first round, so that
+            // only its controls look the same again. One without a ring looks
+            // like the stop before it, which makes the round too short.
+            return seen.len() - at;
         }
         seen.push(now);
         assert!(seen.len() < 60);
@@ -178,9 +180,9 @@ fn the_keyboard_reaches_every_control_with_a_visible_ring() {
         let ui = Workspace::on("voice");
         assert_eq!(count_stops(&ui, size), NAV + 5);
 
-        // Provider, model, key, shortcut, both languages and Save.
+        // Provider, model, key, shortcut, both languages, theme and Save.
         let ui = Workspace::with_config("settings", config());
-        assert_eq!(count_stops(&ui, size), NAV + 7);
+        assert_eq!(count_stops(&ui, size), NAV + 8);
     }
 }
 
@@ -822,6 +824,63 @@ fn settings_are_changed_with_the_keyboard_and_saved() {
     );
     ui.choose_provider("openrouter");
     assert_eq!(ui.bridge().get_model(), "m");
+}
+
+#[test]
+fn a_saved_theme_changes_both_windows_at_once() {
+    use super::ThemeChoice;
+    let is_dark = |ui: &Ui| {
+        let card = ui.overlay.global::<super::Theme>().get_dark();
+        (ui.workspace.global::<super::Theme>().get_dark(), card)
+    };
+    let mut ui = Workspace::with_config("settings", config());
+    let light = ui.look();
+    assert_eq!(is_dark(&ui), (false, false), "as the system");
+    ui.tab(NAV + 7);
+    ui.press(Key::Return);
+    ui.look();
+    ui.press(Key::End);
+    ui.press(Key::Return);
+    assert_eq!(is_dark(&ui), (false, false), "not saved yet");
+    ui.bridge().invoke_save_settings();
+    let updates = ui.saving(Form::Settings);
+    assert_eq!(updates, serde_json::json!({ "ui": { "theme": "dark" } }));
+    ui.answered(Form::Settings, Some("disk full"));
+    assert_eq!(is_dark(&ui), (false, false), "it is not in the file");
+
+    ui.bridge().invoke_save_settings();
+    ui.answered(Form::Settings, None);
+    assert_eq!(is_dark(&ui), (true, true));
+    assert_eq!(ui.bridge().get_settings_saved().text, "Saved.");
+    assert!(ui.look() != light);
+
+    // Back to the system, which is still followed.
+    ui.bridge().set_theme_row(0);
+    ui.bridge().invoke_save_settings();
+    ui.answered(Form::Settings, None);
+    let choice = ui.overlay.global::<super::Theme>().get_choice();
+    assert_eq!(
+        (choice, is_dark(&ui)),
+        (ThemeChoice::System, (false, false))
+    );
+}
+
+/// No window is ever drawn in another theme than the chosen one.
+#[test]
+fn both_windows_start_in_the_chosen_theme() {
+    use crate::core::config::ThemeChoice;
+    for (theme, dark) in [(ThemeChoice::Dark, true), (ThemeChoice::Light, false)] {
+        let mut config = config();
+        config.ui.theme = theme;
+        let ui = Ui::with_config(config);
+        let corner = |image: slint::SharedPixelBuffer<slint::Rgb8Pixel>| {
+            image.as_slice()[5 * image.width() as usize + 5].r < 0x80
+        };
+        ui.capture("text");
+        assert_eq!(corner(picture(&ui.overlay, 460, 212)), dark, "{theme:?}");
+        ui.workspace.show().unwrap();
+        assert_eq!(corner(picture(&ui.workspace, 960, 640)), dark, "{theme:?}");
+    }
 }
 
 #[test]

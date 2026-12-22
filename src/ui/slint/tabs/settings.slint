@@ -130,6 +130,23 @@ export component SettingsTab inherits Rectangle {
                     }
                 }
             }
+            Rectangle { height: 14px; }
+            SectionTitle { text: "Appearance"; }
+            Field {
+                label: "Theme";
+                has-focus: theme.has-focus;
+                reveal(top, height) => { form.reveal(top, height); }
+                theme := MenuButton {
+                    fills: true;
+                    description: "Theme";
+                    choices: WorkspaceBridge.themes;
+                    current: WorkspaceBridge.theme-row;
+                    chosen(row) => {
+                        WorkspaceBridge.theme-row = row;
+                        root.edited();
+                    }
+                }
+            }
         }
         SaveRow {
             hint: "Custom actions live in user.yaml.";

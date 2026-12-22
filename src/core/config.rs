@@ -148,8 +148,49 @@ pub struct OverlayConfig {
     pub pinned_translate: PinnedTranslate,
 }
 
+/// The appearance of both windows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemeChoice {
+    /// Follow the system, also while Quill runs.
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl ThemeChoice {
+    pub const ALL: [Self; 3] = [Self::System, Self::Light, Self::Dark];
+
+    /// Its name in user.yaml.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+
+    /// Any other name means the system.
+    pub fn from_id(id: &str) -> Self {
+        let is_it = |choice: &Self| choice.id().eq_ignore_ascii_case(id.trim());
+        Self::ALL.into_iter().find(is_it).unwrap_or_default()
+    }
+}
+
+/// Accepts anything: a value that cannot be read here would make `load_config`
+/// drop every other setting of the user as well.
+impl<'de> Deserialize<'de> for ThemeChoice {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = serde_yaml::Value::deserialize(deserializer)?;
+        Ok(Self::from_id(value.as_str().unwrap_or_default()))
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct UiConfig {
+    #[serde(default)]
+    pub theme: ThemeChoice,
     #[serde(default)]
     pub overlay: OverlayConfig,
 }
@@ -696,6 +737,44 @@ mod tests {
             from_yaml.ui.overlay.pinned_translate.b,
             from_rust.ui.overlay.pinned_translate.b
         );
+        assert_eq!(from_yaml.ui.theme, from_rust.ui.theme);
+    }
+
+    #[test]
+    fn a_theme_that_is_not_known_means_the_system_and_keeps_the_rest() {
+        for (theme, expected) in [
+            ("system", ThemeChoice::System),
+            ("light", ThemeChoice::Light),
+            ("dark", ThemeChoice::Dark),
+            ("' Dark '", ThemeChoice::Dark),
+            ("sepia", ThemeChoice::System),
+            ("''", ThemeChoice::System),
+            ("null", ThemeChoice::System),
+            ("7", ThemeChoice::System),
+            ("[dark]", ThemeChoice::System),
+            ("{ name: dark }", ThemeChoice::System),
+        ] {
+            let defaults: Value = serde_yaml::from_str(DEFAULT_YAML).unwrap();
+            let user = yaml(&format!("model: mine\nui:\n  theme: {theme}"));
+            let config: Config = serde_yaml::from_value(merge_yaml(defaults, user)).unwrap();
+            assert_eq!(config.ui.theme, expected, "{theme}");
+            assert_eq!(config.model, "mine", "{theme}");
+            assert_eq!(config.ui.overlay.pinned_translate.b, "fr", "{theme}");
+        }
+        let without: Config = serde_yaml::from_str("model: mine").unwrap();
+        assert_eq!(without.ui.theme, ThemeChoice::System);
+    }
+
+    #[test]
+    fn a_saved_theme_keeps_the_other_settings_of_the_windows() {
+        let dir = TestDir::new();
+        let path = dir.0.join("user.yaml");
+        let ui = "ui:\n  overlay:\n    pinned_translate:\n      a: de\n      b: ja\n";
+        std::fs::write(&path, ui).unwrap();
+        save_user_config_in(&dir.0, json!({"ui": {"theme": "dark"}})).unwrap();
+        assert_eq!(read_yaml(&path), yaml(&format!("{ui}  theme: dark\n")));
+        let saved = serde_yaml::to_value(ThemeChoice::Dark).unwrap();
+        assert_eq!(saved, Value::String("dark".into()));
     }
 
     #[test]

@@ -3,14 +3,19 @@
 // name a value of their own. The contrast of each pair is computed in that
 // design: change a colour there first.
 
-// Follows the appearance of the system, also while Quill runs.
+// The appearance of the system, also when it changes while Quill runs.
 import { Palette } from "std-widgets.slint";
 
 import "../../../resources/fonts/Inter-Regular.ttf";
 import "../../../resources/fonts/Inter-SemiBold.ttf";
 
+export enum ThemeChoice { system, light, dark }
+
 export global Theme {
-    in property <bool> dark: Palette.color-scheme == ColorScheme.dark;
+    in property <ThemeChoice> choice;
+    in property <bool> dark: root.choice == ThemeChoice.system
+        ? Palette.color-scheme == ColorScheme.dark
+        : root.choice == ThemeChoice.dark;
 
     // ── Colours ──────────────────────────────────────────────────────────
     out property <color> window:         dark ? #1d1b18 : #fdfcf9;

@@ -18,10 +18,11 @@
 use std::sync::Once;
 
 use anyhow::{Context, Result};
+use slint::winit_030::{winit::window::Theme as TitleBar, WinitWindowAccessor};
 use slint::ComponentHandle;
 
 use crate::platform::window as native_window;
-use crate::ui::{AppBridge, WorkspaceBridge, WorkspaceWindow};
+use crate::ui::{AppBridge, Theme, ThemeChoice, WorkspaceBridge, WorkspaceWindow};
 
 /// Guard so the native drop shadow attribute is written exactly once per
 /// process lifetime — same pattern as `overlay_window::VISUAL_ONCE`.
@@ -55,9 +56,35 @@ fn install_close_to_tray(window: &WorkspaceWindow) {
     });
 }
 
-/// Re-apply the native drop shadow after the workspace has been shown for
-/// the first time. No-op on subsequent calls (guarded by `Once`).
+/// Follow the theme, now or as soon as the window exists. Its contents need
+/// only the property; the system draws the title bar.
+pub fn set_theme(window: &WorkspaceWindow, choice: ThemeChoice) {
+    let theme = window.global::<Theme>();
+    let was_fixed = theme.get_choice() != ThemeChoice::System;
+    theme.set_choice(choice);
+    if was_fixed || choice != ThemeChoice::System {
+        show_title_bar(window);
+    }
+}
+
+fn show_title_bar(window: &WorkspaceWindow) {
+    let title_bar = match window.global::<Theme>().get_choice() {
+        ThemeChoice::System => None,
+        ThemeChoice::Light => Some(TitleBar::Light),
+        ThemeChoice::Dark => Some(TitleBar::Dark),
+    };
+    let set = |w: &slint::winit_030::winit::window::Window| w.set_theme(title_bar);
+    window.window().with_winit_window(set);
+}
+
+/// Call after showing the workspace. The native drop shadow is applied only
+/// once (guarded by `Once`).
 pub fn reapply_visual_treatment(window: &WorkspaceWindow) {
+    // The first `show()` has only just made the window. One that follows the
+    // system needs nothing.
+    if window.global::<Theme>().get_choice() != ThemeChoice::System {
+        show_title_bar(window);
+    }
     VISUAL_ONCE.call_once(|| match native_window::enable_shadow(window.window()) {
         Ok(()) => tracing::debug!("workspace native shadow applied after first show"),
         Err(e) => tracing::warn!("workspace native shadow skipped (non-fatal): {e:#}"),

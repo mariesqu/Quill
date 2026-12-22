@@ -56,6 +56,7 @@ templates: []
 
 # ── UI: per-surface customisation ─────────────────────────────────────────────
 ui:
+  theme: system                      # system | light | dark (anything else means system)
   overlay:
     # The two pinned translation targets shown as quick-action buttons on
     # the Tier 1 overlay. Labels derive from the codes (uppercased).

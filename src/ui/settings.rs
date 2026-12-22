@@ -6,7 +6,7 @@
 
 use serde_json::{json, Map, Value};
 
-use crate::core::config::Config;
+use crate::core::config::{Config, ThemeChoice};
 
 /// The ids of the providers, and their names.
 pub const PROVIDERS: [(&str, &str); 5] = [
@@ -28,6 +28,7 @@ pub struct Values {
     pub server: String,
     pub shortcut: String,
     pub translate: [String; 2],
+    pub theme: ThemeChoice,
     /// A new key, or nothing to keep the saved one.
     pub api_key: String,
 }
@@ -101,6 +102,7 @@ impl Settings {
                 shortcut.into()
             },
             translate: [pinned.a.clone(), pinned.b.clone()],
+            theme: config.ui.theme,
             api_key: String::new(),
         };
         let has_key = config.api_key.as_ref().is_some_and(|k| !k.is_empty());
@@ -191,10 +193,17 @@ impl Settings {
         set("base_url", &form.server, &self.saved.server);
         set("hotkey", &form.shortcut, &self.saved.shortcut);
         set("api_key", &form.api_key, "");
+        let mut ui = Map::new();
+        if form.theme != self.saved.theme {
+            ui.insert("theme".into(), form.theme.id().into());
+        }
         if form.translate != self.saved.translate {
             let [a, b] = &form.translate;
-            let pinned = json!({ "overlay": { "pinned_translate": { "a": a, "b": b } } });
-            updates.insert("ui".into(), pinned);
+            let pinned = json!({ "pinned_translate": { "a": a, "b": b } });
+            ui.insert("overlay".into(), pinned);
+        }
+        if !ui.is_empty() {
+            updates.insert("ui".into(), ui.into());
         }
         (!updates.is_empty()).then_some(Value::Object(updates))
     }
@@ -221,6 +230,7 @@ impl Settings {
                 shortcut.into()
             },
             translate: form.translate.clone(),
+            theme: form.theme,
             api_key: if needs_key(&form.provider) {
                 form.api_key.trim().into()
             } else {
@@ -346,6 +356,26 @@ mod tests {
                 "ui": { "overlay": { "pinned_translate": { "a": "en", "b": "ja" } } },
             })),
             "the palette shortcut in particular is left alone"
+        );
+    }
+
+    #[test]
+    fn a_theme_is_written_alone_and_needs_no_restart() {
+        let mut s = settings("openrouter");
+        let dark = with(&s, |f| f.theme = ThemeChoice::Dark);
+        assert_eq!(s.updates(&dark), Some(json!({ "ui": { "theme": "dark" } })));
+        assert_eq!(s.was_saved(&dark), "Saved.");
+        assert_eq!(s.values().theme, ThemeChoice::Dark);
+        let both = with(&s, |f| {
+            f.theme = ThemeChoice::System;
+            f.translate[0] = "ja".into();
+        });
+        assert_eq!(
+            s.updates(&both),
+            Some(json!({ "ui": {
+                "theme": "system",
+                "overlay": { "pinned_translate": { "a": "ja", "b": "fr" } },
+            } }))
         );
     }
 

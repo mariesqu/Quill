@@ -13,7 +13,7 @@ use serde_json::json;
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::core::config::{Config, PersonaConfig};
+use crate::core::config::{Config, PersonaConfig, ThemeChoice};
 use crate::core::modes::{modes_list, ModeConfig};
 use crate::engine::HISTORY_PAGE;
 use crate::state::{Form, Source, ToastKind, UiCommand, UiEvent};
@@ -478,6 +478,23 @@ fn show_settings(b: &WorkspaceBridge<'_>, settings: &Settings) {
     let (list, row) = languages(None, second);
     b.set_translations_b(list);
     b.set_translate_b_row(row);
+    let themes = ThemeChoice::ALL.map(|theme| {
+        let label = match theme {
+            ThemeChoice::System => "Same as system",
+            ThemeChoice::Light => "Light",
+            ThemeChoice::Dark => "Dark",
+        };
+        choice(theme.id(), label)
+    });
+    let themes = ModelRc::new(VecModel::from(themes.to_vec()));
+    b.set_theme_row(row_of(&themes, values.theme.id()).unwrap_or(0));
+    b.set_themes(themes);
+}
+
+/// The theme in the menu. Right after a save, that is the saved one.
+pub(super) fn chosen_theme(window: &WorkspaceWindow) -> ThemeChoice {
+    let b = window.global::<WorkspaceBridge>();
+    ThemeChoice::from_id(&id_at(&b.get_themes(), b.get_theme_row()))
 }
 
 fn choose_provider(b: &WorkspaceBridge<'_>, settings: &Settings, row: i32) {
@@ -513,6 +530,7 @@ fn values(b: &WorkspaceBridge<'_>) -> Values {
             id_at(&b.get_translations_a(), b.get_translate_a_row()).into(),
             id_at(&b.get_translations_b(), b.get_translate_b_row()).into(),
         ],
+        theme: ThemeChoice::from_id(&id_at(&b.get_themes(), b.get_theme_row())),
         api_key: b.get_api_key().into(),
     }
 }
