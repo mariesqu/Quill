@@ -6,6 +6,8 @@ authors = ["Quill Contributors"]
 license = "MIT"
 repository = "https://github.com/mariesqu/Quill"
 edition = "2021"
+# Slint 1.19 needs it.
+rust-version = "1.95"
 
 [build-dependencies]
 slint-build = "~1.19.1"
