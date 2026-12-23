@@ -14,6 +14,7 @@
 use async_trait::async_trait;
 
 use crate::platform::context::AppContext;
+use crate::platform::permission::SettingsPage;
 use crate::state::FocusSnapshot;
 
 /// Result of capturing selected text from the currently focused control.
@@ -30,6 +31,10 @@ pub struct CaptureResult {
     /// Why the selection could not be read, in words for the user. `None` if
     /// it was read or nothing was selected.
     pub failure: Option<String>,
+    /// Where the user can allow it, if that is the reason of `failure`.
+    pub page: Option<SettingsPage>,
+    /// The system has just asked the user for the permission itself.
+    pub system_asks: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default)]

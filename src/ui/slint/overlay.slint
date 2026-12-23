@@ -16,7 +16,9 @@ component Notice inherits Message {
     kind: CardBridge.notice.kind;
     title: CardBridge.notice.title;
     detail: CardBridge.notice.detail;
+    action: CardBridge.notice.has-page ? "Open settings page" : "";
     closed => { CardBridge.dismiss-notice(); }
+    acted => { CardBridge.open-page(); }
 
     // Only messages that need no action go away by themselves. Each new one
     // starts the time again.

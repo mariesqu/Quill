@@ -7,6 +7,7 @@ import { Theme } from "./theme.slint";
 import { AppBridge, ToastKind } from "./app_bridge.slint";
 import { WorkspaceBridge } from "./workspace_bridge.slint";
 import { Keyboard, NavItem } from "./components/workspace_controls.slint";
+import { Message } from "./components/card_controls.slint";
 import { ToastMessage } from "./components/toast.slint";
 import { WriteTab } from "./tabs/write.slint";
 import { HistoryTab } from "./tabs/history.slint";
@@ -104,6 +105,16 @@ export component WorkspaceWindow inherits Window {
                     if AppBridge.current-tab == "compare": CompareTab { }
                     if AppBridge.current-tab == "voice": VoiceTab { }
                     if AppBridge.current-tab == "settings": SettingsTab { }
+                }
+                if WorkspaceBridge.ready != "": VerticalLayout {
+                    padding: 12px;
+                    padding-top: 0px;
+                    Message {
+                        kind: ToastKind.success;
+                        title: "Quill is ready";
+                        detail: WorkspaceBridge.ready;
+                        closed => { WorkspaceBridge.ready = ""; }
+                    }
                 }
                 if WorkspaceBridge.toast.visible: VerticalLayout {
                     padding: 12px;

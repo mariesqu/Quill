@@ -838,7 +838,7 @@ fn settings_are_changed_with_the_keyboard_and_saved() {
     assert_eq!(ui.bridge().get_settings_saved().text, "", "not yet");
     ui.answered(Form::Settings, None);
     let result = ui.bridge().get_settings_saved();
-    assert_eq!(result.text, "Saved. Restart Quill to use the new model.");
+    assert_eq!(result.text, "Saved.");
     assert!(!result.failed && !ui.bridge().get_toast().visible);
 
     // The field follows what is set after the user typed in it.
@@ -925,7 +925,6 @@ fn what_is_changed_while_settings_are_saved_stays_and_is_not_saved() {
     let both = (ThemeChoice::Dark, ThemeChoice::Dark);
     assert_eq!(shown_theme(&ui), both, "the one in user.yaml");
     let result = ui.bridge().get_settings_saved();
-    assert!(result.text.starts_with("Saved. Restart Quill"));
     assert!(result.text.ends_with("since then is not saved yet."));
     assert_eq!(ui.bridge().get_model(), "edited");
     assert_eq!(ui.bridge().get_api_key(), "", "that one is saved");
@@ -1084,6 +1083,114 @@ fn the_key_is_hidden_where_it_is_not_needed_and_never_shown() {
     assert!(ui.bridge().get_has_key());
 }
 
+/// The updates in the file, as the user sees them.
+fn hotkey(updates: &serde_json::Value) -> &str {
+    updates["hotkey"].as_str().unwrap_or_default()
+}
+
+#[test]
+fn a_saved_shortcut_works_at_once() {
+    let mut ui = Workspace::with_config("settings", config());
+    assert!(ui.keyboard.has(&["Ctrl+Shift+Space"]));
+    ui.bridge().set_shortcut("Alt+Q".into());
+    ui.bridge().invoke_save_settings();
+    assert_eq!(hotkey(&ui.saving(Form::Settings)), "Alt+Q");
+    ui.answered(Form::Settings, Some("disk full"));
+    assert!(ui.keyboard.has(&["Ctrl+Shift+Space"]), "as in the file");
+
+    ui.bridge().invoke_save_settings();
+    ui.saving(Form::Settings);
+    ui.answered(Form::Settings, None);
+    assert!(ui.keyboard.has(&["Alt+Q"]));
+    assert_eq!(ui.bridge().get_settings_saved().text, "Saved.");
+    // The default one again.
+    ui.bridge().set_shortcut("".into());
+    ui.bridge().invoke_save_settings();
+    ui.saving(Form::Settings);
+    ui.answered(Form::Settings, None);
+    assert!(ui.keyboard.has(&["Ctrl+Shift+Space"]));
+}
+
+#[test]
+fn a_shortcut_of_another_app_is_not_saved_and_the_old_one_stays() {
+    let mut ui = Workspace::with_config("settings", config());
+    ui.keyboard.take("Alt+Q");
+    ui.bridge().set_shortcut("Alt+Q".into());
+    ui.bridge().set_model("m".into());
+    ui.bridge().invoke_save_settings();
+    assert!(ui.sent().is_empty());
+    let problem = ui.bridge().get_problems().shortcut;
+    assert_eq!(problem, "Another app uses it. Choose another one.");
+    assert!(ui.bridge().get_settings_saved().failed);
+    assert!(ui.keyboard.has(&["Ctrl+Shift+Space"]));
+
+    // Nothing is taken for a form that is not saved.
+    ui.bridge().set_shortcut("Alt+W".into());
+    ui.bridge().set_model("".into());
+    ui.bridge().invoke_save_settings();
+    assert!(ui.keyboard.has(&["Ctrl+Shift+Space"]));
+}
+
+#[test]
+fn a_shortcut_that_is_taken_at_the_start_is_shown_and_blocks_nothing_else() {
+    let keyboard = crate::platform::hotkey::testing::Keyboard::default();
+    keyboard.take("Ctrl+Shift+Space");
+    let mut ui = Workspace(Ui::with_keyboard(config(), keyboard));
+    let problem = ui.bridge().get_problems().shortcut;
+    assert_eq!(problem, "Another app uses it. Choose another one.");
+    ui.apply(UiEvent::Ready);
+    assert_eq!(ui.bridge().get_ready(), "", "it is not");
+    assert!(ui.sent().is_empty(), "and the user has not been told");
+
+    ui.bridge().set_model("m".into());
+    ui.bridge().invoke_save_settings();
+    ui.saving(Form::Settings);
+    ui.answered(Form::Settings, None);
+    assert_eq!(ui.bridge().get_settings_saved().text, "Saved.");
+    assert_eq!(ui.bridge().get_problems().shortcut, problem);
+}
+
+#[test]
+fn the_user_is_told_that_quill_is_ready_and_which_keys_to_press() {
+    let mut ui = Workspace::with_config("settings", config());
+    ui.bridge().set_shortcut("Alt+Q".into());
+    ui.bridge().invoke_save_settings();
+    ui.saving(Form::Settings);
+    ui.answered(Form::Settings, None);
+    let before = ui.look();
+    ui.apply(UiEvent::Ready);
+    let text = ui.bridge().get_ready();
+    assert!(text.contains("press Alt+Q."), "{text}");
+    assert_eq!(ui.sent(), ["Welcomed"]);
+    assert!(ui.look() != before);
+    wait(Duration::from_secs(600));
+    assert_eq!(ui.bridge().get_ready(), text, "it stays");
+    assert!(!is_busy());
+    ui.look_at(720, 480);
+    // On every tab, until the shortcut is used.
+    ui.bridge().invoke_open_tab("write".into());
+    ui.capture("text");
+    assert_eq!(ui.bridge().get_ready(), "");
+}
+
+#[test]
+fn saved_translations_are_in_both_windows_at_once() {
+    let ui = Workspace::with_config("write", config());
+    let pinned = crate::core::config::PinnedTranslate {
+        a: "ja".into(),
+        b: "de".into(),
+    };
+    ui.apply(UiEvent::SettingsChanged { pinned });
+    let ids = |choices: ModelRc<Choice>| -> Vec<SharedString> {
+        let translate = |c: &Choice| c.id.starts_with("translate:");
+        choices.iter().filter(translate).map(|c| c.id).collect()
+    };
+    let card = ui.overlay.global::<super::CardBridge>();
+    for shown in [ids(ui.bridge().get_actions()), ids(card.get_actions())] {
+        assert_eq!(shown, ["translate:ja", "translate:de"]);
+    }
+}
+
 // ── Voice ───────────────────────────────────────────────────────────────────
 
 #[test]
@@ -1105,7 +1212,7 @@ fn the_voice_is_edited_and_saved() {
     assert_eq!(ui.saving(Form::Voice)["persona"], persona);
     ui.answered(Form::Voice, None);
     let result = ui.bridge().get_voice_saved();
-    assert_eq!(result.text, "Saved. Restart Quill to use it.");
+    assert_eq!(result.text, "Saved.");
     ui.press("U");
     ui.look();
     assert_eq!(ui.bridge().get_voice_saved().text, "", "changed since");
@@ -1255,7 +1362,9 @@ fn a_tutor_that_is_off_can_be_turned_on() {
     let updates = ui.saving(Form::Tutor);
     assert_eq!(updates, serde_json::json!({ "tutor": { "enabled": true } }));
     ui.answered(Form::Tutor, None);
-    assert!(ui.bridge().get_tutor_note().contains("Restart Quill"));
+    assert!(ui.bridge().get_tutor_on());
+    ui.bridge().invoke_teach("daily".into());
+    assert_eq!(ui.sent(), [r#"GenerateLesson { period: "daily" }"#]);
 }
 
 #[test]
@@ -1470,6 +1579,8 @@ fn pictures() {
         ui.bridge().invoke_save_settings();
         ui.answered(Form::Settings, None);
         save(&ui, "settings-saved");
+        ui.apply(UiEvent::Ready);
+        save(&ui, "settings-ready");
         ui.choose_provider("generic");
         ui.bridge().set_server("localhost".into());
         ui.bridge().set_shortcut("A".into());

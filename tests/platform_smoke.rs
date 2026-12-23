@@ -54,7 +54,7 @@ fn hotkey_service_round_trip() {
     service
         .register("Ctrl+Alt+F12")
         .expect("register 1st hotkey");
-    service.unregister_current().expect("unregister");
+    service.unregister();
     service
         .register("Ctrl+Alt+F11")
         .expect("register 2nd hotkey");
@@ -277,6 +277,8 @@ mod macos {
         std::fs::create_dir_all(&config).unwrap();
         // A provider without an API key, so that no Settings window opens.
         std::fs::write(config.join("user.yaml"), "provider: ollama\n").unwrap();
+        // Not the first start, which opens the workspace.
+        std::fs::write(config.join("welcomed"), "").unwrap();
         let child = Command::new(env!("CARGO_BIN_EXE_quill"))
             .env("HOME", &home.0)
             .current_dir(&home.0)
@@ -526,7 +528,10 @@ mod macos {
 
         // The target of the paste above does not count for another one.
         let error = replace::restore_and_paste("Nowhere", None).unwrap_err();
-        assert!(error.contains("does not know which app"), "{error}");
+        assert!(
+            error.to_string().contains("does not know which app"),
+            "{error}"
+        );
 
         // Two pastes and a capture while the clipboard is still borrowed.
         let target = Some(text_edit.target());

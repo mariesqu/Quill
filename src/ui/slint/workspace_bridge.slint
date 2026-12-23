@@ -53,6 +53,8 @@ export struct Problems {
 
 export global WorkspaceBridge {
     in property <Toast> toast;
+    // How to use Quill, once it can be used. Stays until it is closed.
+    in-out property <string> ready;
     // Command and Enter, as this system writes them.
     in property <string> run-hint;
 
@@ -109,7 +111,7 @@ export global WorkspaceBridge {
 
     // ── Tutor ────────────────────────────────────────────────────────────
     in property <bool> tutor-on;
-    // Turned on, but not before the next start.
+    // Why it cannot be turned on here.
     in property <string> tutor-note;
     in property <bool> explaining;
     in property <bool> teaching;
@@ -159,6 +161,9 @@ export global WorkspaceBridge {
     // The engine has answered: nothing, or why it failed.
     callback settings-answered(error: string);
     callback voice-answered(error: string);
+
+    // Quill can be used, and the user does not know it yet.
+    callback show-ready();
 
     // Something was put on the clipboard.
     callback copied();

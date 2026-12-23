@@ -5,6 +5,7 @@ use async_trait::async_trait;
 
 #[cfg(not(target_os = "macos"))]
 use super::input::simulate_copy;
+use super::permission::{page_of, Access, SettingsPage};
 use super::selection::selected_text_and_bounds;
 use super::traits::{CaptureResult, CaptureSource, TextCapture};
 #[cfg(not(target_os = "macos"))]
@@ -35,9 +36,18 @@ const MODIFIER_POLL_INTERVAL: Duration = Duration::from_millis(5);
 /// A result without text and without a `failure` means that nothing was
 /// selected.
 pub fn capture_selection_blocking() -> CaptureResult {
-    if let Err(e) = super::permission::request() {
-        tracing::warn!("selection not captured: {e}");
-        return failed(e.to_string());
+    match super::permission::request() {
+        Access::Granted => {}
+        Access::SystemAsks => {
+            return CaptureResult {
+                system_asks: true,
+                ..CaptureResult::default()
+            }
+        }
+        Access::Missing(e) => {
+            tracing::warn!("selection not captured: {e}");
+            return failed(e.message, Some(e.page));
+        }
     }
 
     // Step 1: wait for Ctrl/Shift/Alt modifiers to release before any
@@ -50,33 +60,35 @@ pub fn capture_selection_blocking() -> CaptureResult {
             text,
             anchor: anchor_opt,
             source: CaptureSource::Uia,
-            failure: None,
+            ..CaptureResult::default()
         };
     }
 
     // Step 3: clipboard fallback.
     #[cfg(not(target_os = "macos"))]
-    let captured = clipboard_capture_fallback();
+    let captured = clipboard_capture_fallback().map_err(anyhow::Error::msg);
     #[cfg(target_os = "macos")]
-    let captured = super::macos::clipboard::capture_selection().map_err(|e| format!("{e:#}"));
+    let captured = super::macos::clipboard::capture_selection();
     match captured {
         Ok(Some(text)) => CaptureResult {
             text,
             anchor: None,
             source: CaptureSource::Clipboard,
-            failure: None,
+            ..CaptureResult::default()
         },
         Ok(None) => CaptureResult::default(),
         Err(e) => {
-            tracing::warn!("clipboard capture: {e}");
-            failed(format!("Could not read the selection: {e}"))
+            tracing::warn!("clipboard capture: {e:#}");
+            let why = format!("Could not read the selection: {e:#}");
+            failed(why, page_of(&e))
         }
     }
 }
 
-fn failed(why: String) -> CaptureResult {
+fn failed(why: String, page: Option<SettingsPage>) -> CaptureResult {
     CaptureResult {
         failure: Some(why),
+        page,
         ..CaptureResult::default()
     }
 }
@@ -240,7 +252,8 @@ impl TextCapture for Capture {
 async fn run(work: impl FnOnce() -> CaptureResult + Send + 'static) -> CaptureResult {
     tokio::task::spawn_blocking(work).await.unwrap_or_else(|e| {
         tracing::error!("capture: {e}");
-        failed("Could not read the selection: something went wrong in Quill. Try again.".into())
+        let why = "Could not read the selection: something went wrong in Quill. Try again.";
+        failed(why.into(), None)
     })
 }
 

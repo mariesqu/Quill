@@ -1,15 +1,8 @@
-//! Global hotkey registration and event delivery using the `global-hotkey` crate.
+//! The global shortcut, through the `global-hotkey` crate.
 //!
-//! API:
-//! 1. Call `HotkeyService::new()` once at startup
-//! 2. Call `service.register("Ctrl+Shift+Space")` with whatever the user configured
-//! 3. Drain `GlobalHotKeyEvent::receiver()` on a thread that pumps Windows
-//!    messages (Quill pumps them on the Slint main thread — see `main.rs`
-//!    `build_hotkey_listener` for why) and forward presses as app-level commands.
-//!
-//! Two overlay + palette hotkeys are supported by constructing TWO
-//! `HotkeyService` instances and matching incoming `event.id` against each
-//! service's `current_id()`.
+//! Create the [`HotkeyService`] on the thread that runs the event loop: Windows
+//! and macOS deliver the presses there. They go to the handler given to
+//! `GlobalHotKeyEvent::set_event_handler`, see `main.rs`.
 
 use std::sync::Arc;
 
@@ -39,48 +32,116 @@ fn manager() -> global_hotkey::Result<Arc<GlobalHotKeyManager>> {
     Ok(manager)
 }
 
+/// Takes key combinations from the system.
+pub trait Registrar {
+    fn register(&self, hotkey: HotKey) -> global_hotkey::Result<()>;
+    fn unregister(&self, hotkey: HotKey) -> global_hotkey::Result<()>;
+}
+
+impl Registrar for Arc<GlobalHotKeyManager> {
+    fn register(&self, hotkey: HotKey) -> global_hotkey::Result<()> {
+        GlobalHotKeyManager::register(self, hotkey)
+    }
+    fn unregister(&self, hotkey: HotKey) -> global_hotkey::Result<()> {
+        GlobalHotKeyManager::unregister(self, hotkey)
+    }
+}
+
+/// How to write a shortcut, for the user.
+pub const FORMAT: &str = "Write it like Ctrl+Shift+Space.";
+
+/// The one shortcut of Quill. A new one is taken before the old one is given
+/// back, so that Quill never ends up without any.
 pub struct HotkeyService {
-    manager: Arc<GlobalHotKeyManager>,
-    current: Option<HotKey>,
+    registrar: Box<dyn Registrar>,
+    /// With its text, as the user wrote it.
+    current: Option<(HotKey, String)>,
+    /// Works already, but is not confirmed.
+    next: Option<(HotKey, String)>,
 }
 
 impl HotkeyService {
     pub fn new() -> Result<Self> {
         let manager = manager().context("create GlobalHotKeyManager")?;
-        Ok(Self {
-            manager,
+        Ok(Self::with(Box::new(manager)))
+    }
+
+    pub(crate) fn with(registrar: Box<dyn Registrar>) -> Self {
+        Self {
+            registrar,
             current: None,
-        })
-    }
-
-    /// Register a hotkey from a spec like `"Ctrl+Shift+Space"`.
-    /// Unregisters any previously-registered hotkey first.
-    pub fn register(&mut self, spec: &str) -> Result<()> {
-        self.unregister_current()?;
-        let hotkey = parse_hotkey_spec(spec)?;
-        self.manager
-            .register(hotkey)
-            .with_context(|| format!("register hotkey `{spec}`"))?;
-        self.current = Some(hotkey);
-        Ok(())
-    }
-
-    pub fn unregister_current(&mut self) -> Result<()> {
-        if let Some(hotkey) = self.current.take() {
-            self.manager
-                .unregister(hotkey)
-                .context("unregister previous hotkey")?;
+            next: None,
         }
+    }
+
+    /// Take the shortcut `spec` next to the current one, until `finish`. An
+    /// error is for the user, and changes nothing.
+    pub fn prepare(&mut self, spec: &str) -> Result<(), String> {
+        self.finish(false);
+        let hotkey = parse_hotkey_spec(spec).map_err(|_| FORMAT.to_string())?;
+        if self.current.as_ref().is_some_and(|(old, _)| *old == hotkey) {
+            return Ok(());
+        }
+        self.registrar.register(hotkey).map_err(|e| {
+            tracing::warn!("register `{spec}`: {e}");
+            refusal(&e)
+        })?;
+        self.next = Some((hotkey, spec.trim().to_owned()));
         Ok(())
     }
 
-    /// The numeric ID of the currently-registered hotkey, matching the
-    /// `id` field on incoming `GlobalHotKeyEvent`s. Callers with more than
-    /// one `HotkeyService` use this to decide which service the event
-    /// belongs to.
-    pub fn current_id(&self) -> Option<u32> {
-        self.current.as_ref().map(|h| h.id())
+    /// Change to the shortcut that was prepared, or forget it.
+    pub fn finish(&mut self, keep: bool) {
+        let Some(next) = self.next.take() else {
+            return;
+        };
+        let unused = if keep {
+            self.current.replace(next)
+        } else {
+            Some(next)
+        };
+        self.release(unused);
     }
+
+    /// Change to the shortcut `spec`. If that fails, the old one stays.
+    pub fn register(&mut self, spec: &str) -> Result<(), String> {
+        self.prepare(spec)?;
+        self.finish(true);
+        Ok(())
+    }
+
+    /// Give every shortcut back.
+    pub fn unregister(&mut self) {
+        self.finish(false);
+        let current = self.current.take();
+        self.release(current);
+    }
+
+    fn release(&self, hotkey: Option<(HotKey, String)>) {
+        if let Some((hotkey, spec)) = hotkey {
+            if let Err(e) = self.registrar.unregister(hotkey) {
+                tracing::warn!("release `{spec}`: {e}");
+            }
+        }
+    }
+
+    /// The shortcut that works, if any.
+    pub fn current(&self) -> Option<&str> {
+        self.current.as_ref().map(|(_, spec)| spec.as_str())
+    }
+}
+
+/// Why the system did not accept a shortcut, for the user. Windows and X11 say
+/// when somebody has it. macOS gives no reason, and mostly not even an error.
+fn refusal(error: &global_hotkey::Error) -> String {
+    let why = match error {
+        global_hotkey::Error::AlreadyRegistered(_) => "Another app uses it.",
+        _ if cfg!(target_os = "macos") => {
+            "macOS does not accept it, maybe because another app uses it."
+        }
+        _ => "This system does not accept it.",
+    };
+    format!("{why} Choose another one.")
 }
 
 /// The shared manager may outlive this service, so it can't be left to
@@ -88,8 +149,49 @@ impl HotkeyService {
 #[cfg(target_os = "macos")]
 impl Drop for HotkeyService {
     fn drop(&mut self) {
-        if let Err(e) = self.unregister_current() {
-            tracing::debug!("release hotkey: {e:#}");
+        self.unregister();
+    }
+}
+
+/// A keyboard for tests, on which other apps can have shortcuts.
+#[cfg(test)]
+pub(crate) mod testing {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use super::*;
+
+    #[derive(Clone, Default)]
+    pub(crate) struct Keyboard {
+        taken: Rc<RefCell<Vec<HotKey>>>,
+        ours: Rc<RefCell<Vec<HotKey>>>,
+    }
+
+    impl Keyboard {
+        /// Another app has this shortcut.
+        pub(crate) fn take(&self, spec: &str) {
+            let hotkey = parse_hotkey_spec(spec).unwrap();
+            self.taken.borrow_mut().push(hotkey);
+        }
+
+        /// Whether exactly these open Quill.
+        pub(crate) fn has(&self, specs: &[&str]) -> bool {
+            let specs = specs.iter().map(|spec| parse_hotkey_spec(spec).unwrap());
+            *self.ours.borrow() == specs.collect::<Vec<_>>()
+        }
+    }
+
+    impl Registrar for Keyboard {
+        fn register(&self, hotkey: HotKey) -> global_hotkey::Result<()> {
+            if self.taken.borrow().contains(&hotkey) || self.ours.borrow().contains(&hotkey) {
+                return Err(global_hotkey::Error::AlreadyRegistered(hotkey));
+            }
+            self.ours.borrow_mut().push(hotkey);
+            Ok(())
+        }
+        fn unregister(&self, hotkey: HotKey) -> global_hotkey::Result<()> {
+            self.ours.borrow_mut().retain(|ours| *ours != hotkey);
+            Ok(())
         }
     }
 }
@@ -223,6 +325,31 @@ pub fn is_pressed(event: &GlobalHotKeyEvent) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_shortcut_is_taken_before_the_old_one_is_given_back() {
+        let keyboard = testing::Keyboard::default();
+        let mut service = HotkeyService::with(Box::new(keyboard.clone()));
+        service.register("Ctrl+Shift+Space").unwrap();
+        keyboard.take("Alt+Q");
+        let error = service.register("Alt+Q").unwrap_err();
+        assert_eq!(error, "Another app uses it. Choose another one.");
+        assert_eq!(service.register("Alt+").unwrap_err(), FORMAT);
+        assert!(keyboard.has(&["Ctrl+Shift+Space"]));
+        assert_eq!(service.current(), Some("Ctrl+Shift+Space"));
+
+        for (keep, left) in [(false, "Ctrl+Shift+Space"), (true, "Alt+W")] {
+            service.prepare("Alt+W").unwrap();
+            assert!(keyboard.has(&["Ctrl+Shift+Space", "Alt+W"]));
+            service.finish(keep);
+            assert!(keyboard.has(&[left]));
+            assert_eq!(service.current(), Some(left));
+        }
+        service.register("alt+w").expect("it has that one already");
+        service.unregister();
+        assert!(keyboard.has(&[]));
+        assert_eq!(service.current(), None);
+    }
 
     #[test]
     fn parses_ctrl_shift_space() {

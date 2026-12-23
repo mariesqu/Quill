@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 // but adds a dependency for a guarantee we already have from the abort
 // policy.
 
-use crate::core::config::Config;
+use crate::core::config::{config_is_usable, Config, Store};
 use crate::core::modes::{ChainConfig, ModeConfig};
 
 pub mod compare;
@@ -26,8 +26,9 @@ pub mod tutor_flow;
 use tokio::sync::mpsc;
 
 use crate::platform::context::AppContext;
+use crate::platform::permission::{open_page, page_of};
 use crate::platform::traits::{ContextProbe, TextCapture, TextReplace};
-use crate::providers::Provider;
+use crate::providers::{build_provider, Provider};
 use crate::state::app_state::{Operation, ToastKind};
 use crate::state::{AppState, Source, UiEvent};
 
@@ -40,8 +41,27 @@ pub struct Engine {
     inner: Arc<EngineInner>,
 }
 
-pub(crate) struct EngineInner {
+/// What a run works with. It keeps the settings it started with to its end,
+/// so its text only ever goes to one provider.
+pub struct Settings {
     pub config: Config,
+    pub(crate) provider: Arc<dyn Provider>,
+}
+
+impl Settings {
+    pub fn tutor_enabled(&self) -> bool {
+        self.config.tutor.enabled && self.config.history.enabled
+    }
+}
+
+/// Makes the provider for new settings.
+type Connect = Box<dyn Fn(&Config) -> Arc<dyn Provider> + Send + Sync>;
+
+pub(crate) struct EngineInner {
+    /// For the next run. Replaced as a whole when settings are saved.
+    settings: Mutex<Arc<Settings>>,
+    store: Store,
+    connect: Connect,
     pub modes: HashMap<String, ModeConfig>,
     pub chains: HashMap<String, ChainConfig>,
 
@@ -51,9 +71,8 @@ pub(crate) struct EngineInner {
     pub(crate) capture: Arc<dyn TextCapture>,
     pub(crate) replace: Arc<dyn TextReplace>,
     pub(crate) context: Arc<dyn ContextProbe>,
-    pub(crate) provider: Arc<dyn Provider>,
 
-    /// Serializes disk writes to `user.yaml`. `save_user_config` does a
+    /// Serializes disk writes to `user.yaml`. `Store::save` does a
     /// load → merge → write cycle with no file-level lock, so two concurrent
     /// writers racing on the channel (e.g. SaveConfig + SetLanguage fired
     /// back-to-back) can lose updates. Holding this async lock around the
@@ -76,7 +95,9 @@ impl Engine {
     ) -> Self {
         Self {
             inner: Arc::new(EngineInner {
-                config,
+                settings: Mutex::new(Arc::new(Settings { config, provider })),
+                store: Store::default(),
+                connect: Box::new(build_provider),
                 modes,
                 chains,
                 state,
@@ -84,14 +105,28 @@ impl Engine {
                 capture,
                 replace,
                 context,
-                provider,
                 config_write_lock: tokio::sync::Mutex::new(()),
             }),
         }
     }
 
-    pub fn config(&self) -> &Config {
-        &self.inner.config
+    /// Keep the settings somewhere else, and make providers in another way.
+    /// For tests, before the engine is cloned.
+    #[allow(dead_code)]
+    pub fn stored_in(
+        mut self,
+        store: Store,
+        connect: impl Fn(&Config) -> Arc<dyn Provider> + Send + Sync + 'static,
+    ) -> Self {
+        let inner = Arc::get_mut(&mut self.inner).expect("the engine is not shared yet");
+        inner.store = store;
+        inner.connect = Box::new(connect);
+        self
+    }
+
+    /// The settings for a run that starts now.
+    pub fn settings(&self) -> Arc<Settings> {
+        self.inner.settings.lock().unwrap().clone()
     }
     pub fn modes(&self) -> &HashMap<String, ModeConfig> {
         &self.inner.modes
@@ -101,11 +136,52 @@ impl Engine {
     }
 
     pub fn history_enabled(&self) -> bool {
-        self.inner.config.history.enabled
+        self.settings().config.history.enabled
     }
 
-    pub fn tutor_enabled(&self) -> bool {
-        self.inner.config.tutor.enabled && self.history_enabled()
+    /// Whether Quill can be used and the user does not know it yet.
+    pub fn welcome_is_due(&self) -> bool {
+        config_is_usable(&self.settings().config) && !self.inner.store.was_welcomed()
+    }
+
+    /// Merge `updates` into user.yaml, and use what it says from the next run
+    /// on. Returns why it could not be saved.
+    async fn save_settings(&self, updates: serde_json::Value) -> Option<String> {
+        let _w = self.inner.config_write_lock.lock().await;
+        let store = self.inner.store.clone();
+        let wanted = updates.clone();
+        // Sync file I/O — run on the blocking pool.
+        let saved = tokio::task::spawn_blocking(move || {
+            store.save(updates)?;
+            anyhow::Ok(store.read())
+        });
+        let (mut config, problem) = match saved.await.map_err(anyhow::Error::from) {
+            Ok(Ok(read)) => read,
+            Ok(Err(e)) | Err(e) => return Some(format!("{e:#}")),
+        };
+        if let Some(problem) = problem {
+            // What it would give are the built-in settings, and with them
+            // another provider.
+            self.emit(UiEvent::Error {
+                message: format!(
+                    "Quill goes on with the settings from before, because user.yaml has a mistake: {problem}"
+                ),
+            });
+            return None;
+        }
+        // Settings does not offer it, and the database is opened at start.
+        config.history = self.settings().config.history.clone();
+        for variable in overruled(&wanted, &config) {
+            self.emit(UiEvent::Toast {
+                kind: ToastKind::Warning,
+                message: format!("{variable} is set and is used instead of what you have saved."),
+            });
+        }
+        let pinned = config.ui.overlay.pinned_translate.clone();
+        let provider = (self.inner.connect)(&config);
+        *self.inner.settings.lock().unwrap() = Arc::new(Settings { config, provider });
+        self.emit(UiEvent::SettingsChanged { pinned });
+        None
     }
 
     // ── Operations ────────────────────────────────────────────────────────
@@ -205,9 +281,6 @@ impl Engine {
     pub(crate) fn context(&self) -> &Arc<dyn ContextProbe> {
         &self.inner.context
     }
-    pub(crate) fn provider(&self) -> &Arc<dyn Provider> {
-        &self.inner.provider
-    }
 
     /// Resolve the active app context. The FFI behind it can block for tens
     /// of ms, so never call this with the state locked.
@@ -219,6 +292,7 @@ impl Engine {
     }
 
     pub async fn execute_mode(&self, mode: String, language: String, source: Source) {
+        let settings = self.settings();
         let op = self.start_primary(&mode, &language, &source);
         self.run_primary(&op, async {
             let ctx = self.resolve_context().await;
@@ -229,11 +303,12 @@ impl Engine {
                 self.modes(),
                 &ctx,
                 &language,
-                &self.config().persona,
+                &settings.config.persona,
                 None,
             )?;
-            let text = streaming::run_single_stream(self, &op, &system, &user).await?;
-            streaming::finalize_result(self, &op, &original, &text, &mode, &language).await
+            let text = streaming::run_single_stream(self, &settings, &op, &system, &user).await?;
+            streaming::finalize_result(self, &settings, &op, &original, &text, &mode, &language)
+                .await
         })
         .await;
     }
@@ -251,6 +326,7 @@ impl Engine {
             }
         };
 
+        let settings = self.settings();
         let total = steps.len();
         let chain_mode = format!("chain:{chain_id}");
         let op = self.start_primary(&chain_mode, &language, &source);
@@ -292,13 +368,22 @@ impl Engine {
                     self.modes(),
                     &ctx,
                     &language,
-                    &self.config().persona,
+                    &settings.config.persona,
                     None,
                 )?;
-                text = streaming::run_single_stream(self, &op, &system, &user).await?;
+                text = streaming::run_single_stream(self, &settings, &op, &system, &user).await?;
             }
 
-            streaming::finalize_result(self, &op, &original, &text, &chain_mode, &language).await
+            streaming::finalize_result(
+                self,
+                &settings,
+                &op,
+                &original,
+                &text,
+                &chain_mode,
+                &language,
+            )
+            .await
         })
         .await;
     }
@@ -392,11 +477,12 @@ impl Engine {
                         self.emit(if s.is_done && s.last_result == last_result {
                             crate::state::UiEvent::ReplaceFailed {
                                 result: text,
-                                message: e.to_string(),
+                                message: format!("{e:#}"),
+                                page: page_of(&e),
                             }
                         } else {
                             crate::state::UiEvent::Error {
-                                message: format!("Your text was not replaced: {e}"),
+                                message: format!("Your text was not replaced: {e:#}"),
                             }
                         });
                     }
@@ -447,42 +533,52 @@ impl Engine {
                 history_flow::export(self, entry_id, format, path).await;
             }
             SaveConfig { form, updates } => {
-                let _w = self.inner.config_write_lock.lock().await;
-                // save_user_config does sync file I/O — run on blocking pool.
-                let result = tokio::task::spawn_blocking(move || {
-                    crate::core::config::save_user_config(updates)
-                })
-                .await;
-                let error = match result {
-                    Ok(Ok(())) => None,
-                    Ok(Err(e)) => Some(format!("{e:#}")),
-                    Err(e) => Some(e.to_string()),
-                };
-                self.emit(crate::state::UiEvent::ConfigSaved { form, error });
+                let error = self.save_settings(updates).await;
+                let is_saved = error.is_none();
+                self.emit(UiEvent::ConfigSaved { form, error });
+                if is_saved && self.welcome_is_due() {
+                    self.emit(UiEvent::Ready);
+                }
             }
             SetLanguage { code } => {
                 // Every run carries its language, so AppState has none to change.
-                self.emit(crate::state::UiEvent::LanguageChanged { code: code.clone() });
-                // Persist to user.yaml under the config write lock.
-                let _w = self.inner.config_write_lock.lock().await;
-                let code_for_task = code;
-                let result = tokio::task::spawn_blocking(move || {
-                    let updates = serde_json::json!({ "language": code_for_task });
-                    crate::core::config::save_user_config(updates)
-                })
-                .await;
-                match result {
-                    Ok(Ok(())) => {}
-                    Ok(Err(e)) => self.emit(crate::state::UiEvent::Error {
+                self.emit(UiEvent::LanguageChanged { code: code.clone() });
+                let updates = serde_json::json!({ "language": code });
+                if let Some(e) = self.save_settings(updates).await {
+                    self.emit(UiEvent::Error {
                         message: format!("Save language failed: {e}"),
-                    }),
-                    Err(e) => self.emit(crate::state::UiEvent::Error {
-                        message: format!("Save language task failed: {e}"),
-                    }),
+                    });
+                }
+            }
+            Welcomed => {
+                if let Err(e) = self.inner.store.set_welcomed() {
+                    tracing::warn!("the user will be told again that Quill is ready: {e:#}");
+                }
+            }
+            OpenSettingsPage { page } => {
+                let opened = tokio::task::spawn_blocking(move || open_page(page)).await;
+                if let Err(e) = opened.map_err(anyhow::Error::from).flatten() {
+                    self.emit(UiEvent::Error {
+                        message: format!("The page could not be opened: {e:#}"),
+                    });
                 }
             }
         }
     }
+}
+
+/// The environment variables that decide instead of what was saved.
+fn overruled(saved: &serde_json::Value, config: &Config) -> Vec<&'static str> {
+    let address = config.base_url.as_deref().unwrap_or_default();
+    [
+        ("provider", config.provider.as_str(), "QUILL_PROVIDER"),
+        ("model", config.model.as_str(), "QUILL_MODEL"),
+        ("base_url", address, "QUILL_BASE_URL"),
+    ]
+    .into_iter()
+    .filter(|(name, used, _)| saved[*name].as_str().is_some_and(|saved| saved != *used))
+    .map(|(_, _, variable)| variable)
+    .collect()
 }
 
 /// Drive `work` until it finishes or `op` stops being current, whichever comes

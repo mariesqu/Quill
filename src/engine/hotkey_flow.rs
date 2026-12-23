@@ -85,6 +85,12 @@ pub async fn handle_hotkey_with_focus(engine: Engine, pre_captured_focus: Option
     let context_fut = tokio::task::spawn_blocking(move || ctx_probe.active_context());
     let (capture, ctx_res) = tokio::join!(capture_fut, context_fut);
     let context = ctx_res.unwrap_or_default();
+    if capture.system_asks {
+        // The card is always on top and takes the keyboard, so it would cover
+        // the question. The next press shows it.
+        tracing::info!("no card: the system is asking for the permission");
+        return;
+    }
     // Only the text itself is shown and sent. A blank one is no text.
     let text = capture.text.trim().to_owned();
     let margins = if text.is_empty() {
@@ -156,6 +162,9 @@ pub async fn handle_hotkey_with_focus(engine: Engine, pre_captured_focus: Option
     // A failed capture looks like an empty selection. Say why on the card, for
     // example that the permission is missing.
     if let Some(message) = capture.failure {
-        engine.emit(UiEvent::Error { message });
+        engine.emit(match capture.page {
+            Some(page) => UiEvent::PermissionMissing { message, page },
+            None => UiEvent::Error { message },
+        });
     }
 }

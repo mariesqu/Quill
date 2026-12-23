@@ -38,6 +38,18 @@ pub fn build() -> Result<WorkspaceWindow> {
     Ok(window)
 }
 
+/// The tab to open when Quill starts, or `None` to stay in the background.
+///
+/// A start by hand must not look as if nothing had happened, at least as long
+/// as the user has not been told how to use Quill. One at login is silent.
+pub fn tab_at_start(at_login: bool, can_be_used: bool, is_new: bool) -> Option<&'static str> {
+    match (at_login, can_be_used) {
+        (true, _) => None,
+        (false, false) => Some("settings"),
+        (false, true) => is_new.then_some("write"),
+    }
+}
+
 /// Intercept the OS close event so the X button hides the window instead
 /// of quitting the app. The tray's "Quit Quill" item is the only path
 /// that terminates the process — this matches user expectation for an
@@ -101,5 +113,22 @@ pub fn bring_to_front(window: &WorkspaceWindow) {
     }
     if let Err(e) = native_window::bring_to_front(window.window(), native_window::Raise::Restore) {
         tracing::debug!("workspace bring_to_front: {e:#}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tab_at_start;
+
+    #[test]
+    fn quill_opens_a_window_only_when_the_user_has_to_see_something() {
+        for is_new in [true, false] {
+            assert_eq!(tab_at_start(false, false, is_new), Some("settings"));
+            for can_be_used in [true, false] {
+                assert_eq!(tab_at_start(true, can_be_used, is_new), None);
+            }
+        }
+        assert_eq!(tab_at_start(false, true, true), Some("write"));
+        assert_eq!(tab_at_start(false, true, false), None);
     }
 }

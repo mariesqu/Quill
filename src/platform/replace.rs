@@ -75,21 +75,20 @@ const FOCUS_SETTLE_DELAY: std::time::Duration = std::time::Duration::from_millis
 /// On macOS this fails without a target, or when the target does not come to
 /// the front. Elsewhere it is [`crate::platform::focus::restore`], a short
 /// wait and [`paste_text`], and a failed restore is only logged.
-pub fn restore_and_paste(text: &str, target: Option<FocusSnapshot>) -> Result<(), String> {
+pub fn restore_and_paste(text: &str, target: Option<FocusSnapshot>) -> anyhow::Result<()> {
     #[cfg(target_os = "macos")]
     {
         use crate::platform::macos::{apps, clipboard};
 
-        let paste = || {
-            let target = target
-                .and_then(crate::platform::focus::target_pid)
-                .ok_or_else(apps::unknown_target)?;
-            crate::platform::permission::request()?;
-            apps::bring_to_front(target)?;
-            std::thread::sleep(FOCUS_SETTLE_DELAY);
-            clipboard::paste_text(text, target)
-        };
-        paste().map_err(|e: anyhow::Error| format!("{e:#}"))
+        let target = target
+            .and_then(crate::platform::focus::target_pid)
+            .ok_or_else(apps::unknown_target)?;
+        // Without a prompt: the text could only be captured with the
+        // permission, so Quill is in the list, and the card says the rest.
+        crate::platform::permission::check()?;
+        apps::bring_to_front(target)?;
+        std::thread::sleep(FOCUS_SETTLE_DELAY);
+        clipboard::paste_text(text, target)
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -99,7 +98,7 @@ pub fn restore_and_paste(text: &str, target: Option<FocusSnapshot>) -> Result<()
             }
         }
         std::thread::sleep(FOCUS_SETTLE_DELAY);
-        paste_text(text)
+        paste_text(text).map_err(anyhow::Error::msg)
     }
 }
 
@@ -137,6 +136,5 @@ impl TextReplace for Replace {
         tokio::task::spawn_blocking(move || restore_and_paste(&text, target))
             .await
             .map_err(|e| anyhow::anyhow!("paste task join error: {e}"))?
-            .map_err(|e| anyhow::anyhow!("{e}"))
     }
 }

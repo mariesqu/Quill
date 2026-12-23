@@ -1,4 +1,4 @@
-#![allow(dead_code)] // save_user_config / config_is_usable live on the lib side for tests
+#![allow(dead_code)] // some helpers live on the lib side for tests
 use anyhow::{Context, Result};
 use dirs::home_dir;
 use serde::{Deserialize, Serialize};
@@ -293,7 +293,18 @@ fn address_of<'a>(provider: &str, base_url: &'a str) -> &'a str {
     }
 }
 
+/// The shortcut when the user has chosen none.
+pub const DEFAULT_SHORTCUT: &str = "Ctrl+Shift+Space";
+
 impl Config {
+    /// The shortcut that opens the card. An empty one means the default.
+    pub fn shortcut(&self) -> &str {
+        match self.hotkey.as_deref().unwrap_or_default().trim() {
+            "" => DEFAULT_SHORTCUT,
+            shortcut => shortcut,
+        }
+    }
+
     /// Where requests go, without a slash at the end.
     pub fn address(&self) -> &str {
         address_of(&self.provider, self.base_url.as_deref().unwrap_or_default())
@@ -375,22 +386,76 @@ impl Default for Config {
 
 /// Load and merge: embedded defaults → user.yaml → env vars.
 pub fn load_config() -> Config {
-    load_config_in(&user_config_dir(), &process_env)
+    Store::default().read().0
 }
 
 fn process_env(name: &str) -> Option<String> {
     std::env::var(name).ok()
 }
 
-/// [`load_config`] from an explicit directory and environment, for tests.
+/// Where the settings of the user are kept. The default is the real place;
+/// tests use a directory and an environment of their own.
+#[derive(Clone)]
+pub struct Store {
+    /// Has `user.yaml`.
+    pub dir: PathBuf,
+    /// The environment, which wins over the file.
+    pub env: fn(&str) -> Option<String>,
+}
+
+impl Default for Store {
+    fn default() -> Self {
+        Self {
+            dir: user_config_dir(),
+            env: process_env,
+        }
+    }
+}
+
+impl Store {
+    /// Merge `updates` into user.yaml.
+    pub fn save(&self, updates: serde_json::Value) -> Result<()> {
+        save_user_config_in(&self.dir, updates, &self.env)
+    }
+
+    /// The settings, and what is wrong with user.yaml. With a mistake in the
+    /// file, the settings are the built-in ones.
+    pub fn read(&self) -> (Config, Option<String>) {
+        read_config_in(&self.dir, &self.env)
+    }
+
+    fn welcomed(&self) -> PathBuf {
+        self.dir.join("welcomed")
+    }
+
+    /// Whether the user has been told that Quill is ready, and how to use it.
+    /// A file of its own, because writing user.yaml would drop its comments.
+    pub fn was_welcomed(&self) -> bool {
+        self.welcomed().exists()
+    }
+
+    pub fn set_welcomed(&self) -> Result<()> {
+        std::fs::create_dir_all(&self.dir)?;
+        std::fs::write(self.welcomed(), "")?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
 fn load_config_in(dir: &Path, env: &dyn Fn(&str) -> Option<String>) -> Config {
+    read_config_in(dir, env).0
+}
+
+/// See [`Store::read`].
+fn read_config_in(dir: &Path, env: &dyn Fn(&str) -> Option<String>) -> (Config, Option<String>) {
+    let mut problem = None;
     let user_path = dir.join("user.yaml");
     // Explicit error handling on user.yaml parse: we intentionally keep the
     // original file on disk if it fails to parse. A silent overwrite (the
     // previous behaviour) would clobber a user's hand-edited config on the
     // next Settings save — catastrophic data loss for something that might
     // just be a stray tab. Instead we log loudly and load defaults; the
-    // caller (save_user_config) will also back up before overwriting.
+    // caller (`Store::save`) will also back up before overwriting.
     let mut user = match std::fs::read_to_string(&user_path) {
         Ok(text) => match serde_yaml::from_str::<serde_yaml::Value>(&text) {
             Ok(mut v) => {
@@ -406,10 +471,17 @@ fn load_config_in(dir: &Path, env: &dyn Fn(&str) -> Option<String>) -> Config {
                     path = %user_path.display(),
                     "user.yaml parse error, using defaults: {e}"
                 );
+                problem = Some(e.to_string());
                 serde_yaml::Value::Null
             }
         },
-        Err(_) => serde_yaml::Value::Null,
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                tracing::error!("user.yaml cannot be read, using defaults: {e}");
+                problem = Some(e.to_string());
+            }
+            serde_yaml::Value::Null
+        }
     };
     // Normalize hand-edited hotkey fields BEFORE merging. Without this, a user
     // who writes `hotkey_palette: null` in user.yaml to disable the palette
@@ -419,7 +491,11 @@ fn load_config_in(dir: &Path, env: &dyn Fn(&str) -> Option<String>) -> Config {
     // actually propagates the clear; main.rs filters empty strings to None.
     // Idempotent, so save-path normalization still works unchanged.
     normalize_hotkey_fields(&mut user);
-    let mut cfg = with_defaults(user);
+    let mut cfg = with_defaults(user).unwrap_or_else(|e| {
+        tracing::error!("merged config failed to deserialize into Config, using defaults: {e}");
+        problem = Some(e.to_string());
+        Config::default()
+    });
 
     // Env var overrides
     if let Some(v) = env("QUILL_PROVIDER") {
@@ -446,20 +522,14 @@ fn load_config_in(dir: &Path, env: &dyn Fn(&str) -> Option<String>) -> Config {
         cfg.api_key_from_env = true;
     }
 
-    cfg
+    (cfg, problem)
 }
 
 /// The settings in `user`, and the built-in ones for the rest.
-fn with_defaults(user: serde_yaml::Value) -> Config {
+fn with_defaults(user: serde_yaml::Value) -> serde_yaml::Result<Config> {
     let defaults: serde_yaml::Value =
         serde_yaml::from_str(DEFAULT_YAML).unwrap_or(serde_yaml::Value::Null);
-    match serde_yaml::from_value(merge_yaml(defaults, user)) {
-        Ok(c) => c,
-        Err(e) => {
-            tracing::error!("merged config failed to deserialize into Config, using defaults: {e}");
-            Config::default()
-        }
-    }
+    serde_yaml::from_value(merge_yaml(defaults, user))
 }
 
 const KEY_OWNER: &str = "api_key_for";
@@ -515,12 +585,7 @@ fn write_key_owner(path: &Path, text: &str, named: &serde_yaml::Value) -> Result
     write_private(&path, &new)
 }
 
-pub fn save_user_config(updates: serde_json::Value) -> Result<()> {
-    save_user_config_in(&user_config_dir(), updates, &process_env)
-}
-
-/// [`save_user_config`] on an explicit directory and environment, so tests
-/// never touch the real `~/.quill`.
+/// See [`Store::save`].
 fn save_user_config_in(
     dir: &Path,
     updates: serde_json::Value,
@@ -588,7 +653,7 @@ fn save_user_config_in(
             map.remove(KEY_OWNER);
         }
     } else if text_in(&updates_yaml, KEY_OWNER).is_empty() {
-        let saved = with_defaults(existing.clone());
+        let saved = with_defaults(existing.clone()).unwrap_or_default();
         let chosen = |name: &str, variable: &str, saved: String| {
             // An empty text clears the setting; it is not a missing one.
             let new = updates_yaml.get(name).and_then(|new| new.as_str());

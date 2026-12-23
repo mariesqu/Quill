@@ -1,12 +1,15 @@
-//! The rules behind the Settings tab, as plain data: what may be saved, what
-//! has to be written to user.yaml for it, and what needs a restart.
+//! The rules behind the Settings tab, as plain data: what may be saved, and
+//! what has to be written to user.yaml for it.
 //!
 //! Only values that were changed are written. Everything else in user.yaml
 //! stays as the user wrote it.
 
 use serde_json::{json, Map, Value};
 
-use crate::core::config::{default_address, key_owner, provider_id, Config, ThemeChoice};
+use crate::core::config::{
+    default_address, key_owner, provider_id, Config, ThemeChoice, DEFAULT_SHORTCUT,
+};
+use crate::platform::hotkey;
 
 /// The ids of the providers, and their names.
 pub const PROVIDERS: [(&str, &str); 5] = [
@@ -16,9 +19,6 @@ pub const PROVIDERS: [(&str, &str); 5] = [
     ("claude-cli", "Claude CLI"),
     ("generic", "Other (OpenAI-compatible)"),
 ];
-
-/// What `main` registers when no shortcut is set.
-const DEFAULT_SHORTCUT: &str = "Ctrl+Shift+Space";
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Values {
@@ -42,8 +42,6 @@ pub struct Problems {
 }
 
 pub struct Settings {
-    /// What this process was started with.
-    running: Values,
     /// What user.yaml has. The key itself is never kept here.
     saved: Values,
     /// The [`key_owner`] of the saved key, if there is one.
@@ -51,7 +49,6 @@ pub struct Settings {
     /// QUILL_API_KEY is set. It is used for every provider, and instead of any
     /// saved key.
     key_from_env: bool,
-    new_key: bool,
 }
 
 pub fn needs_key(provider: &str) -> bool {
@@ -76,17 +73,12 @@ pub fn model_example(provider: &str) -> &'static str {
 impl Settings {
     pub fn new(config: &Config) -> Self {
         let provider = provider_id(&config.provider);
-        let shortcut = config.hotkey.as_deref().unwrap_or_default().trim();
         let pinned = &config.ui.overlay.pinned_translate;
         let values = Values {
             provider: provider.into(),
             model: config.model.clone(),
             server: config.base_url.clone().unwrap_or_default(),
-            shortcut: if shortcut.is_empty() {
-                DEFAULT_SHORTCUT.into()
-            } else {
-                shortcut.into()
-            },
+            shortcut: config.shortcut().into(),
             translate: [pinned.a.clone(), pinned.b.clone()],
             theme: config.ui.theme,
             api_key: String::new(),
@@ -96,11 +88,9 @@ impl Settings {
         let owner = config.api_key_for.clone();
         let owner = owner.or_else(|| (has_key && !config.api_key_from_env).then(owner_here));
         Self {
-            running: values.clone(),
             saved: values,
             key_owner: owner,
             key_from_env: has_key && config.api_key_from_env,
-            new_key: false,
         }
     }
 
@@ -210,6 +200,13 @@ impl Settings {
         (!updates.is_empty()).then_some(Value::Object(updates))
     }
 
+    /// The shortcut in `form`, and whether it is another one than before.
+    pub fn shortcut_of(&self, form: &Values) -> (String, bool) {
+        let shortcut = self.clean(form).shortcut;
+        let is_new = shortcut != self.saved.shortcut;
+        (shortcut, is_new)
+    }
+
     /// The address that `values` lead to. None in the file means that of the
     /// provider.
     fn address(values: &Values) -> &str {
@@ -250,36 +247,13 @@ impl Settings {
         clean
     }
 
-    /// `form` is in user.yaml now. Returns what to tell the user.
-    pub fn was_saved(&mut self, form: &Values) -> String {
+    /// `form` is in user.yaml now.
+    pub fn was_saved(&mut self, form: &Values) {
         let mut saved = self.clean(form);
         if !std::mem::take(&mut saved.api_key).is_empty() {
-            self.new_key = true;
             self.key_owner = Some(key_owner(&saved.provider, &saved.server));
         }
         self.saved = saved;
-        let (new, old) = (&self.saved, &self.running);
-        let provider = new.provider != old.provider;
-        let changed = [
-            (provider, "provider"),
-            (new.model != old.model, "model"),
-            (
-                !provider && Self::address(new) != Self::address(old),
-                "server address",
-            ),
-            (self.new_key, "API key"),
-            (new.shortcut != old.shortcut, "shortcut"),
-            (new.translate != old.translate, "translations"),
-        ];
-        let changed: Vec<&str> = changed.iter().filter(|c| c.0).map(|c| c.1).collect();
-        match changed.split_last() {
-            None => "Saved.".into(),
-            Some((last, [])) => format!("Saved. Restart Quill to use the new {last}."),
-            Some((last, rest)) => format!(
-                "Saved. Restart Quill to use the new {} and {last}.",
-                rest.join(", ")
-            ),
-        }
     }
 }
 
@@ -297,8 +271,7 @@ fn check_shortcut(spec: &str) -> Result<(), String> {
     if spec.is_empty() {
         return Ok(()); // the default one
     }
-    let hotkey = crate::platform::hotkey::parse_hotkey_spec(spec)
-        .map_err(|_| "Write it like Ctrl+Shift+Space.".to_string())?;
+    let hotkey = hotkey::parse_hotkey_spec(spec).map_err(|_| hotkey::FORMAT.to_string())?;
     let is_function_key = spec
         .rsplit(['+', '-'])
         .next()
@@ -334,11 +307,10 @@ mod tests {
 
     #[test]
     fn an_unchanged_form_writes_nothing() {
-        let mut s = settings("openrouter");
+        let s = settings("openrouter");
         let form = s.values();
         assert_eq!(s.check(&form), Problems::default());
         assert_eq!(s.updates(&form), None);
-        assert_eq!(s.was_saved(&form), "Saved.");
     }
 
     #[test]
@@ -361,11 +333,11 @@ mod tests {
     }
 
     #[test]
-    fn a_theme_is_written_alone_and_needs_no_restart() {
+    fn a_theme_is_written_alone() {
         let mut s = settings("openrouter");
         let dark = with(&s, |f| f.theme = ThemeChoice::Dark);
         assert_eq!(s.updates(&dark), Some(json!({ "ui": { "theme": "dark" } })));
-        assert_eq!(s.was_saved(&dark), "Saved.");
+        s.was_saved(&dark);
         assert_eq!(s.values().theme, ThemeChoice::Dark);
         let both = with(&s, |f| {
             f.theme = ThemeChoice::System;
@@ -430,11 +402,12 @@ mod tests {
         let form = with(&s, |f| f.server = "http://nas:11434".into());
         let updates = json!({ "base_url": "http://nas:11434" });
         assert_eq!(s.updates(&form), Some(updates));
-        let text = "Saved. Restart Quill to use the new server address.";
-        assert_eq!(s.was_saved(&form), text);
+        s.was_saved(&form);
         assert_eq!(s.values().server, "http://nas:11434");
         let back = with(&s, |f| f.server = "http://localhost:11434".into());
-        assert_eq!(s.was_saved(&back), "Saved.", "as this run already has it");
+        assert_ne!(s.updates(&back), None);
+        s.was_saved(&back);
+        assert_eq!(s.updates(&back), None);
     }
 
     #[test]
@@ -555,26 +528,18 @@ mod tests {
     }
 
     #[test]
-    fn a_restart_is_asked_for_only_what_differs_from_this_run() {
+    fn what_was_saved_is_what_the_next_change_is_compared_with() {
         let mut s = settings("openrouter");
-        let form = with(&s, |f| f.model = "x".into());
-        let one = "Saved. Restart Quill to use the new model.";
-        assert_eq!(s.was_saved(&form), one);
         let form = with(&s, |f| {
-            f.shortcut = "Alt+Q".into();
+            f.shortcut = " Alt+Q ".into();
             f.api_key = "k".into();
         });
-        assert_eq!(
-            s.was_saved(&form),
-            "Saved. Restart Quill to use the new model, API key and shortcut."
-        );
-        let form = with(&s, |f| {
-            f.model = "m".into();
-            f.shortcut = "Ctrl+Shift+Space".into();
-        });
-        assert_eq!(
-            s.was_saved(&form),
-            "Saved. Restart Quill to use the new API key."
-        );
+        assert_eq!(s.shortcut_of(&form), ("Alt+Q".into(), true));
+        s.was_saved(&form);
+        assert_eq!(s.shortcut_of(&form), ("Alt+Q".into(), false));
+        assert_eq!(s.values().api_key, "", "it is not kept");
+        assert_eq!(s.updates(&s.values()), None);
+        let empty = with(&s, |f| f.shortcut = "".into());
+        assert_eq!(s.shortcut_of(&empty), (DEFAULT_SHORTCUT.into(), true));
     }
 }

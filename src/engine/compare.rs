@@ -16,6 +16,7 @@ pub async fn compare_modes(
     language: String,
     source: Source,
 ) {
+    let settings = engine.settings();
     let op = engine.start_primary("compare", &language, &source);
     let work = async {
         let ctx = engine.resolve_context().await;
@@ -27,7 +28,7 @@ pub async fn compare_modes(
                 engine.modes(),
                 &ctx,
                 &language,
-                &engine.config().persona,
+                &settings.config.persona,
                 None,
             )
         };
@@ -37,8 +38,8 @@ pub async fn compare_modes(
         let ((sys_a, usr_a), (sys_b, usr_b)) =
             both(&mode_a, prompt(&mode_a), &mode_b, prompt(&mode_b))?;
         let (result_a, result_b) = tokio::join!(
-            streaming::run_silent_stream(&engine, &sys_a, &usr_a),
-            streaming::run_silent_stream(&engine, &sys_b, &usr_b),
+            streaming::run_silent_stream(&settings, &sys_a, &usr_a),
+            streaming::run_silent_stream(&settings, &sys_b, &usr_b),
         );
         let (result_a, result_b) = both(&mode_a, result_a, &mode_b, result_b)?;
 

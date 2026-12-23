@@ -5,8 +5,10 @@
 //! These two enums are the ONLY communication surface between the two sides.
 #![allow(dead_code)] // Some UiEvent / UiCommand variants are fired only by optional flows
 
+use crate::core::config::PinnedTranslate;
 use crate::core::history::{HistoryEntry, HistoryRow};
 use crate::platform::context::AppContext;
+use crate::platform::permission::SettingsPage;
 
 #[derive(Debug, Clone)]
 pub struct Suggestion {
@@ -95,6 +97,13 @@ pub enum UiEvent {
         message: String,
     },
 
+    /// macOS does not let Quill do what the user asked for. `page` is where
+    /// they can allow it.
+    PermissionMissing {
+        message: String,
+        page: SettingsPage,
+    },
+
     /// A page of the latest search: the start of the list, or the entries to
     /// `append`. `more` of them can be asked for.
     HistoryPage {
@@ -125,6 +134,13 @@ pub enum UiEvent {
         /// Why it failed.
         error: Option<String>,
     },
+    /// The next run uses the settings that were saved. The windows have to
+    /// know these of them.
+    SettingsChanged {
+        pinned: PinnedTranslate,
+    },
+    /// Quill can be used, and the user has not been told so yet.
+    Ready,
     /// The answers are written in another language from now on.
     LanguageChanged {
         code: String,
@@ -138,6 +154,8 @@ pub enum UiEvent {
     ReplaceFailed {
         result: String,
         message: String,
+        /// Where the user can allow it, if that is why.
+        page: Option<SettingsPage>,
     },
     /// User-initiated cancel of a stream (single, compare). Tutor cancels do NOT
     /// use this — a tutor flow runs AFTER `finalize_result` has latched
@@ -209,7 +227,8 @@ pub enum UiCommand {
         format: String,
         path: std::path::PathBuf,
     },
-    /// Merge `updates` into user.yaml. Answered by `ConfigSaved`.
+    /// Merge `updates` into user.yaml and use them from the next run on.
+    /// Answered by `ConfigSaved`.
     SaveConfig {
         form: Form,
         updates: serde_json::Value,
@@ -218,6 +237,12 @@ pub enum UiCommand {
     /// user.yaml, and `UiEvent::LanguageChanged` tells both windows.
     SetLanguage {
         code: String,
+    },
+    /// The user was told that Quill is ready. Once is enough.
+    Welcomed,
+    /// Show a page of the system settings.
+    OpenSettingsPage {
+        page: SettingsPage,
     },
 }
 

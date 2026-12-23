@@ -60,26 +60,26 @@ extern "C" {
     fn CFGetTypeID(value: &CFType) -> usize;
 }
 
+/// The answer of this moment: nothing here keeps it, so a permission that was
+/// given a second ago counts for the next shortcut.
 pub fn is_trusted() -> bool {
     // SAFETY: takes no arguments and may be called from any thread.
     unsafe { AXIsProcessTrusted() != 0 }
 }
 
-/// Like [`is_trusted`], but the first call of the process also shows the
-/// system's permission prompt when the permission is missing.
-pub fn is_trusted_or_prompt_once() -> bool {
-    static PROMPTED: AtomicBool = AtomicBool::new(false);
-    if is_trusted() {
-        return true;
-    }
-    if PROMPTED.swap(true, Ordering::AcqRel) {
+/// Show the system's question for the permission, which also puts Quill into
+/// the list of its page. Does nothing after the first call of the process.
+/// Returns whether the user is being asked now.
+pub fn ask_once() -> bool {
+    static ASKED: AtomicBool = AtomicBool::new(false);
+    if ASKED.swap(true, Ordering::AcqRel) {
         return false;
     }
     // SAFETY: a constant string exported by the framework.
     let key = unsafe { kAXTrustedCheckOptionPrompt };
     let options = CFDictionary::<CFString, CFBoolean>::from_slices(&[key], &[CFBoolean::new(true)]);
     // SAFETY: the options dictionary has the documented key and value types.
-    unsafe { AXIsProcessTrustedWithOptions(Some(options.as_opaque())) != 0 }
+    unsafe { AXIsProcessTrustedWithOptions(Some(options.as_opaque())) == 0 }
 }
 
 /// An `AXUIElementRef`.

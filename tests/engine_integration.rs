@@ -12,12 +12,13 @@ use common::fakes::{
     GatedContext, ProviderCall,
 };
 
-use quill::core::config::Config;
+use quill::core::config::{Config, Store};
 use quill::core::modes::{ChainConfig, ModeConfig};
 use quill::engine::Engine;
-use quill::platform::traits::{ContextProbe, TextCapture, TextReplace};
+use quill::platform::permission::SettingsPage;
+use quill::platform::traits::{CaptureResult, ContextProbe, TextCapture, TextReplace};
 use quill::providers::Provider;
-use quill::state::{AppState, FocusSnapshot, Source, ToastKind, UiCommand, UiEvent};
+use quill::state::{AppState, FocusSnapshot, Form, Source, ToastKind, UiCommand, UiEvent};
 
 /// Process-wide async mutex that serialises all `handle_hotkey` calls across
 /// parallel integration tests. `HOTKEY_BUSY` is a process-level static, so
@@ -443,6 +444,38 @@ async fn a_failed_capture_says_why_on_the_card() {
     }
 }
 
+/// The first time, macOS asks for the permission itself. The card would cover
+/// the question; it follows with the next press.
+#[tokio::test]
+async fn the_card_never_covers_the_question_of_the_system() {
+    let asked = CaptureResult {
+        system_asks: true,
+        ..CaptureResult::default()
+    };
+    let refused = CaptureResult {
+        failure: Some("turn on Quill".into()),
+        page: Some(SettingsPage::Accessibility),
+        ..CaptureResult::default()
+    };
+    for (capture, cards) in [(asked, 0), (refused, 1)] {
+        let mut h = build_harness(
+            Arc::new(FakeCapture::returning(capture)),
+            Arc::new(FakeContext::default()),
+            Arc::new(FakeProvider::with_chunks(Vec::<String>::new())),
+        );
+        call_handle_hotkey(h.engine.clone()).await;
+        let events = drain_events(&mut h.rx).await;
+        assert_eq!(events.len(), 2 * cards, "{events:?}");
+        if let Some(event) = events.last() {
+            let page = SettingsPage::Accessibility;
+            assert!(matches!(
+                event,
+                UiEvent::PermissionMissing { message, page: p } if message == "turn on Quill" && *p == page
+            ));
+        }
+    }
+}
+
 /// A Replace with only some of the changes of the result.
 fn replace_with(chosen: &str) -> UiCommand {
     let chosen = Some(chosen.into());
@@ -548,7 +581,7 @@ async fn failed_replace_returns_the_result_with_the_reason() {
             &events[..],
             [
                 UiEvent::DismissOverlay,
-                UiEvent::ReplaceFailed { result, message },
+                UiEvent::ReplaceFailed { result, message, page: None },
             ] if result == "Hola mundo" && message == "the app you were using has quit"
         ),
         "{events:?}"
@@ -1456,4 +1489,256 @@ async fn broken_tutor_stream_is_reported_and_keeps_the_primary_result() {
     );
     assert!(t.ui.done && t.state().is_done);
     assert_eq!(t.state().last_result, "primary");
+}
+
+// ── Saved settings ──────────────────────────────────────────────────────────
+
+/// A directory for `user.yaml`, removed on drop.
+struct TempDir(std::path::PathBuf);
+
+impl TempDir {
+    fn new() -> Self {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let name = format!("quill-settings-{}-{n}", std::process::id());
+        let dir = std::env::temp_dir().join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn no_env(_: &str) -> Option<String> {
+    None
+}
+
+/// What a provider that was made for `config` sends, and where.
+fn describe(config: &Config) -> String {
+    let key = config.api_key.as_deref().unwrap_or("no key");
+    format!(
+        "{} {} {key} {}",
+        config.provider,
+        config.model,
+        config.address()
+    )
+}
+
+const OPENROUTER: &str = "provider: openrouter\nmodel: one\napi_key: sk-or\n";
+
+/// A `Live` that was started with this user.yaml. The providers of settings
+/// that are saved later answer with their description, and at once.
+fn started_with(yaml: &str, env: fn(&str) -> Option<String>) -> (Live, TempDir) {
+    let dir = TempDir::new();
+    std::fs::write(dir.0.join("user.yaml"), yaml).unwrap();
+    (started_in(&dir, env), dir)
+}
+
+fn started_in(dir: &TempDir, env: fn(&str) -> Option<String>) -> Live {
+    let store = Store {
+        dir: dir.0.clone(),
+        env,
+    };
+    let (mut config, problem) = store.read();
+    assert_eq!(problem, None);
+    config.history.enabled = false;
+    let mut t = Live::with(config, Arc::new(FakeContext::default()));
+    t.h.engine = t.h.engine.stored_in(store, |config| {
+        Arc::new(FakeProvider::with_chunks([describe(config)]))
+    });
+    t
+}
+
+impl Live {
+    async fn save(&mut self, form: Form, updates: serde_json::Value) -> Vec<UiEvent> {
+        let command = UiCommand::SaveConfig { form, updates };
+        within("the save", self.h.engine.handle_command(command)).await;
+        self.events().await
+    }
+
+    /// Run a mode, and return its answer.
+    async fn answer(&mut self) -> String {
+        within("the run", self.h.engine.handle_command(mode("rewrite"))).await;
+        self.events().await;
+        std::mem::take(&mut self.ui.result)
+    }
+}
+
+fn is_saved(events: &[UiEvent]) -> bool {
+    let saved = |e: &UiEvent| matches!(e, UiEvent::ConfigSaved { error: None, .. });
+    events.iter().any(saved)
+}
+
+#[tokio::test]
+async fn a_running_answer_keeps_its_provider_and_the_next_one_has_the_new() {
+    let (mut t, _dir) = started_with(OPENROUTER, no_env);
+    let running = t.spawn(chain());
+    let first = t.call().await;
+    let updates = serde_json::json!({
+        "provider": "openai", "model": "two", "api_key": "sk-ai",
+        "ui": { "overlay": { "pinned_translate": { "a": "ja" } } },
+    });
+    let events = t.save(Form::Settings, updates).await;
+    assert!(is_saved(&events), "{events:?}");
+    let has_pinned = |e: &UiEvent| matches!(e, UiEvent::SettingsChanged { pinned } if (&*pinned.a, &*pinned.b) == ("ja", "fr"));
+    assert!(events.iter().any(has_pinned));
+
+    // Both steps go to the provider that the text was sent to first.
+    first.complete("step");
+    t.call().await.complete("from the old one");
+    running.await.unwrap();
+    t.events().await;
+    assert_eq!(t.ui.result, "from the old one");
+
+    let new = "openai two sk-ai https://api.openai.com/v1";
+    assert_eq!(t.answer().await, new);
+    t.no_provider_call().await;
+    // Both sides of a comparison.
+    t.h.engine
+        .handle_command(compare("rewrite", "translate"))
+        .await;
+    let events = t.events().await;
+    let compared = format!("compared {new} | {new}");
+    assert!(trace(&events).contains(&compared), "{events:?}");
+}
+
+#[tokio::test]
+async fn a_key_is_used_at_once_and_only_for_its_owner() {
+    let (mut t, dir) = started_with(OPENROUTER, no_env);
+    for (updates, answer) in [
+        (
+            serde_json::json!({ "provider": "openai" }),
+            "openai one no key https://api.openai.com/v1",
+        ),
+        (
+            serde_json::json!({ "provider": "openrouter" }),
+            "openrouter one sk-or https://openrouter.ai/api/v1",
+        ),
+        (
+            serde_json::json!({ "base_url": "https://proxy.example/v1" }),
+            "openrouter one no key https://proxy.example/v1",
+        ),
+        (
+            serde_json::json!({ "api_key": "sk-proxy" }),
+            "openrouter one sk-proxy https://proxy.example/v1",
+        ),
+    ] {
+        t.save(Form::Settings, updates).await;
+        assert_eq!(t.answer().await, answer);
+    }
+    let file = std::fs::read_to_string(dir.0.join("user.yaml")).unwrap();
+    assert!(file.contains("api_key_for: openrouter https://proxy.example"));
+}
+
+#[tokio::test]
+async fn the_environment_wins_over_what_is_saved() {
+    let env = |name: &str| match name {
+        "QUILL_MODEL" => Some("from-env".to_string()),
+        "QUILL_API_KEY" => Some("env-key".to_string()),
+        _ => None,
+    };
+    let (mut t, _dir) = started_with(OPENROUTER, env);
+    let updates = serde_json::json!({ "provider": "openai", "model": "two" });
+    let events = t.save(Form::Settings, updates).await;
+    assert!(is_saved(&events));
+    let warned: Vec<String> = trace(&events)
+        .into_iter()
+        .filter(|e| e.starts_with("toast Warning"))
+        .collect();
+    assert_eq!(warned.len(), 1, "{events:?}");
+    assert!(
+        warned[0].contains("QUILL_MODEL is set"),
+        "and not its value"
+    );
+    let answer = "openai from-env env-key https://api.openai.com/v1";
+    assert_eq!(t.answer().await, answer);
+}
+
+#[tokio::test]
+async fn voice_and_tutor_work_from_the_next_run_on() {
+    let dir = TempDir::new();
+    let store = Store {
+        dir: dir.0.clone(),
+        env: no_env,
+    };
+    let mut config = test_config();
+    config.history.enabled = true;
+    let mut t = Live::with(config, Arc::new(FakeContext::default()));
+    let (provider, calls) = ControlledProvider::new();
+    let provider: Arc<dyn Provider> = Arc::new(provider);
+    t.h.engine = t.h.engine.stored_in(store, move |_| provider.clone());
+    t.calls = calls;
+
+    let voice = serde_json::json!({ "persona": { "enabled": true, "style": "Like a pirate" } });
+    t.save(Form::Voice, voice).await;
+    let run = t.spawn(mode("rewrite"));
+    let call = t.call().await;
+    assert!(call.system.contains("Like a pirate"), "{}", call.system);
+    call.complete("Arr");
+    run.await.unwrap();
+
+    let explain = |engine: Engine| {
+        let text = || "text".to_string();
+        let work = quill::engine::tutor_flow::explain_entry;
+        tokio::spawn(work(engine, 0, text(), text(), text(), text()))
+    };
+    explain(t.h.engine.clone()).await.unwrap();
+    t.no_provider_call().await;
+    let on = serde_json::json!({ "tutor": { "enabled": true } });
+    t.save(Form::Tutor, on).await;
+    let explained = explain(t.h.engine.clone());
+    t.call().await.complete("Because");
+    explained.await.unwrap();
+    let events = t.events().await;
+    let is_text =
+        |e: &UiEvent| matches!(e, UiEvent::TutorExplanation { text, .. } if text == "Because");
+    assert!(events.iter().any(is_text), "{events:?}");
+}
+
+/// The built-in settings, which a start would use, have another provider.
+#[tokio::test]
+async fn a_mistake_in_the_file_never_sends_a_text_elsewhere() {
+    let (mut t, dir) = started_with("provider: ollama\nmodel: local\n", no_env);
+    t.save(Form::Settings, serde_json::json!({ "model": "mine" }))
+        .await;
+    let mine = "ollama mine no key http://localhost:11434";
+    assert_eq!(t.answer().await, mine);
+    let path = dir.0.join("user.yaml");
+    let file = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, format!("{file}stream: [oops]\n")).unwrap();
+    let events = t
+        .save(Form::Settings, serde_json::json!({ "model": "x" }))
+        .await;
+    let says_why = |e: &UiEvent| matches!(e, UiEvent::Error { message } if message.contains("user.yaml has a mistake"));
+    assert!(events.iter().any(says_why), "{events:?}");
+    assert_eq!(t.answer().await, mine);
+}
+
+#[tokio::test]
+async fn the_user_is_told_once_that_quill_is_ready() {
+    let (mut t, dir) = started_with("provider: openai\n", no_env);
+    let is_ready = |events: &[UiEvent]| events.iter().any(|e| matches!(e, UiEvent::Ready));
+    let model = |name: &str| serde_json::json!({ "model": name });
+    assert!(!t.h.engine.welcome_is_due(), "a key is missing");
+    assert!(!is_ready(&t.save(Form::Settings, model("a")).await));
+    let key = serde_json::json!({ "api_key": "sk" });
+    let events = t.save(Form::Settings, key).await;
+    let last = events.last();
+    assert!(
+        matches!(last, Some(UiEvent::Ready)),
+        "after the answer: {events:?}"
+    );
+    // Until a window has shown it.
+    assert!(is_ready(&t.save(Form::Settings, model("b")).await));
+    t.h.engine.handle_command(UiCommand::Welcomed).await;
+    assert!(!is_ready(&t.save(Form::Settings, model("c")).await));
+
+    // Also after the next start.
+    assert!(!started_in(&dir, no_env).h.engine.welcome_is_due());
+    std::fs::remove_file(dir.0.join("welcomed")).unwrap();
+    assert!(started_in(&dir, no_env).h.engine.welcome_is_due());
 }

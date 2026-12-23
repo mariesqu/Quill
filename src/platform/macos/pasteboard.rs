@@ -30,6 +30,7 @@ use objc2_foundation::{NSArray, NSData, NSObjectProtocol, NSString};
 
 use super::keys;
 use crate::core::clipboard::mute_default;
+use crate::platform::permission::{Missing, SettingsPage};
 
 /// Longest wait of a worker for the data of all types together.
 pub const READ_TIMEOUT: Duration = Duration::from_millis(300);
@@ -225,10 +226,15 @@ const ACCESS_SETTING: &str = "System Settings > Privacy & Security > Paste from 
 
 fn no_access() -> anyhow::Error {
     // The place comes first: a toast cuts long messages off.
-    anyhow!(
+    access_error(format!(
         "{ACCESS_SETTING}: always allow Quill, \
          so that it can read the clipboard and put it back"
-    )
+    ))
+}
+
+fn access_error(message: String) -> anyhow::Error {
+    let page = SettingsPage::Pasteboard;
+    Missing { page, message }.into()
 }
 
 fn build_item(
@@ -350,10 +356,10 @@ fn read(name: &str, outline: &Outline, wanted: &[Wanted]) -> Result<Vec<Option<V
     let stuck = || {
         if outline.asks {
             // Nothing tells the two apart.
-            anyhow!(
+            access_error(format!(
                 "no answer. Either the app it was copied from hangs, or macOS is asking whether \
                  Quill may read the clipboard. To allow that for good: {ACCESS_SETTING}"
-            )
+            ))
         } else {
             anyhow!("the app it was copied from is not answering")
         }
@@ -523,5 +529,7 @@ pub mod testing {
         let error = asks(NSPasteboardAccessBehavior::AlwaysDeny).unwrap_err();
         let place = "System Settings > Privacy & Security > Paste from Other Apps";
         assert!(error.to_string().starts_with(place), "{error}");
+        let page = crate::platform::permission::page_of(&error);
+        assert_eq!(page, Some(SettingsPage::Pasteboard));
     }
 }

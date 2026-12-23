@@ -1,6 +1,8 @@
 //! The floating card as a user meets it: engine events go in, keys and the
 //! wheel act on it, and commands to the engine come out.
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -13,6 +15,9 @@ use super::headless::*;
 use super::{AppBridge, CardBridge, CardPhase, OverlayWindow, WorkspaceWindow};
 use crate::core::config::Config;
 use crate::core::modes::load_modes;
+use crate::platform::hotkey::testing::Keyboard;
+use crate::platform::hotkey::HotkeyService;
+use crate::platform::permission::SettingsPage;
 use crate::state::{AppState, Suggestion, ToastKind, UiCommand, UiEvent};
 
 pub(super) struct Ui {
@@ -21,6 +26,7 @@ pub(super) struct Ui {
     card: SharedCard,
     state: Arc<Mutex<AppState>>,
     commands: mpsc::UnboundedReceiver<UiCommand>,
+    pub(super) keyboard: Keyboard,
 }
 
 impl Ui {
@@ -29,6 +35,10 @@ impl Ui {
     }
 
     pub(super) fn with_config(config: Config) -> Self {
+        Self::with_keyboard(config, Keyboard::default())
+    }
+
+    pub(super) fn with_keyboard(config: Config, keyboard: Keyboard) -> Self {
         init();
         let workspace = WorkspaceWindow::new().unwrap();
         let overlay = super::overlay_window::build().unwrap();
@@ -43,6 +53,9 @@ impl Ui {
             state.clone(),
             tx,
             &config,
+            Rc::new(RefCell::new(HotkeyService::with(Box::new(
+                keyboard.clone(),
+            )))),
         );
         Self {
             overlay,
@@ -50,6 +63,7 @@ impl Ui {
             card,
             state,
             commands,
+            keyboard,
         }
     }
 
@@ -529,6 +543,77 @@ fn an_error_stays_until_it_is_dismissed_and_an_info_fades() {
     assert!(!ui.bridge().get_notice().visible);
 }
 
+fn no_permission() -> UiEvent {
+    let place = "System Settings > Privacy & Security > Device Control and Data Access";
+    UiEvent::PermissionMissing {
+        message: format!("{place}: turn on Quill, so that it can read and replace text"),
+        page: SettingsPage::Accessibility,
+    }
+}
+
+#[test]
+fn a_missing_permission_has_a_button_that_opens_its_page() {
+    const PAGE: &str = "OpenSettingsPage { page: Accessibility }";
+    let mut ui = Ui::with_capture("");
+    let without = ui.overlay.get_card_height();
+    ui.apply(no_permission());
+    let notice = ui.bridge().get_notice();
+    assert!(notice.has_page && !notice.fades);
+    assert!(notice.detail.contains("Device Control and Data Access"));
+    ui.look();
+    let height = ui.overlay.get_card_height();
+    assert!(height > without + 60.0, "the text and the button have room");
+
+    // With the mouse, wherever it is, and once.
+    let mut y = 60.0;
+    while ui.sent_page().is_none() && y < height {
+        drag(&ui.overlay, (60.0, y), (60.0, y));
+        y += 8.0;
+    }
+    assert!(y < height, "there is a button");
+    ui.sent();
+
+    // With the keyboard. The card is empty, so it makes way for the page.
+    let found = (1..8).any(|tabs| {
+        ui.capture("");
+        ui.apply(no_permission());
+        ui.look();
+        (0..tabs).for_each(|_| ui.press(Key::Tab));
+        ui.press(Key::Space);
+        ui.sent_page().is_some()
+    });
+    assert!(found);
+
+    // A result stays on the screen.
+    let mut ui = Ui::with_result("result");
+    ui.apply(UiEvent::ReplaceFailed {
+        result: "result".into(),
+        message: "not allowed".into(),
+        page: Some(SettingsPage::Accessibility),
+    });
+    ui.bridge().invoke_open_page();
+    assert_eq!(ui.sent(), [PAGE]);
+    // Other messages have no button.
+    ui.apply(UiEvent::Error {
+        message: "lost".into(),
+    });
+    assert!(!ui.bridge().get_notice().has_page);
+    ui.bridge().invoke_open_page();
+    assert!(ui.sent().is_empty());
+}
+
+impl Ui {
+    /// Whether the button of an empty card was pressed since the last call.
+    fn sent_page(&mut self) -> Option<()> {
+        let sent = self.sent();
+        let at = sent
+            .iter()
+            .position(|c| c.starts_with("OpenSettingsPage"))?;
+        assert_eq!(sent[at - 1], "Dismiss", "it would cover the page");
+        Some(())
+    }
+}
+
 #[test]
 fn every_fading_message_gets_its_full_time() {
     let ui = Ui::with_capture("text");
@@ -567,6 +652,7 @@ fn a_failed_replace_brings_the_result_back() {
     ui.apply(UiEvent::ReplaceFailed {
         result: "result".into(),
         message: "the app has quit".into(),
+        page: None,
     });
     assert_eq!(ui.bridge().get_phase(), CardPhase::Finished);
     assert_eq!(ui.shown(), "result");
@@ -751,6 +837,7 @@ fn a_change_is_undone_and_made_again_with_the_keyboard() {
     ui.apply(UiEvent::ReplaceFailed {
         result: chosen.clone(),
         message: "the app has quit".into(),
+        page: None,
     });
     ui.look();
     assert_eq!(ui.count(), "5 of 6 changes", "the choice is not lost");
@@ -1110,9 +1197,7 @@ fn pictures() {
             anchor_rect: None,
         });
         save("ready");
-        ui.apply(UiEvent::Error {
-            message: "System Settings > Privacy & Security > Accessibility: turn on Quill, so that it can read and replace text".into(),
-        });
+        ui.apply(no_permission());
         save("permission");
         ui.start();
         ui.stream_text(&result[..102]);
@@ -1125,6 +1210,7 @@ fn pictures() {
         ui.apply(UiEvent::ReplaceFailed {
             result: result.into(),
             message: "the app you were using has quit".into(),
+            page: None,
         });
         save("replace-failed");
         ui.start();

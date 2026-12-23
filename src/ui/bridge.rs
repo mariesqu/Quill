@@ -14,12 +14,15 @@
 //! - **Workspace**: a normal window for everything that needs more room. What
 //!   it shows is decided in `workspace`.
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use tokio::sync::mpsc;
 
 use crate::core::config::ThemeChoice;
+use crate::platform::hotkey::HotkeyService;
 use crate::platform::traits::ScreenRect;
 use crate::platform::{screen, window as native_window};
 use crate::state::{AppState, Form, UiCommand, UiEvent};
@@ -82,6 +85,8 @@ fn show_theme(workspace: &WorkspaceWindow, overlay: &OverlayWindow, theme: Theme
 
 // ── The card ──────────────────────────────────────────────────────────────────
 
+pub type SharedShortcuts = Rc<RefCell<HotkeyService>>;
+
 /// Only used on the UI thread. The mutex lets the event pump carry it there.
 pub type SharedCard = Arc<Mutex<Card>>;
 
@@ -125,6 +130,7 @@ fn show_card(overlay: &OverlayWindow, card: &Card) {
             title: notice.title.as_str().into(),
             detail: notice.detail.as_str().into(),
             fades: notice.fades(),
+            has_page: notice.page.is_some(),
             id: card.notice_id,
         },
         None => crate::ui::CardNotice::default(),
@@ -333,7 +339,10 @@ pub(super) fn apply_event_on_ui_thread(
     let actions = card.actions.clone();
     // Nobody sees a message in a hidden card. It would be gone when the card
     // opens, and until then its timer would run for nothing.
-    let is_message = matches!(event, UiEvent::Error { .. } | UiEvent::Toast { .. });
+    let is_message = matches!(
+        event,
+        UiEvent::Error { .. } | UiEvent::Toast { .. } | UiEvent::PermissionMissing { .. }
+    );
     if !is_message || overlay.window().is_visible() {
         card.apply(&event);
     }
@@ -423,6 +432,9 @@ pub(super) fn apply_event_on_ui_thread(
         | UiEvent::TutorExplanation { .. }
         | UiEvent::TutorLesson { .. }
         | UiEvent::ConfigSaved { .. }
+        | UiEvent::SettingsChanged { .. }
+        | UiEvent::PermissionMissing { .. }
+        | UiEvent::Ready
         | UiEvent::HistoryPage { .. }
         | UiEvent::HistoryPageFailed { .. }
         | UiEvent::HistoryFailed { .. }
@@ -439,6 +451,7 @@ pub(super) fn apply_event_on_ui_thread(
 /// Register the callbacks of both windows, so that user clicks dispatch
 /// `UiCommand`s to the engine. `state` is used to sync overlay TextInput edits into
 /// `AppState.selected_text` before dispatching text-dependent commands.
+/// `shortcuts` takes the shortcut in `config` now, and every one that is saved.
 pub fn install_command_forwarder(
     workspace: &WorkspaceWindow,
     overlay: &OverlayWindow,
@@ -446,8 +459,9 @@ pub fn install_command_forwarder(
     state: Arc<Mutex<AppState>>,
     tx: mpsc::UnboundedSender<UiCommand>,
     config: &crate::core::config::Config,
+    shortcuts: SharedShortcuts,
 ) {
-    workspace::install(workspace, Arc::clone(&card), tx.clone(), config);
+    workspace::install(workspace, Arc::clone(&card), tx.clone(), config, shortcuts);
     install_on_overlay(overlay, card, state, tx);
 }
 
@@ -518,6 +532,18 @@ fn install_on_overlay(
     });
     on!(on_dismiss_notice, |w, card| {
         card.notice = None;
+    });
+    let tx_page = tx.clone();
+    on!(on_open_page, |w, card| {
+        if let Some(page) = card.notice.as_ref().and_then(|notice| notice.page) {
+            // The card stays above every other window, so it goes away, unless
+            // there is something in it.
+            let is_empty = w.global::<AppBridge>().get_selected_text().is_empty();
+            if card.phase == Phase::Ready && is_empty {
+                let _ = tx_page.send(UiCommand::Dismiss);
+            }
+            let _ = tx_page.send(UiCommand::OpenSettingsPage { page });
+        }
     });
     on!(on_settled, |w, card| {
         card.settling = false;

@@ -30,7 +30,8 @@ pub fn before_termination(handler: fn()) {
     observe(unsafe { NSApplicationWillTerminateNotification }, handler);
 }
 
-fn observe(notification: &NSString, handler: fn()) {
+/// Call `handler` for every `notification` of this process.
+pub(super) fn observe(notification: &NSString, handler: fn()) {
     let observer = Observer::alloc().set_ivars(handler);
     // SAFETY: `init` of NSObject; the selector exists above and takes the
     // notification; no particular sender is asked for.

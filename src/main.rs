@@ -7,6 +7,8 @@ mod providers;
 mod state;
 mod ui;
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
@@ -20,6 +22,8 @@ use crate::engine::Engine;
 use crate::platform::capture::Capture;
 use crate::platform::caret::{CaretHookService, FocusEvent};
 use crate::platform::context::Context as ContextImpl;
+use crate::platform::hotkey::{is_pressed, HotkeyService};
+use crate::platform::launch;
 use crate::platform::replace::Replace;
 use crate::platform::traits::{ContextProbe, TextCapture, TextReplace};
 use crate::platform::tray::{TrayEvent, TrayMenu, TrayService, TRAY_ICON_PNG};
@@ -32,6 +36,11 @@ use crate::ui::{
 fn main() -> Result<()> {
     init_tracing();
     tracing::info!("Quill boot");
+
+    let Some(first_copy) = launch::first_copy(&quill_dir()) else {
+        tracing::info!("Quill is running already; it was asked to show itself");
+        return Ok(());
+    };
 
     crate::platform::screen::enable_dpi_awareness();
     crate::platform::window::init_event_loop().context("prepare the event loop")?;
@@ -106,6 +115,10 @@ fn main() -> Result<()> {
     // Slint globals are per-window, so seed + install MUST target both
     // windows. See `ui/bridge.rs` header for the full explanation.
     let card = bridge::seed_bridge(&workspace, &overlay, &config, &modes, &chains);
+    let shortcuts = Rc::new(RefCell::new(new_shortcuts(
+        engine.clone(),
+        rt_handle.clone(),
+    )?));
     bridge::install_command_forwarder(
         &workspace,
         &overlay,
@@ -113,7 +126,11 @@ fn main() -> Result<()> {
         Arc::clone(&state_for_bridge),
         cmd_tx.clone(),
         &config,
+        Rc::clone(&shortcuts),
     );
+    if let Some(shortcut) = shortcuts.borrow().current() {
+        tracing::info!("overlay hotkey registered: {shortcut}");
+    }
     bridge::spawn_event_pump(&workspace, &overlay, card, event_rx, &rt_handle);
 
     // "Open workspace" in the card's action menu, and "Open settings" when a
@@ -214,40 +231,17 @@ fn main() -> Result<()> {
         });
     }
 
-    // Global hotkey — MUST live on the Slint main thread.
-    //
-    // Why: on Windows, `global-hotkey` installs a hidden message-only window
-    // when `GlobalHotKeyManager::new()` is called. WM_HOTKEY is posted to that
-    // window by the OS and only dispatched when the thread that created the
-    // manager pumps messages. If we create the manager on a bare
-    // `std::thread::spawn` (no message loop), presses are registered with
-    // RegisterHotKey but WM_HOTKEY is never pumped. The Slint event loop
-    // pumps all messages on this thread.
-    //
-    // Treat `Some("")` the same as `None` — an empty string would reach
-    // `HotkeyService::register` and fail silently (global-hotkey rejects
-    // unparseable specs). Users who clear the field in Settings expect
-    // the compiled-in default to take over; without this filter they'd
-    // boot with no overlay hotkey at all.
-    let hotkey_spec = config
-        .hotkey
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or("Ctrl+Shift+Space")
-        .to_string();
-    let _hotkey = register_hotkey(&hotkey_spec, engine.clone(), rt_handle.clone())?;
-
     // Tray — TrayService wraps tray_icon::TrayIcon which is !Send, so we keep
     // it on the event-loop thread.
     // The `_tray` binding keeps the TrayService alive for the event-loop lifetime.
     //
     // macOS only accepts a status item once the app is running, so there the
     // tray is built by the first turn of the event loop.
-    let _tray = std::rc::Rc::new(std::cell::RefCell::new(None));
-    let tray_error = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let _tray = Rc::new(RefCell::new(None));
+    let tray_error = Rc::new(RefCell::new(None));
     {
-        let slot = std::rc::Rc::clone(&_tray);
-        let tray_error = std::rc::Rc::clone(&tray_error);
+        let slot = Rc::clone(&_tray);
+        let tray_error = Rc::clone(&tray_error);
         let workspace = workspace.as_weak();
         let engine = engine.clone();
         let state = Arc::clone(&state_for_bridge);
@@ -266,18 +260,44 @@ fn main() -> Result<()> {
         }
     }
 
-    // First-run convenience: if the loaded config isn't usable (no API
-    // key, unknown provider, etc.), pop the workspace's Settings tab on
-    // boot instead of leaving the user staring at a silent hidden app.
-    // Uses the normal summon path so the Slint event loop is the only
-    // thread that touches the window.
-    if !crate::core::config::config_is_usable(&config) {
-        tracing::info!("config not usable at startup — opening Settings tab");
-        summon_workspace(workspace.as_weak(), Some("settings".into()));
+    // Opening Quill again shows the workspace.
+    let second_starts = {
+        let workspace = workspace.as_weak();
+        first_copy.on_second(&rt_handle, move || {
+            tracing::info!("Quill was started again");
+            summon_workspace(workspace.clone(), None);
+        })
+    };
+
+    // Both need the running event loop: macOS says only then how Quill was
+    // started, and AppKit has its own handler for "opened again" until then.
+    {
+        let engine = engine.clone();
+        let shortcuts = Rc::clone(&shortcuts);
+        let workspace = workspace.as_weak();
+        let is_usable = crate::core::config::config_is_usable(&config);
+        slint::Timer::single_shot(std::time::Duration::ZERO, move || {
+            let again = workspace.clone();
+            launch::on_reopen(move || {
+                tracing::info!("Quill was opened again");
+                summon_workspace(again.clone(), None);
+            });
+
+            let at_login = launch::started_at_login();
+            let can_be_used = is_usable && shortcuts.borrow().current().is_some();
+            let is_new = engine.welcome_is_due();
+            let tab = workspace_window::tab_at_start(at_login, can_be_used, is_new);
+            tracing::info!(at_login, can_be_used, is_new, ?tab, "started");
+            if let Some(tab) = tab {
+                if can_be_used {
+                    engine.emit(UiEvent::Ready);
+                }
+                summon_workspace(workspace, Some(tab.into()));
+            }
+        });
     }
 
-    // Quill boots invisible (unless the first-run check above forced the
-    // Settings tab open): we never call `show()` on any window at startup.
+    // Quill boots invisible, unless `tab_at_start` says otherwise.
     // A window materializes later when the user interacts — the overlay on
     // hotkey/pencil press, the workspace on a tray click. The bridge's event
     // pump and the tray summon path handle the actual `show()` call on
@@ -294,6 +314,7 @@ fn main() -> Result<()> {
     // every background subsystem stays alive.
     tracing::info!("Quill ready — entering Slint event loop (hidden, waiting for summon)");
     let ended = slint::run_event_loop_until_quit();
+    second_starts.abort();
     // Before anything else is torn down: a paste may still have the user's
     // clipboard, and only this thread can put it back.
     crate::platform::replace::flush_clipboard();
@@ -325,7 +346,7 @@ fn main() -> Result<()> {
     // for blocking ones, such as a history save or a paste. A paste can take a
     // second or two; the clipboard is already back by then, see above.
     tracing::info!("Quill exit — explicit drop order to avoid caret/pencil join hang");
-    drop(_hotkey);
+    shortcuts.borrow_mut().unregister();
     drop(_pencil_proximity_timer);
     drop(_caret_service);
     drop(_pencil_controller);
@@ -335,6 +356,11 @@ fn main() -> Result<()> {
     drop(pencil);
     drop(rt);
     Ok(())
+}
+
+/// Where Quill keeps everything of this user.
+fn quill_dir() -> std::path::PathBuf {
+    dirs::home_dir().unwrap_or_default().join(".quill")
 }
 
 // ── Tracing ───────────────────────────────────────────────────────────────────
@@ -351,7 +377,7 @@ fn init_tracing() {
     // Writes remain synchronous — `RollingFileAppender` implements
     // `MakeWriter` directly, so each log line flushes before returning and
     // the file looks live to an external tailer.
-    let log_dir = dirs::home_dir().unwrap_or_default().join(".quill");
+    let log_dir = quill_dir();
     let _ = std::fs::create_dir_all(&log_dir);
 
     let filter =
@@ -396,21 +422,18 @@ fn init_tracing() {
 
 // ── Hotkey ────────────────────────────────────────────────────────────────────
 
-/// Register the global hotkey and capture the selection on every press. The
-/// service must be kept alive: dropping it releases the hotkey.
+/// The service for the global shortcut, whose presses capture the selection.
+/// The workspace registers the one in the settings with it.
 ///
-/// See the comment at the call site for why this MUST run on the main
-/// thread and not a side `std::thread::spawn`.
-fn register_hotkey(
-    spec: &str,
-    engine: Engine,
-    rt: tokio::runtime::Handle,
-) -> Result<crate::platform::hotkey::HotkeyService> {
-    use crate::platform::hotkey::{is_pressed, HotkeyService};
+/// Call this on the thread of the Slint event loop. On Windows, `global-hotkey`
+/// makes a hidden window, and its messages are only dispatched while the thread
+/// that made it pumps them. macOS has the same rule.
+fn new_shortcuts(engine: Engine, rt: tokio::runtime::Handle) -> Result<HotkeyService> {
     use global_hotkey::GlobalHotKeyEvent;
 
-    // There is one hotkey, so every press is a press of it. The handler is
-    // called from the native callback; nothing polls while Quill is idle.
+    // There is one shortcut, or for a moment two while a new one is saved, so
+    // every press is for the card. The handler is called from the native
+    // callback; nothing polls while Quill is idle.
     GlobalHotKeyEvent::set_event_handler(Some(move |event: GlobalHotKeyEvent| {
         let pressed = is_pressed(&event);
         tracing::debug!(?event, pressed, "hotkey event received");
@@ -422,14 +445,7 @@ fn register_hotkey(
             crate::engine::hotkey_flow::handle_hotkey(engine).await;
         });
     }));
-
-    let mut service = HotkeyService::new().context("HotkeyService::new")?;
-    if let Err(e) = service.register(spec) {
-        tracing::warn!("register overlay hotkey `{spec}` failed (non-fatal): {e}");
-    } else {
-        tracing::info!(id = ?service.current_id(), "overlay hotkey registered: {spec}");
-    }
-    Ok(service)
+    HotkeyService::new().context("HotkeyService::new")
 }
 
 // ── Summon ────────────────────────────────────────────────────────────────────

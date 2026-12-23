@@ -167,7 +167,10 @@ export component Message inherits Rectangle {
     in property <string> title;
     in property <string> detail;
     in property <bool> closable: true;
+    // The label of a button below the text, if it has one.
+    in property <string> action;
     callback closed();
+    callback acted();
 
     property <bool> is-error: root.kind == ToastKind.error;
     property <bool> is-problem: root.is-error || root.kind == ToastKind.warning;
@@ -218,6 +221,17 @@ export component Message inherits Rectangle {
                 wrap: word-wrap;
                 line-height-factor: Theme.line-height;
                 accessible-role: none;
+            }
+            if root.action != "": HorizontalLayout {
+                alignment: start;
+                padding-top: 8px;
+                // Room for the ring.
+                padding-bottom: 4px;
+                CardButton {
+                    kind: ButtonKind.outline;
+                    label: root.action;
+                    clicked => { root.acted(); }
+                }
             }
         }
         if root.closable: VerticalLayout {

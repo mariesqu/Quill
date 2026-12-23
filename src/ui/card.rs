@@ -5,6 +5,7 @@ use std::collections::HashMap;
 
 use crate::core::config::PinnedTranslate;
 use crate::core::modes::{chains_list, modes_list, ChainConfig, ModeConfig};
+use crate::platform::permission::SettingsPage;
 use crate::platform::traits::ScreenRect;
 use crate::state::{Source, ToastKind, UiCommand, UiEvent};
 use crate::ui::review::Review;
@@ -85,6 +86,8 @@ pub struct Notice {
     pub kind: ToastKind,
     pub title: String,
     pub detail: String,
+    /// Where the user can solve it. The notice has a button for that.
+    pub page: Option<SettingsPage>,
 }
 
 impl Notice {
@@ -419,14 +422,25 @@ impl Card {
                 self.phase = Phase::Ready;
                 self.status = "Stopped".into();
             }
-            UiEvent::ReplaceFailed { message, .. } => {
+            UiEvent::ReplaceFailed { message, page, .. } => {
                 self.phase = Phase::Finished;
                 self.replacing = false;
                 self.show_notice(Notice {
                     kind: ToastKind::Error,
                     title: "Your text was not replaced".into(),
                     detail: capitalised(message),
+                    page: *page,
                 });
+            }
+            UiEvent::PermissionMissing { message, page } => self.show_notice(Notice {
+                kind: ToastKind::Error,
+                title: "Quill needs your permission".into(),
+                detail: format!("{message}. Then try again."),
+                page: Some(*page),
+            }),
+            UiEvent::SettingsChanged { pinned } => {
+                self.pinned = pinned.clone();
+                self.list_actions();
             }
             UiEvent::Error { message } => self.notify(ToastKind::Error, message),
             UiEvent::Toast { kind, message } => self.notify(*kind, message),
@@ -458,6 +472,7 @@ impl Card {
                 kind,
                 title: message.into(),
                 detail: String::new(),
+                page: None,
             }
         } else {
             let title = match kind {
@@ -469,6 +484,7 @@ impl Card {
                 kind,
                 title: title.into(),
                 detail: shorten(message),
+                page: None,
             }
         };
         // Something that fades must not hide something that has to stay.
@@ -801,6 +817,31 @@ mod tests {
     }
 
     #[test]
+    fn saved_translations_are_offered_at_once_and_a_result_keeps_its_action() {
+        let pinned = |a: &str, b: &str| UiEvent::SettingsChanged {
+            pinned: PinnedTranslate {
+                a: a.into(),
+                b: b.into(),
+            },
+        };
+        let mut c = card();
+        c.apply(&pinned("ja", "de"));
+        let offered = labels(&c);
+        assert!(offered.contains(&"Translate to Japanese"));
+        assert!(offered.contains(&"Translate to German"));
+        assert!(!offered.contains(&"Translate to French"));
+
+        c.run("translate:de");
+        c.apply(&start("translate", "de"));
+        c.apply(&pinned("ja", "es"));
+        c.apply(&done("Hallo"));
+        assert_eq!((c.phase, &*c.action.0), (Phase::Finished, "translate:de"));
+        assert!(c.run("translate:de").is_some(), "Try again repeats it");
+        c.apply(&show(None));
+        assert!(!labels(&c).contains(&"Translate to German"));
+    }
+
+    #[test]
     fn running_an_action_uses_its_own_language_or_the_picked_one() {
         let mut c = card_for("de");
         let UiCommand::ExecuteMode { mode, language, .. } = c.run("translate:fr").unwrap() else {
@@ -986,6 +1027,7 @@ mod tests {
         c2.apply(&UiEvent::ReplaceFailed {
             result: "result".into(),
             message: "the app has quit".into(),
+            page: None,
         });
         assert_eq!(c2.phase, Phase::Finished);
         let notice = c2.notice.clone().unwrap();

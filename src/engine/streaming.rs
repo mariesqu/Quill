@@ -5,6 +5,8 @@
 //! `until_stopped`, which drops them, and every state write goes through
 //! `Engine::if_current` (see "Operations" in `engine/mod.rs`).
 
+use std::sync::Arc;
+
 use futures_util::StreamExt;
 
 use crate::core::history;
@@ -12,13 +14,14 @@ use crate::core::think_filter::ThinkFilter;
 use crate::state::app_state::Operation;
 use crate::state::UiEvent;
 
-use super::Engine;
+use super::{Engine, Settings};
 
 /// Run one provider stream to completion, showing its text as it arrives.
 /// Returns the full (filtered) text, or an error if the stream broke off; the
 /// text shown until then stays visible but is no result.
 pub(crate) async fn run_single_stream(
     engine: &Engine,
+    settings: &Settings,
     op: &Operation,
     system: &str,
     user: &str,
@@ -35,7 +38,7 @@ pub(crate) async fn run_single_stream(
         })
     };
 
-    let mut stream = engine.provider().stream_completion(system, user).await?;
+    let mut stream = settings.provider.stream_completion(system, user).await?;
     let mut filter = ThinkFilter::new();
     while let Some(token) = stream.next().await {
         show(filter.push(&token?))?;
@@ -49,6 +52,7 @@ pub(crate) async fn run_single_stream(
 /// spawn the explanation in the background.
 pub(crate) async fn finalize_result(
     engine: &Engine,
+    settings: &Arc<Settings>,
     op: &Operation,
     original: &str,
     output: &str,
@@ -59,10 +63,10 @@ pub(crate) async fn finalize_result(
     // once here so Replace, history, and StreamDone all see the cleaned text.
     let output = output.trim();
 
-    let entry_id = if engine.history_enabled() {
+    let entry_id = if settings.config.history.enabled {
         let app_hint = engine.if_current(op, |s| s.last_app_hint.clone())?;
-        let persona_tone = engine.config().persona.tone.clone();
-        let max_entries = engine.config().history.max_entries;
+        let persona_tone = settings.config.persona.tone.clone();
+        let max_entries = settings.config.history.max_entries;
         // history::save_entry is blocking SQLite. Running it directly on
         // the tokio worker would stall the scheduler (tens of ms per
         // commit). Every other history call uses spawn_blocking; this
@@ -98,7 +102,7 @@ pub(crate) async fn finalize_result(
     // Start the tutor under the same lock, so an operation that supersedes
     // this one from here on also stops its explanation. A tutor that runs now
     // was asked for by the user during this run, and goes on.
-    let auto_explain = engine.tutor_enabled() && engine.config().tutor.auto_explain;
+    let auto_explain = settings.tutor_enabled() && settings.config.tutor.auto_explain;
     let explain = engine.if_current(op, |s| {
         s.finish_stream(output, entry_id);
         engine.emit(UiEvent::StreamDone {
@@ -111,14 +115,14 @@ pub(crate) async fn finalize_result(
     })?;
 
     if let Some((entry_id, tutor_op)) = explain {
-        let engine = engine.clone();
+        let (engine, settings) = (engine.clone(), settings.clone());
         let original = original.to_string();
         let output = output.to_string();
         let mode = mode.to_string();
         let language = language.to_string();
         tokio::spawn(async move {
             let work = super::tutor_flow::explanation(
-                &engine, entry_id, &original, &output, &mode, &language,
+                &settings, entry_id, &original, &output, &mode, &language,
             );
             super::tutor_flow::run_tutor(&engine, tutor_op, work).await;
         });
@@ -129,11 +133,11 @@ pub(crate) async fn finalize_result(
 /// Collect a whole stream without showing it. Used by compare and the tutor.
 /// A stream that breaks off is an error.
 pub(crate) async fn run_silent_stream(
-    engine: &Engine,
+    settings: &Settings,
     system: &str,
     user: &str,
 ) -> Result<String, String> {
-    let mut stream = engine.provider().stream_completion(system, user).await?;
+    let mut stream = settings.provider.stream_completion(system, user).await?;
     let mut full = String::new();
     let mut filter = ThinkFilter::new();
     while let Some(token) = stream.next().await {

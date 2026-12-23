@@ -32,7 +32,7 @@ impl FakeCapture {
                     bottom: 240,
                 }),
                 source: CaptureSource::Uia,
-                failure: None,
+                ..CaptureResult::default()
             }]),
         }
     }
@@ -43,6 +43,12 @@ impl FakeCapture {
                 failure: Some(why.into()),
                 ..CaptureResult::default()
             }]),
+        }
+    }
+
+    pub fn returning(result: CaptureResult) -> Self {
+        Self {
+            queue: Mutex::new(vec![result]),
         }
     }
 
@@ -195,6 +201,7 @@ pub struct ControlledProvider {
 }
 
 pub struct ProviderCall {
+    pub system: String,
     pub user: String,
     connect: Option<oneshot::Sender<Result<(), String>>>,
     chunks: mpsc::UnboundedSender<Result<String, String>>,
@@ -243,10 +250,11 @@ impl ProviderCall {
 
 #[async_trait]
 impl Provider for ControlledProvider {
-    async fn stream_completion(&self, _system: &str, user: &str) -> Result<ChunkStream, String> {
+    async fn stream_completion(&self, system: &str, user: &str) -> Result<ChunkStream, String> {
         let (connect, connected) = oneshot::channel();
         let (chunks, chunk_rx) = mpsc::unbounded_channel();
         let _ = self.calls.send(ProviderCall {
+            system: system.to_string(),
             user: user.to_string(),
             connect: Some(connect),
             chunks,

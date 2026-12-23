@@ -294,9 +294,17 @@ async fn an_automatic_explanation_does_not_replace_the_one_the_user_asked_for() 
     engine.state().lock().unwrap().selected_text = "question".into();
     let op = engine.start_primary("rewrite", "auto", &Source::Card);
     let asked_for = engine.state().lock().unwrap().tutor.start();
-    super::streaming::finalize_result(&engine, &op, "question", "answer", "rewrite", "auto")
-        .await
-        .unwrap();
+    super::streaming::finalize_result(
+        &engine,
+        &engine.settings(),
+        &op,
+        "question",
+        "answer",
+        "rewrite",
+        "auto",
+    )
+    .await
+    .unwrap();
     let state = engine.state().lock().unwrap();
     assert!(state.is_done && state.tutor.is_current(&asked_for));
 }

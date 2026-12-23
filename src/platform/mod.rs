@@ -13,6 +13,7 @@ pub mod focus;
 pub mod hotkey;
 #[cfg(any(not(target_os = "macos"), test))]
 mod input;
+pub mod launch;
 #[cfg(target_os = "macos")]
 mod macos;
 pub mod permission;

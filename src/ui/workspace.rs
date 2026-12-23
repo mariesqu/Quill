@@ -17,7 +17,7 @@ use crate::core::config::{Config, PersonaConfig, ThemeChoice};
 use crate::core::modes::{modes_list, ModeConfig};
 use crate::engine::HISTORY_PAGE;
 use crate::state::{Form, Source, ToastKind, UiCommand, UiEvent};
-use crate::ui::bridge::{toast_kind, SharedCard};
+use crate::ui::bridge::{toast_kind, SharedCard, SharedShortcuts};
 use crate::ui::card::{self, Card};
 use crate::ui::settings::{self, Settings, Values};
 use crate::ui::{
@@ -198,9 +198,7 @@ pub(super) fn apply(window: &WorkspaceWindow, card: &Card, event: &UiEvent) {
             match form {
                 Form::Settings => b.invoke_settings_answered(error),
                 Form::Voice => b.invoke_voice_answered(error),
-                Form::Tutor if error.is_empty() => b.set_tutor_note(
-                    "It is on from the next start. Restart Quill to use it.".into(),
-                ),
+                Form::Tutor if error.is_empty() => b.set_tutor_on(true),
                 Form::Tutor => {
                     let message = format!("The tutor could not be turned on: {error}");
                     toast(window, ToastKind::Error, &message);
@@ -224,6 +222,7 @@ pub(super) fn apply(window: &WorkspaceWindow, card: &Card, event: &UiEvent) {
             b.set_lesson(text.trim().into());
         }
         UiEvent::ShowOverlay { text, .. } => {
+            b.set_ready("".into()); // the user has found the shortcut
             end_run(&b, CardPhase::Ready, "Stopped", "");
             // What the user typed is theirs; a captured text makes way for the
             // next one.
@@ -346,7 +345,10 @@ pub(super) fn apply(window: &WorkspaceWindow, card: &Card, event: &UiEvent) {
             }
         }
         UiEvent::LanguageChanged { code } => show_language(&b, code),
-        UiEvent::Error { message } => toast(window, ToastKind::Error, message),
+        UiEvent::Ready => b.invoke_show_ready(),
+        UiEvent::Error { message } | UiEvent::PermissionMissing { message, .. } => {
+            toast(window, ToastKind::Error, message)
+        }
         UiEvent::Toast { kind, message } => toast(window, *kind, message),
         _ => {}
     }
@@ -481,13 +483,12 @@ fn voice(b: &WorkspaceBridge<'_>) -> PersonaConfig {
 // ── Settings ──────────────────────────────────────────────────────────────────
 
 /// `is_current` is whether the form still has the values that were sent.
-fn saved(text: &str, is_current: bool) -> SaveResult {
+fn saved(is_current: bool) -> SaveResult {
     let text = if is_current {
-        text.into()
+        "Saved."
     } else {
-        format!("{text} What you have changed since then is not saved yet.")
+        "Saved. What you have changed since then is not saved yet."
     };
-
     SaveResult {
         text: text.into(),
         failed: false,
@@ -590,6 +591,7 @@ pub(super) fn install(
     card: SharedCard,
     tx: UnboundedSender<UiCommand>,
     config: &Config,
+    shortcuts: SharedShortcuts,
 ) {
     let bridge = window.global::<WorkspaceBridge>();
 
@@ -698,7 +700,6 @@ pub(super) fn install(
     // then. Commands may overtake each other, so there is one save at a time.
 
     // ── Voice ──
-    let running = json!(config.persona);
     let sent = Rc::new(RefCell::new(None));
     let to_send = sent.clone();
     on!(on_save_voice, |b| {
@@ -719,12 +720,7 @@ pub(super) fn install(
         if !error.is_empty() {
             b.set_voice_saved(not_saved(&error));
         } else if let Some(sent) = sent {
-            let text = if sent == running {
-                "Saved."
-            } else {
-                "Saved. Restart Quill to use it."
-            };
-            b.set_voice_saved(saved(text, json!(voice(&b)) == sent));
+            b.set_voice_saved(saved(json!(voice(&b)) == sent));
         }
         None
     });
@@ -732,6 +728,13 @@ pub(super) fn install(
     // ── Settings ──
     let settings = Rc::new(RefCell::new(Settings::new(config)));
     show_settings(&bridge, &settings.borrow());
+    let taken = shortcuts.borrow_mut().register(config.shortcut());
+    if let Err(shortcut) = taken {
+        bridge.set_problems(Problems {
+            shortcut: shortcut.into(),
+            ..Problems::default()
+        });
+    }
     let form = settings.clone();
     on!(on_choose_provider, |b, row| {
         choose_provider(&b, &form.borrow(), row);
@@ -744,15 +747,27 @@ pub(super) fn install(
     });
     let sent = Rc::new(RefCell::new(None));
     let (form, to_send) = (settings.clone(), sent.clone());
+    let keys = shortcuts.clone();
     on!(on_save_settings, |b| {
         if to_send.borrow().is_some() {
             b.set_settings_saved(not_saved(STILL_SAVING));
             return;
         }
         let values = values(&b);
-        let problems = form.borrow().check(&values);
+        let mut problems = form.borrow().check(&values);
+        let mut is_wrong = problems != settings::Problems::default();
+        if !is_wrong {
+            // Before it is saved, so that a shortcut that does not work is
+            // never saved. One that was saved before does not keep the user
+            // from saving something else.
+            let (shortcut, is_new) = form.borrow().shortcut_of(&values);
+            if let Err(problem) = keys.borrow_mut().prepare(&shortcut) {
+                problems.shortcut = problem;
+                is_wrong = is_new;
+            }
+        }
         show_problems(&b, &problems);
-        if problems != settings::Problems::default() {
+        if is_wrong {
             b.set_settings_saved(not_saved("check the marked fields."));
             return;
         }
@@ -766,12 +781,14 @@ pub(super) fn install(
             updates,
         })
     });
+    let keys = shortcuts.clone();
     on!(on_settings_answered, |b, error| {
         let sent: Option<Values> = sent.take();
+        keys.borrow_mut().finish(error.is_empty());
         if !error.is_empty() {
             b.set_settings_saved(not_saved(&error));
         } else if let Some(sent) = sent {
-            let text = settings.borrow_mut().was_saved(&sent);
+            settings.borrow_mut().was_saved(&sent);
             b.set_saved_theme(sent.theme.id().into());
             let now = values(&b);
             if now == sent {
@@ -783,9 +800,20 @@ pub(super) fn install(
                 }
                 b.set_has_key(settings.borrow().has_key_for(&now));
             }
-            b.set_settings_saved(saved(&text, now == sent));
+            b.set_settings_saved(saved(now == sent));
         }
         None
+    });
+    on!(on_show_ready, |b| {
+        // Without a shortcut that works, Quill is not ready.
+        let text = shortcuts.borrow().current().map(|shortcut| {
+            format!(
+                "Select text in any app, then press {shortcut}. Closing this window leaves \
+                 Quill running. Open Quill again to bring it back."
+            )
+        });
+        b.set_ready(text.as_deref().unwrap_or_default().into());
+        text.map(|_| UiCommand::Welcomed)
     });
     on!(on_close, |_b| Some(UiCommand::DismissWorkspace));
     on!(on_copied, |_b| {

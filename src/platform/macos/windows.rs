@@ -14,12 +14,14 @@ use slint::winit_030::winit::platform::macos::{ActivationPolicy, EventLoopBuilde
 use slint::winit_030::{EventResult, WinitWindowAccessor};
 use slint::Window;
 
-use super::{main_thread, screens, termination};
+use super::{launch, main_thread, screens, termination};
 use crate::platform::window::Raise;
 
 /// Select Slint's backend with no Dock icon, and without taking the focus
 /// from the user's app at launch. Must run before any window is created.
 pub fn init_event_loop() -> Result<()> {
+    // Before the event loop exists, so that it is asked first.
+    launch::watch_start();
     let mut builder = EventLoop::with_user_event();
     builder
         .with_activation_policy(ActivationPolicy::Accessory)
