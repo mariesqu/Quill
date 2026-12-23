@@ -7,6 +7,30 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Security — replace your OpenAI key if you used it with 1.0.0
+
+- With the provider set to OpenAI or Ollama and no `base_url`, 1.0.0 used the address of OpenRouter from the default settings. Texts, and the OpenAI key, went to OpenRouter instead. Now every provider has its own address, and a saved key is sent only to the provider it was saved for.
+
+### Added
+
+- **macOS:** selection, replacing, menu bar, permission guidance, and `scripts/macos/bundle.sh` to build `Quill.app`.
+- **Fix Grammar shows every change.** Each one can be undone before replacing.
+- A new, quieter design in light and dark, with larger and more legible type. The history can be searched, and the voice has its own page.
+- Saved settings count at once, without a restart. Opening Quill again shows its window.
+
+### Changed
+
+- The command palette and its shortcut are gone; the card has one list with all actions. `hotkey_palette` in `user.yaml` does nothing any more.
+- Results of the workspace are copied, not pasted.
+
+### Fixed
+
+- A new request could be cancelled by the one before it, and steps of a chain could mix their texts.
+- An answer that broke off in the middle was shown as complete.
+- A failed Replace or an unreadable selection was not reported.
+- Long answers slowed the window down.
+- Chinese and Japanese text was missing in some places.
+
 ### Added — Windows installer pipeline
 
 - Multi-size `quill.ico` (16/24/32/48/64/128/256 px) generated at build time from `resources/icons/plume.svg` via `resvg` + `ico` crates, then embedded into `quill.exe` via `winresource`. Explorer, taskbar, Alt-Tab, and the MSI installer chrome all show the Quill plume.

@@ -4,7 +4,8 @@
 
 | Version | Supported |
 |---|---|
-| 0.2.x (latest) | Yes |
+| The latest release | Yes |
+| Older ones | No |
 
 ---
 
@@ -26,7 +27,7 @@ You will receive a response within **48 hours** acknowledging the report. We aim
 
 Issues we consider in-scope:
 
-- Arbitrary code execution via crafted config files or IPC messages
+- Arbitrary code execution via crafted config files or messages from other local programs
 - API key leakage (written to logs, transmitted unexpectedly, exposed in UI)
 - Local privilege escalation
 - Clipboard data exfiltration beyond the user's selected text
@@ -45,9 +46,9 @@ Out of scope:
 Quill is designed with privacy as a first principle:
 
 - **No telemetry** — no analytics, no crash reporting, no usage tracking
-- **API keys** stored only in `config/user.yaml` (gitignored) or environment variables — never transmitted anywhere except your chosen AI provider
-- **History** stored locally in `~/.quill/history.db` — opt-in, never synced
-- **No IPC surface** — all logic runs inside a single Tauri binary (Rust backend + React frontend). No sidecar, no stdin/stdout channel, no local network socket
+- **API keys** stored only in `~/.quill/config/user.yaml` (as plain text; on macOS readable only by you) or environment variables. A saved key is sent only to the provider it was saved for
+- **History** stored locally in `~/.quill/history.db` — on by default, can be turned off, never synced
+- **No network port** — a second copy of Quill uses a local socket (named pipe on Windows) to ask the first one to show its window. Nothing is read from that connection
 - **Text you transform** is sent only to the AI provider you explicitly configured
 
 ---

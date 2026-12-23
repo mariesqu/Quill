@@ -28,7 +28,7 @@ This project follows the [Contributor Covenant Code of Conduct](CODE_OF_CONDUCT.
 - **Feature requests** — open an issue using the feature request template
 - **Code** — fix a bug, implement a feature request, improve tests
 - **Documentation** — fix typos, improve explanations, add examples
-- **Platform support** — improve Windows/macOS/Linux/Wayland backends
+- **Platform support** — Linux needs someone to write its part of `src/platform/`
 
 If you plan a large change, open an issue first to discuss the approach before investing time in a PR.
 
@@ -36,95 +36,35 @@ If you plan a large change, open an issue first to discuss the approach before i
 
 ## Development Setup
 
-### Prerequisites
+You need [Rust](https://rustup.rs) 1.95 or later, and:
 
-| Tool | Version |
-|---|---|
-| Rust + Cargo | stable (via [rustup.rs](https://rustup.rs)) |
-| Node.js | 18+ |
-| Tauri system deps | see [v2.tauri.app/start/prerequisites](https://v2.tauri.app/start/prerequisites/) |
-
-### Steps
+- **Windows** — Microsoft C++ Build Tools
+- **macOS** — Xcode Command Line Tools (`xcode-select --install`)
+- **Linux** — the packages listed in [`.github/workflows/ci.yml`](.github/workflows/ci.yml). Quill builds there but is not usable yet
 
 ```bash
-# 1. Fork and clone
 git clone https://github.com/YOUR_USERNAME/Quill
 cd Quill
-
-# 2. Copy config and add your API key
-cp config/default.yaml config/user.yaml
-# Edit config/user.yaml — set api_key
-
-# 3. Install Node dependencies and run
-cd ui
-npm install
-npm run tauri dev        # launches with hot-reload
+cargo run
 ```
 
-Tauri compiles the Rust backend (`ui/src-tauri/`) and serves the Vite frontend (`ui/src/`). First build downloads and compiles every crate — allow several minutes.
+On macOS, use `scripts/macos/bundle.sh` to try the parts that need the Accessibility permission.
 
-### Platform prerequisites
-
-**Windows** — Microsoft C++ Build Tools + WebView2 (usually already installed via Edge)
-
-**macOS** — Xcode Command Line Tools (`xcode-select --install`)
-
-**Linux (Debian/Ubuntu)**
-```bash
-sudo apt update
-sudo apt install -y \
-  libwebkit2gtk-4.1-dev \
-  librsvg2-dev \
-  libgtk-3-dev \
-  libayatana-appindicator3-dev \
-  libxdo-dev \
-  libssl-dev \
-  patchelf xdotool xclip
-```
+Quill saves its settings in `~/.quill/config/user.yaml`, outside the repository. See [docs/configuration.md](docs/configuration.md).
 
 ### Quality gates
 
 ```bash
-cd ui/src-tauri
-cargo fmt --all -- --check
-cargo clippy --all-targets -- -D warnings
-cargo test --all-features
-cargo check                    # fast type check
-
-cd ../
-npm run build                  # Vite frontend build
+cargo fmt --check
+cargo clippy --all-targets --features smoke -- -D warnings
+cargo test --lib --test engine_integration
 ```
 
 ---
 
 ## Project Structure
 
-```
-Quill/
-├── config/
-│   ├── default.yaml    # shipped defaults (no secrets)
-│   ├── modes.yaml      # built-in modes + chains
-│   └── user.yaml       # gitignored — user overrides
-└── ui/
-    ├── src/                        # React frontend
-    │   ├── windows/
-    │   │   ├── MiniOverlay.jsx     # compact quick-access window
-    │   │   └── FullPanel.jsx       # 4-tab studio
-    │   ├── components/             # DiffView, ComparisonView, FirstRun
-    │   └── hooks/useQuillBridge.js # invoke() + listen() adapter
-    └── src-tauri/                  # Rust backend (Tauri v2)
-        ├── Cargo.toml
-        ├── tauri.conf.json
-        ├── capabilities/           # permission manifests
-        ├── icons/                  # app icons (png, ico)
-        └── src/
-            ├── main.rs             # window setup + tray + hotkey wiring
-            ├── engine.rs           # orchestrator
-            ├── commands.rs         # #[tauri::command] handlers
-            ├── core/               # config/modes/prompt/history/tutor/clipboard
-            ├── platform/           # capture/context/replace (Win32 · osascript · xdotool)
-            └── providers/          # OpenRouter · OpenAI · Ollama · Generic (SSE streaming)
-```
+The README has [the folders](README.md#find-your-way), and [docs/architecture.md](docs/architecture.md) explains how the parts work together.
 
 ---
 
@@ -139,15 +79,9 @@ Quill/
 
 2. Make your changes, keeping commits focused and atomic.
 
-3. Add or update tests for any logic changes in `ui/src-tauri/src/`.
+3. Add or update tests for any logic changes in `src/`.
 
-4. Run the quality gates:
-   ```bash
-   cd ui/src-tauri
-   cargo fmt --all -- --check
-   cargo clippy --all-targets -- -D warnings
-   cargo test --all-features
-   ```
+4. Run the [quality gates](#quality-gates).
 
 5. Push and open a PR against `main`.
 
@@ -159,7 +93,7 @@ Quill/
 - **Describe the change** — fill in the PR template (what, why, how to test)
 - **Link the issue** — use `Closes #123` in the PR body
 - **Keep it small** — large PRs are hard to review; split if needed
-- **Don't break platform tests** — platform-specific tests auto-skip if the OS doesn't match; don't remove skip guards
+- **Keep all systems building** — GitHub checks Windows, macOS and Linux
 
 ---
 
@@ -169,18 +103,15 @@ Quill/
 
 - Style enforced by **`cargo fmt`** — run it before committing
 - **`cargo clippy --all-targets -- -D warnings`** must be clean
-- Use `anyhow::Result` for fallible functions that bubble up to commands
-- All `#[tauri::command]` handlers live in `commands.rs` — keep them thin; delegate to `engine.rs`
-- No blocking calls inside async command handlers — use `tokio::task::spawn_blocking` for filesystem / OS FFI work
-- No secrets or API keys in code or tests
+- Use `anyhow::Result` for functions whose errors reach the user or the log
+- Only `src/platform/` may call the operating system
+- Never block the main thread or a Tokio worker — use `tokio::task::spawn_blocking` for the disk and system calls
+- No API keys or texts of the user in code, tests or logs
 
-### JavaScript / React
+### Slint
 
-- Functional components + hooks only
-- No external UI libraries — the "Obsidian Glass" design is custom CSS in `globals.css`
-- Keep components focused; extract logic to hooks in `ui/src/hooks/`
-- No `console.log` left in production paths
-- All backend calls go through `useQuillBridge.js` (centralised `invoke()` + `listen()`)
+- Colours, sizes and fonts come from `src/ui/slint/theme.slint`
+- Every control works with the keyboard and has an accessible name
 
 ### Commit messages
 

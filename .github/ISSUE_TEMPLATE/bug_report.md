@@ -13,8 +13,8 @@ A clear and concise description of what the bug is.
 ## Steps to reproduce
 
 1. Select text in '...'
-2. Press hotkey
-3. Click mode '...'
+2. Press the shortcut
+3. Choose the action '...'
 4. See error
 
 ## Expected behaviour
@@ -23,29 +23,21 @@ What you expected to happen.
 
 ## Actual behaviour
 
-What actually happened. Include any error messages shown in the overlay.
+What actually happened. Include any error messages that Quill shows.
 
 ## Environment
 
 | Field | Value |
 |---|---|
-| OS | e.g. macOS 14.4 / Windows 11 / Ubuntu 24.04 |
-| Quill version | e.g. 0.2.0 |
+| OS | e.g. macOS 27.2 / Windows 11 |
+| Quill version | e.g. 1.0.0, or the commit |
 | Install type | release installer / built from source |
 | Provider | e.g. OpenRouter / Ollama / OpenAI |
 | Model | e.g. google/gemma-3-27b-it |
 
 ## Logs
 
-Run Quill from a terminal with tracing enabled and paste any relevant output:
-
-```bash
-# From a release install
-RUST_LOG=quill=debug quill
-
-# Or from source
-cd ui && RUST_LOG=quill=debug npm run tauri dev
-```
+The newest `quill.log.*` file in the folder `.quill` in your home folder. Please read it before you paste it.
 
 ```
 paste logs here
