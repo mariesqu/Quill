@@ -51,7 +51,9 @@ anyhow           = "1"
 dirs             = "5"
 regex            = "1"
 png              = "0.17"
-rfd              = "0.14"
+# GTK on Linux, as for the tray icon. The default there, the desktop portal,
+# needs an `ashpd` that does not compile with Rust 1.100.
+rfd              = { version = "0.14", default-features = false, features = ["gtk3"] }
 
 # Logging
 tracing             = "0.1"

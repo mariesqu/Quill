@@ -660,6 +660,9 @@ async fn reuses_connection(keep: Duration, gap: Duration) -> bool {
                     second.write_all(EMPTY).await.unwrap();
                     return false;
                 }
+                // Closing with a part of the request unread resets the connection,
+                // and Windows then drops the answer as well.
+                read_request(&mut first).await;
                 first.write_all(EMPTY).await.unwrap();
                 true
             }
