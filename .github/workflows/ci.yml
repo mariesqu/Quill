@@ -2,36 +2,62 @@ name: CI
 
 on:
   push:
-    branches: [main, claude/slint-rewrite]
+    branches: [main]
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
+# A newer push makes the checks of the older one pointless.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  build-and-test:
-    runs-on: windows-latest
+  check:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
 
     steps:
       - uses: actions/checkout@v4
+
+      - name: Install system libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-dev libayatana-appindicator3-dev \
+            libxdo-dev libssl-dev libfontconfig1-dev libfreetype-dev
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
 
-      - name: Cache cargo registry + target
-        uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@v2
 
-      - name: cargo fmt --check
+      - name: Format
+        if: runner.os == 'Linux'
         run: cargo fmt --check
 
-      - name: cargo clippy
-        run: cargo clippy --all-targets -- -D warnings
+      - name: Clippy
+        run: cargo clippy --locked --all-targets --features smoke -- -D warnings
 
-      - name: cargo test --lib
-        run: cargo test --lib --verbose
+      - name: Tests
+        run: cargo test --locked --lib --test engine_integration
 
-      - name: cargo test engine_integration
-        run: cargo test --test engine_integration --verbose
+      - name: Smoke tests on the real system
+        if: runner.os == 'Windows'
+        run: cargo test --locked --test platform_smoke --features smoke -- --test-threads=1
 
-      - name: cargo build --release
-        run: cargo build --release
+      - name: Release build
+        if: runner.os == 'Windows'
+        run: cargo build --locked --release
+
+      - name: Quill.app
+        if: runner.os == 'macOS'
+        run: scripts/macos/bundle.sh
