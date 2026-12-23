@@ -1,10 +1,9 @@
-//! Tier 3 — Workspace Window.
+//! The workspace window.
 //!
 //! A standard app window with title bar + taskbar presence + resizable
-//! frame. Unlike the ephemeral overlay (Tier 1) or the transient palette
-//! (Tier 2), this window lives on the taskbar and is meant to stay open
-//! when the user wants to browse history, tune settings, or review
-//! tutor output.
+//! frame. Unlike the floating card, this window lives on the taskbar and is
+//! meant to stay open when the user wants to browse history, tune settings, or
+//! review tutor output.
 //!
 //! Closing the window (OS close button, Alt+F4, Escape) HIDES it — the
 //! app only truly quits from the tray's "Quit Quill" menu item. This
@@ -12,30 +11,43 @@
 //! truth for process lifetime.
 //!
 //! Lives on the Slint main thread like every other window wrapper
-//! (`overlay_window`, `palette_window`, `pencil_window`).
+//! (`overlay_window`, `pencil_window`).
 //! Slint globals are allocated PER WINDOW, so `bridge.rs` seeds and
 //! installs callbacks on the WorkspaceWindow's own `AppBridge` instance.
 
 use std::sync::Once;
 
 use anyhow::{Context, Result};
+use slint::winit_030::{winit::window::Theme as TitleBar, WinitWindowAccessor};
 use slint::ComponentHandle;
-use windows::Win32::Foundation::HWND;
 
-use crate::platform::dwm_shadow;
-use crate::ui::WorkspaceWindow;
+use crate::platform::window as native_window;
+use crate::ui::{AppBridge, Theme, ThemeChoice, WorkspaceBridge, WorkspaceWindow};
 
-/// Guard so the DWM drop shadow attribute is written exactly once per
+/// Guard so the native drop shadow attribute is written exactly once per
 /// process lifetime — same pattern as `overlay_window::VISUAL_ONCE`.
 static VISUAL_ONCE: Once = Once::new();
 
-/// Build the workspace window. The OS HWND is not created until the event
-/// loop first spins and `show()` is called, so DWM shadow application is
+/// Build the workspace window. The native window is not created until the event
+/// loop first spins and `show()` is called, so native shadow application is
 /// deferred to `reapply_visual_treatment` after the first show.
 pub fn build() -> Result<WorkspaceWindow> {
     let window = WorkspaceWindow::new().context("WorkspaceWindow::new failed")?;
+    native_window::install_hooks(window.window(), false);
     install_close_to_tray(&window);
     Ok(window)
+}
+
+/// The tab to open when Quill starts, or `None` to stay in the background.
+///
+/// A start by hand must not look as if nothing had happened, at least as long
+/// as the user has not been told how to use Quill. One at login is silent.
+pub fn tab_at_start(at_login: bool, can_be_used: bool, is_new: bool) -> Option<&'static str> {
+    match (at_login, can_be_used) {
+        (true, _) => None,
+        (false, false) => Some("settings"),
+        (false, true) => is_new.then_some("write"),
+    }
 }
 
 /// Intercept the OS close event so the X button hides the window instead
@@ -49,25 +61,45 @@ fn install_close_to_tray(window: &WorkspaceWindow) {
         // honored by older Slint backends; harmless duplication when
         // it is.
         if let Some(w) = weak.upgrade() {
+            w.invoke_rest();
             let _ = w.hide();
         }
         slint::CloseRequestResponse::HideWindow
     });
 }
 
-/// Re-apply the DWM drop shadow after the workspace has been shown for
-/// the first time. No-op on subsequent calls (guarded by `Once`).
+/// Follow the theme, now or as soon as the window exists. Its contents need
+/// only the property; the system draws the title bar.
+pub fn set_theme(window: &WorkspaceWindow, choice: ThemeChoice) {
+    let theme = window.global::<Theme>();
+    let was_fixed = theme.get_choice() != ThemeChoice::System;
+    theme.set_choice(choice);
+    if was_fixed || choice != ThemeChoice::System {
+        show_title_bar(window);
+    }
+}
+
+fn show_title_bar(window: &WorkspaceWindow) {
+    let title_bar = match window.global::<Theme>().get_choice() {
+        ThemeChoice::System => None,
+        ThemeChoice::Light => Some(TitleBar::Light),
+        ThemeChoice::Dark => Some(TitleBar::Dark),
+    };
+    let set = |w: &slint::winit_030::winit::window::Window| w.set_theme(title_bar);
+    window.window().with_winit_window(set);
+}
+
+/// Call after showing the workspace. The native drop shadow is applied only
+/// once (guarded by `Once`).
 pub fn reapply_visual_treatment(window: &WorkspaceWindow) {
-    VISUAL_ONCE.call_once(|| match hwnd_of(window) {
-        Ok(hwnd) => {
-            if let Err(e) = dwm_shadow::enable(hwnd) {
-                tracing::warn!("workspace DWM shadow enable failed (non-fatal): {e}");
-            }
-            tracing::debug!("workspace DWM shadow applied after first show");
-        }
-        Err(e) => {
-            tracing::warn!("workspace HWND unavailable after show — shadow skipped: {e}");
-        }
+    // The first `show()` has only just made the window. One that follows the
+    // system needs nothing.
+    if window.global::<Theme>().get_choice() != ThemeChoice::System {
+        show_title_bar(window);
+    }
+    VISUAL_ONCE.call_once(|| match native_window::enable_shadow(window.window()) {
+        Ok(()) => tracing::debug!("workspace native shadow applied after first show"),
+        Err(e) => tracing::warn!("workspace native shadow skipped (non-fatal): {e:#}"),
     });
 }
 
@@ -75,32 +107,28 @@ pub fn reapply_visual_treatment(window: &WorkspaceWindow) {
 /// focus. Called from the tray summon path after `show()` so clicking
 /// "Open Workspace" while another app is focused actually surfaces it.
 pub fn bring_to_front(window: &WorkspaceWindow) {
-    use windows::Win32::UI::WindowsAndMessaging::{
-        BringWindowToTop, SetForegroundWindow, ShowWindow, SW_RESTORE,
-    };
-
-    let Ok(hwnd) = hwnd_of(window) else {
-        tracing::debug!("workspace bring_to_front: HWND unavailable");
-        return;
-    };
-    unsafe {
-        let _ = ShowWindow(hwnd, SW_RESTORE);
-        let _ = BringWindowToTop(hwnd);
-        let _ = SetForegroundWindow(hwnd);
+    // It may have been hidden since yesterday, and "Today" with it.
+    if window.global::<AppBridge>().get_current_tab() == "history" {
+        window.global::<WorkspaceBridge>().invoke_search();
+    }
+    if let Err(e) = native_window::bring_to_front(window.window(), native_window::Raise::Restore) {
+        tracing::debug!("workspace bring_to_front: {e:#}");
     }
 }
 
-/// Extract the native Win32 HWND. Returns an error before the event loop
-/// has spun and `show()` has been called (winit creates the HWND lazily).
-pub fn hwnd_of(window: &WorkspaceWindow) -> Result<HWND> {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+#[cfg(test)]
+mod tests {
+    use super::tab_at_start;
 
-    let slint_handle = window.window().window_handle();
-    let rw_handle = slint_handle
-        .window_handle()
-        .context("workspace window has no raw window handle (not yet shown)")?;
-    match rw_handle.as_raw() {
-        RawWindowHandle::Win32(h) => Ok(HWND(h.hwnd.get() as *mut _)),
-        other => Err(anyhow::anyhow!("expected Win32 handle, got {:?}", other)),
+    #[test]
+    fn quill_opens_a_window_only_when_the_user_has_to_see_something() {
+        for is_new in [true, false] {
+            assert_eq!(tab_at_start(false, false, is_new), Some("settings"));
+            for can_be_used in [true, false] {
+                assert_eq!(tab_at_start(true, can_be_used, is_new), None);
+            }
+        }
+        assert_eq!(tab_at_start(false, true, true), Some("write"));
+        assert_eq!(tab_at_start(false, true, false), None);
     }
 }

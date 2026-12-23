@@ -132,14 +132,10 @@ fn process_name_for_pid(pid: u32) -> String {
 
 #[cfg(target_os = "macos")]
 fn detect_active_app() -> String {
-    use std::process::Command;
-    let out = Command::new("osascript")
-        .args(["-e", "tell application \"System Events\" to get name of first application process whose frontmost is true"])
-        .output();
-    if let Ok(o) = out {
-        return String::from_utf8_lossy(&o.stdout).trim().to_string();
-    }
-    String::new()
+    crate::platform::macos::apps::frontmost_name().unwrap_or_else(|e| {
+        tracing::debug!("frontmost app name unavailable: {e:#}");
+        String::new()
+    })
 }
 
 #[cfg(target_os = "linux")]

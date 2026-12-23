@@ -26,10 +26,9 @@ Closes #
 
 ## Checklist
 
-- [ ] `cargo fmt --all -- --check` passes
-- [ ] `cargo clippy --all-targets -- -D warnings` passes
-- [ ] `cargo test --all-features` passes
-- [ ] `npm run build` (in `ui/`) passes
+- [ ] `cargo fmt --check` passes
+- [ ] `cargo clippy --all-targets --features smoke -- -D warnings` passes
+- [ ] `cargo test --lib --test engine_integration` passes
 - [ ] Tested on my OS (specify: ___)
 - [ ] No API keys or secrets in the diff
 - [ ] Documentation updated if needed

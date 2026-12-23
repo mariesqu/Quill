@@ -6,33 +6,26 @@ use resvg::usvg::{Options, Tree};
 fn main() {
     // Compile Slint sources. main_window.slint is the compile-entry hub
     // that re-exports every Window, global, and struct used from Rust
-    // (OverlayWindow, WorkspaceWindow, PaletteWindow, PencilWindow,
-    // AppBridge, ModeInfo, ChainInfo, ...). slint-build emits Rust code
-    // which slint::include_modules!() picks up at build time.
+    // (OverlayWindow, WorkspaceWindow, PencilWindow, AppBridge, ModeInfo,
+    // ChainInfo, ...). slint-build emits Rust code which
+    // slint::include_modules!() picks up at build time.
     //
-    // Use the "native" style — we paint every widget ourselves (warm
-    // editorial palette driven by theme.slint), so the prior
-    // "fluent-dark" style was never rendered but still bloated generated
-    // code with its full widget implementations.
+    // Use the "native" style — we paint every widget ourselves from the
+    // tokens in theme.slint, so no other style's widgets are needed.
+    let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
+    let out_dir =
+        PathBuf::from(std::env::var("OUT_DIR").expect("cargo sets OUT_DIR for build scripts"));
     let slint_config = slint_build::CompilerConfiguration::new().with_style("native".into());
     slint_build::compile_with_config("src/ui/slint/main_window.slint", slint_config)
         .expect("slint compilation failed");
     println!("cargo:rerun-if-changed=src/ui/slint");
 
-    let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let svg_path = manifest_dir.join("resources/icons/plume.svg");
-    let out_dir =
-        PathBuf::from(std::env::var("OUT_DIR").expect("cargo sets OUT_DIR for build scripts"));
 
     // Re-run only when the source SVG or this script changes
     println!("cargo:rerun-if-changed={}", svg_path.display());
     println!("cargo:rerun-if-changed=build.rs");
-    // theme.slint imports TTFs from resources/fonts/ and workspace.slint
-    // references SVGs under resources/textures/. Without these, a font or
-    // texture change wouldn't trigger a rebuild and the embedded data would
-    // stay stale until `cargo clean`.
     println!("cargo:rerun-if-changed=resources/fonts");
-    println!("cargo:rerun-if-changed=resources/textures");
 
     let svg_bytes = std::fs::read(&svg_path)
         .unwrap_or_else(|e| panic!("cannot read {}: {e}", svg_path.display()));

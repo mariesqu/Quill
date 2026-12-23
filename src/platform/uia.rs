@@ -20,6 +20,7 @@ use windows::Win32::UI::Accessibility::{
     IUIAutomationTextRange, UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_TextPatternId,
 };
 
+use super::selection::{CaretQuery, FocusedControl};
 use super::traits::ScreenRect;
 
 pub struct Uia {
@@ -98,12 +99,8 @@ impl Uia {
             combined.push_str(&s);
         }
 
-        let trimmed = combined.trim().to_owned();
-        if trimmed.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some(trimmed))
-        }
+        // Outer whitespace belongs to the selection; only whitespace is none.
+        Ok(Some(combined).filter(|text| !text.trim().is_empty()))
     }
 
     /// Return the bounding rectangle of the current text selection (union of
@@ -143,13 +140,8 @@ impl Uia {
     /// is unavailable (control doesn't support the Text pattern, or
     /// `GetBoundingRectangles` returned empty for a collapsed caret).
     ///
-    /// Returns `Ok(Some((rect, editable, is_caret)))`:
-    /// - `editable` — whether the focused control is a text edit/doc control
-    /// - `is_caret` — `true` when `rect` is the caret/selection rect,
-    ///   `false` when it's the full element bounding rect
-    ///
     /// Returns `Ok(None)` if no element is focused.
-    pub fn editable_caret_or_element_bounds(&self) -> Result<Option<(ScreenRect, bool, bool)>> {
+    pub fn editable_caret_or_element_bounds(&self) -> CaretQuery {
         let element = match self.focused_element() {
             Ok(e) => e,
             Err(_) => return Ok(None),
@@ -161,7 +153,11 @@ impl Uia {
         // anyway — no point paying the extra COM cost.
         if editable {
             if let Ok(Some(caret)) = selection_bounds_for(&element) {
-                return Ok(Some((caret, true, true)));
+                return Ok(Some(FocusedControl {
+                    rect: caret,
+                    editable: true,
+                    has_selection: true,
+                }));
             }
         }
 
@@ -170,16 +166,16 @@ impl Uia {
                 .CurrentBoundingRectangle()
                 .context("CurrentBoundingRectangle")?
         };
-        Ok(Some((
-            ScreenRect {
+        Ok(Some(FocusedControl {
+            rect: ScreenRect {
                 left: rect.left,
                 top: rect.top,
                 right: rect.right,
                 bottom: rect.bottom,
             },
             editable,
-            false,
-        )))
+            has_selection: false,
+        }))
     }
 
     /// Return `true` if `element` is an editable text control (Edit or
@@ -254,7 +250,7 @@ fn selection_bounds_for(element: &IUIAutomationElement) -> Result<Option<ScreenR
         // SAFETY: rects_safearray is a raw SAFEARRAY pointer returned by Windows.
         let rects = unsafe { safearray_to_f64_vec(rects_safearray)? };
         // Each entry in the flat array is a (left, top, width, height) quad.
-        for chunk in rects.chunks_exact(4) {
+        for chunk in rects.as_chunks::<4>().0 {
             let l = chunk[0] as i32;
             let t = chunk[1] as i32;
             let w = chunk[2] as i32;

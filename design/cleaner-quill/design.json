@@ -1,0 +1,28 @@
+{
+  "title": "Cleaner Quill",
+  "brief": "Three structurally different, cleaner directions for Quill's floating window and workspace, each replacing the hard-to-read type and colours measured in the current theme",
+  "feature": "odd/tasks/cross-platform-performance.md",
+  "artboards": [
+    {
+      "file": "01-quiet-card.html",
+      "title": "Quiet card",
+      "tradeoff": "Lowest learning cost and the least to build; changing the action costs an extra click, and the original stays hidden until asked for",
+      "width": 1440,
+      "height": 4736
+    },
+    {
+      "file": "02-command-bar.html",
+      "title": "Command bar",
+      "tradeoff": "Fastest for people who use it daily, and takes free instructions; a newcomer meets a text field and a list first, and free instructions need new engine work",
+      "width": 1440,
+      "height": 4864
+    },
+    {
+      "file": "03-inline-review.html",
+      "title": "Inline review",
+      "tradeoff": "Most trust before replacing, best for grammar fixes; asks for more reading, covers the most screen, says little for translations, and is the hardest to build in Slint",
+      "width": 1440,
+      "height": 5058
+    }
+  ]
+}

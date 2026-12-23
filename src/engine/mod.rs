@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::future::Future;
 use std::sync::{Arc, Mutex};
 
 // Note on `.lock().unwrap()` throughout this module: release builds set
@@ -10,12 +10,13 @@ use std::sync::{Arc, Mutex};
 // but adds a dependency for a guarantee we already have from the abort
 // policy.
 
-use tokio::sync::oneshot;
-
-use crate::core::config::Config;
+use crate::core::config::{config_is_usable, Config, Store};
 use crate::core::modes::{ChainConfig, ModeConfig};
 
 pub mod compare;
+mod history_flow;
+#[cfg(test)]
+mod history_tests;
 pub mod hotkey_flow;
 pub mod streaming;
 pub mod tutor_flow;
@@ -24,9 +25,15 @@ pub mod tutor_flow;
 
 use tokio::sync::mpsc;
 
+use crate::platform::context::AppContext;
+use crate::platform::permission::{open_page, page_of};
 use crate::platform::traits::{ContextProbe, TextCapture, TextReplace};
-use crate::providers::Provider;
-use crate::state::{AppState, UiEvent};
+use crate::providers::{build_provider, Provider};
+use crate::state::app_state::{Operation, ToastKind};
+use crate::state::{AppState, Source, UiEvent};
+
+/// How many entries the History tab asks for at once.
+pub const HISTORY_PAGE: usize = 100;
 
 /// Cheap-to-clone handle to the running engine. Internally an `Arc<EngineInner>`.
 #[derive(Clone)]
@@ -34,8 +41,27 @@ pub struct Engine {
     inner: Arc<EngineInner>,
 }
 
-pub(crate) struct EngineInner {
+/// What a run works with. It keeps the settings it started with to its end,
+/// so its text only ever goes to one provider.
+pub struct Settings {
     pub config: Config,
+    pub(crate) provider: Arc<dyn Provider>,
+}
+
+impl Settings {
+    pub fn tutor_enabled(&self) -> bool {
+        self.config.tutor.enabled && self.config.history.enabled
+    }
+}
+
+/// Makes the provider for new settings.
+type Connect = Box<dyn Fn(&Config) -> Arc<dyn Provider> + Send + Sync>;
+
+pub(crate) struct EngineInner {
+    /// For the next run. Replaced as a whole when settings are saved.
+    settings: Mutex<Arc<Settings>>,
+    store: Store,
+    connect: Connect,
     pub modes: HashMap<String, ModeConfig>,
     pub chains: HashMap<String, ChainConfig>,
 
@@ -45,35 +71,8 @@ pub(crate) struct EngineInner {
     pub(crate) capture: Arc<dyn TextCapture>,
     pub(crate) replace: Arc<dyn TextReplace>,
     pub(crate) context: Arc<dyn ContextProbe>,
-    pub(crate) provider: Arc<dyn Provider>,
 
-    pub(crate) cancel_tx: Mutex<Option<oneshot::Sender<()>>>,
-    /// Dedicated cancel for the in-flight `compare_modes` operation.
-    /// Compare has its OWN cancellation lifecycle distinct from the
-    /// single-stream `cancel_tx` above: a compare runs two silent
-    /// streams concurrently via `tokio::join!`, and a user-initiated
-    /// cancel must terminate both arms simultaneously.
-    pub(crate) compare_cancel_tx: Mutex<Option<oneshot::Sender<()>>>,
-    /// Dedicated cancel for the in-flight tutor flow (explain / generate
-    /// lesson). Same lifecycle shape as `compare_cancel_tx`: one sender
-    /// per in-flight operation, taken by `cancel_stream` to terminate the
-    /// tutor's silent streams without affecting an unrelated single or
-    /// compare stream that might also be running.
-    pub(crate) tutor_cancel_tx: Mutex<Option<oneshot::Sender<()>>>,
-    /// Set by `cancel_stream_user` (CANCEL button in the overlay) and cleared
-    /// by the cancel arm of whichever stream observes it. Esc uses the silent
-    /// Dismiss path (`UiCommand::Dismiss` → engine-chained `cancel_stream()`),
-    /// which does NOT touch this flag. Differentiates a
-    /// user-initiated cancel — which must surface a "Cancelled" toast and
-    /// clear UI flags via `StreamCancelled` — from an engine-chained
-    /// cancel fired at the start of `execute_mode` / `execute_chain` /
-    /// `compare_modes` / `Dismiss` to abort the previous in-flight stream
-    /// before launching a new one (those must NOT emit StreamCancelled:
-    /// doing so would wipe the newly-starting stream's buffer and surface
-    /// a spurious toast).
-    pub(crate) user_cancel_flag: AtomicBool,
-
-    /// Serializes disk writes to `user.yaml`. `save_user_config` does a
+    /// Serializes disk writes to `user.yaml`. `Store::save` does a
     /// load → merge → write cycle with no file-level lock, so two concurrent
     /// writers racing on the channel (e.g. SaveConfig + SetLanguage fired
     /// back-to-back) can lose updates. Holding this async lock around the
@@ -96,7 +95,9 @@ impl Engine {
     ) -> Self {
         Self {
             inner: Arc::new(EngineInner {
-                config,
+                settings: Mutex::new(Arc::new(Settings { config, provider })),
+                store: Store::default(),
+                connect: Box::new(build_provider),
                 modes,
                 chains,
                 state,
@@ -104,18 +105,28 @@ impl Engine {
                 capture,
                 replace,
                 context,
-                provider,
-                cancel_tx: Mutex::new(None),
-                compare_cancel_tx: Mutex::new(None),
-                tutor_cancel_tx: Mutex::new(None),
-                user_cancel_flag: AtomicBool::new(false),
                 config_write_lock: tokio::sync::Mutex::new(()),
             }),
         }
     }
 
-    pub fn config(&self) -> &Config {
-        &self.inner.config
+    /// Keep the settings somewhere else, and make providers in another way.
+    /// For tests, before the engine is cloned.
+    #[allow(dead_code)]
+    pub fn stored_in(
+        mut self,
+        store: Store,
+        connect: impl Fn(&Config) -> Arc<dyn Provider> + Send + Sync + 'static,
+    ) -> Self {
+        let inner = Arc::get_mut(&mut self.inner).expect("the engine is not shared yet");
+        inner.store = store;
+        inner.connect = Box::new(connect);
+        self
+    }
+
+    /// The settings for a run that starts now.
+    pub fn settings(&self) -> Arc<Settings> {
+        self.inner.settings.lock().unwrap().clone()
     }
     pub fn modes(&self) -> &HashMap<String, ModeConfig> {
         &self.inner.modes
@@ -125,133 +136,131 @@ impl Engine {
     }
 
     pub fn history_enabled(&self) -> bool {
-        self.inner.config.history.enabled
+        self.settings().config.history.enabled
     }
 
-    pub fn tutor_enabled(&self) -> bool {
-        self.inner.config.tutor.enabled && self.history_enabled()
+    /// Whether Quill can be used and the user does not know it yet.
+    pub fn welcome_is_due(&self) -> bool {
+        config_is_usable(&self.settings().config) && !self.inner.store.was_welcomed()
     }
 
-    /// Fire every in-flight cancel channel. Returns `true` only if at
-    /// least one sender's receiver was still alive to observe the
-    /// signal. Does NOT touch `user_cancel_flag` — flag management is
-    /// the caller's job (`cancel_stream` clears it, `cancel_stream_user`
-    /// sets it).
-    ///
-    /// Counting `fired` only on `send().is_ok()` matters because slots
-    /// can legitimately hold stale senders after natural completion
-    /// (compare + single + tutor all leave the slot populated; the
-    /// install paths are fire-before-replace so the stale sender is
-    /// drained safely on the NEXT install). If we counted stale takes,
-    /// `cancel_stream_user` would report fired=true on idle cancels and
-    /// the leaked `user_cancel_flag` would stick, bleeding into the
-    /// next unrelated stream's cancel arm.
-    fn fire_all_cancels(&self) -> bool {
-        // No current caller holds two of these slot mutexes simultaneously —
-        // each is locked, taken, and dropped before the next. This order is
-        // declared prophylactically for future contributors: if you ever need
-        // to hold more than one, acquire in the order cancel_tx →
-        // compare_cancel_tx → tutor_cancel_tx to avoid potential deadlock.
-        let mut fired = false;
-        if let Some(tx) = self.inner.cancel_tx.lock().unwrap().take() {
-            if tx.send(()).is_ok() {
-                fired = true;
-            }
+    /// Merge `updates` into user.yaml, and use what it says from the next run
+    /// on. Returns why it could not be saved.
+    async fn save_settings(&self, updates: serde_json::Value) -> Option<String> {
+        let _w = self.inner.config_write_lock.lock().await;
+        let store = self.inner.store.clone();
+        let wanted = updates.clone();
+        // Sync file I/O — run on the blocking pool.
+        let saved = tokio::task::spawn_blocking(move || {
+            store.save(updates)?;
+            anyhow::Ok(store.read())
+        });
+        let (mut config, problem) = match saved.await.map_err(anyhow::Error::from) {
+            Ok(Ok(read)) => read,
+            Ok(Err(e)) | Err(e) => return Some(format!("{e:#}")),
+        };
+        if let Some(problem) = problem {
+            // What it would give are the built-in settings, and with them
+            // another provider.
+            self.emit(UiEvent::Error {
+                message: format!(
+                    "Quill goes on with the settings from before, because user.yaml has a mistake: {problem}"
+                ),
+            });
+            return None;
         }
-        // Also cancel any in-flight compare operation. Compare's two
-        // silent streams don't install the single-stream cancel_tx, so
-        // without this the user's cancel would only affect single
-        // streams and leave compare running in the background.
-        if let Some(tx) = self.inner.compare_cancel_tx.lock().unwrap().take() {
-            if tx.send(()).is_ok() {
-                fired = true;
-            }
+        // Settings does not offer it, and the database is opened at start.
+        config.history = self.settings().config.history.clone();
+        for variable in overruled(&wanted, &config) {
+            self.emit(UiEvent::Toast {
+                kind: ToastKind::Warning,
+                message: format!("{variable} is set and is used instead of what you have saved."),
+            });
         }
-        // Same reasoning for the tutor flow — explain/generate-lesson run
-        // silent streams that the base cancel_tx never sees.
-        if let Some(tx) = self.inner.tutor_cancel_tx.lock().unwrap().take() {
-            if tx.send(()).is_ok() {
-                fired = true;
-            }
+        let pinned = config.ui.overlay.pinned_translate.clone();
+        let provider = (self.inner.connect)(&config);
+        *self.inner.settings.lock().unwrap() = Arc::new(Settings { config, provider });
+        self.emit(UiEvent::SettingsChanged { pinned });
+        None
+    }
+
+    // ── Operations ────────────────────────────────────────────────────────
+    //
+    // Every mode, chain, compare and tutor request is an `Operation`, taken
+    // before its first await. Whoever starts, cancels or dismisses only
+    // updates `AppState` under its lock; that alone makes the old operation
+    // stale. A stale operation is harmless in two ways:
+    //   - `until_stopped` drops its future at the next await, which also
+    //     closes a pending connection;
+    //   - `if_current` refuses its state writes and events.
+    // Events that belong to a state change are emitted under the lock, so the
+    // UI receives them in the order the state changed.
+
+    /// Start a mode, chain or compare. Silently ends whatever was running.
+    fn start_primary(&self, mode: &str, language: &str, source: &Source) -> Operation {
+        let mut s = self.state().lock().unwrap();
+        s.tutor.stop();
+        let op = s.begin_stream(mode, language);
+        if let Source::Workspace { text } = source {
+            s.selected_text = text.clone();
+            s.margins = Default::default();
+            // The text did not come from another app and must not go there.
+            s.last_app_hint.clear();
+            s.focus_target = None;
         }
-        fired
+        self.emit(UiEvent::StreamStart {
+            mode: mode.to_string(),
+            language: language.to_string(),
+            in_workspace: *source != Source::Card,
+        });
+        op
     }
 
-    /// Engine-initiated cancel. Fires the three cancel channels WITHOUT
-    /// setting the user-cancel flag.
-    ///
-    /// Callers: `execute_mode`, `execute_chain`, `compare_modes`, and the
-    /// `Dismiss` handler. The chained-start paths need to abort any previous
-    /// in-flight stream before launching a new one; `Dismiss` drops an open
-    /// overlay without leaving a zombie stream behind. A StreamCancelled
-    /// emission here would wipe the newly-starting stream's UI state
-    /// (buffer, flags) and surface a spurious "Cancelled" toast on
-    /// workspace/palette, so this path stays silent.
-    ///
-    /// CRITICAL: clears `user_cancel_flag` BEFORE firing. Two leak paths
-    /// this guards against:
-    ///   1. Rapid CANCEL → Mode B: user hits CANCEL (flag=true, channel
-    ///      fired), then immediately selects Mode B. Mode A's cancel arm
-    ///      wakes on another worker AFTER begin_stream/StreamStart(B) —
-    ///      if the flag were still true it would emit StreamCancelled
-    ///      and wipe Mode B's fresh buffer.
-    ///   2. Natural completion race: a stream ends the same microsecond
-    ///      the user hits CANCEL. The stream-end arm wins the `select!`
-    ///      and exits, but cancel_stream_user's `store(true)` already
-    ///      landed. The flag leaks — the next engine-chained cancel
-    ///      would inherit it. Clearing here breaks that inheritance.
-    ///
-    /// Returns `true` if any cancel channel actually fired a sender —
-    /// i.e. a stream was in flight and its cancel arm WILL observe the
-    /// (now-false) flag.
-    #[must_use = "cancel_stream returns whether a cancel was delivered — ignore with `let _ = ...` if intentional"]
-    pub fn cancel_stream(&self) -> bool {
-        self.inner.user_cancel_flag.store(false, Ordering::Release);
-        self.fire_all_cancels()
+    /// Drive a primary operation, reporting its error if it is still current.
+    async fn run_primary(&self, op: &Operation, work: impl Future<Output = Result<(), String>>) {
+        if let Some(Err(message)) = until_stopped(op, work).await {
+            let _ = self.if_current(op, |s| {
+                s.fail_stream(&message);
+                self.emit(UiEvent::StreamError {
+                    message: message.clone(),
+                });
+            });
+        }
     }
 
-    /// User-initiated cancel (CANCEL button in the overlay; dispatched via
-    /// `UiCommand::CancelStream`). The flag must be set BEFORE firing the
-    /// cancel channels — the receiving cancel arm runs on another task
-    /// and can wake up as soon as `tx.send` completes, so setting the
-    /// flag after the send is a real race (the arm might read the old
-    /// `false`).
-    ///
-    /// Never drains the flag on a no-op. An idle cancel (nothing in flight)
-    /// LEAKS `user_cancel_flag = true` until consumed by either:
-    ///   (a) the next engine-chained `cancel_stream()` — invoked by
-    ///       `execute_mode`, `execute_chain`, `compare_modes`, and the
-    ///       `Dismiss` handler before they launch a new flow; or
-    ///   (b) an explicit `take_user_cancel()` drain at a stream entry
-    ///       point — `run_single_stream` closes the execute_mode →
-    ///       set_cancel_tx gap; the tutor entry points (`explain_entry` /
-    ///       `generate_lesson`) drain pre-install AND post-install to
-    ///       catch cancels landing in the predecessor-fire window.
-    /// The leak is acceptable because every subsequent user-triggered
-    /// operation drains it before proceeding.
-    ///
-    /// The previous "first_setter && !fired → drain" shortcut destroyed
-    /// cancel signals that arrived during the stream-setup gap between
-    /// `cancel_stream()` draining all slots and `set_cancel_tx()`
-    /// installing a fresh sender: `fire_all_cancels` returned false
-    /// (nothing live), the drain branch fired, and the subsequent
-    /// stream's post-install `take_user_cancel` read false — user's
-    /// cancel lost. That gap can span TTFT (tens of ms to seconds), so
-    /// the shortcut traded idle-leak hygiene for correctness on the hot
-    /// path.
-    #[must_use = "cancel_stream_user returns whether a cancel was delivered — ignore with `let _ = ...` if intentional"]
-    pub fn cancel_stream_user(&self) -> bool {
-        self.inner.user_cancel_flag.store(true, Ordering::Release);
-        self.fire_all_cancels()
+    /// Run `f` on the state only if the primary operation `op` is still
+    /// current. The error just unwinds the stale operation: `run_primary`
+    /// never shows it.
+    pub(crate) fn if_current<R>(
+        &self,
+        op: &Operation,
+        f: impl FnOnce(&mut AppState) -> R,
+    ) -> Result<R, String> {
+        let mut s = self.state().lock().unwrap();
+        if s.primary.is_current(op) {
+            Ok(f(&mut s))
+        } else {
+            Err("superseded".into())
+        }
     }
 
-    /// Consume the user-cancel flag. Returns `true` only when the cancel
-    /// was user-initiated — the stream cancel arms use this to decide
-    /// whether to emit `UiEvent::StreamCancelled` (clear UI + toast) or
-    /// exit silently so the chained next-stream's `StreamStart` owns the
-    /// UI reset.
-    pub(crate) fn take_user_cancel(&self) -> bool {
-        self.inner.user_cancel_flag.swap(false, Ordering::AcqRel)
+    /// User-initiated cancel (CANCEL button in the overlay). Takes effect
+    /// before it returns, whatever the operation is waiting for.
+    ///
+    /// Cancelling a tutor alone shows only a toast: `StreamCancelled` would
+    /// clear the finished primary result the tutor is explaining.
+    pub fn cancel_stream_user(&self) {
+        let mut s = self.state().lock().unwrap();
+        let tutor = s.tutor.stop();
+        if s.is_streaming {
+            s.stop_stream();
+            self.emit(UiEvent::StreamCancelled);
+        } else if tutor {
+            self.emit(UiEvent::Toast {
+                kind: ToastKind::Info,
+                message: "Cancelled".into(),
+            });
+        }
     }
 
     /// Send a `UiEvent`. Drops silently if the receiver has been closed
@@ -272,211 +281,110 @@ impl Engine {
     pub(crate) fn context(&self) -> &Arc<dyn ContextProbe> {
         &self.inner.context
     }
-    pub(crate) fn provider(&self) -> &Arc<dyn Provider> {
-        &self.inner.provider
-    }
 
-    /// Fire-before-replace install of the single-stream cancel channel.
-    /// A stale sender left in the slot (natural-completion path no
-    /// longer drains it — see streaming::run_single_stream) is fired on
-    /// the next install; its receiver has been dropped so the send
-    /// fails harmlessly. This avoids the clobber class where a
-    /// successor stream B's install could have its Sender stolen by
-    /// predecessor A's manual cleanup.
-    pub(crate) fn set_cancel_tx(&self, tx: oneshot::Sender<()>) {
-        let mut slot = self.inner.cancel_tx.lock().unwrap();
-        if let Some(old) = slot.take() {
-            let _ = old.send(());
-        }
-        *slot = Some(tx);
-    }
-
-    pub async fn execute_mode(
-        &self,
-        mode: String,
-        language: String,
-        extra_instruction: Option<String>,
-    ) {
-        let _ = self.cancel_stream();
-
-        {
-            let mut s = self.state().lock().unwrap();
-            s.begin_stream(&mode, &language);
-        }
-
-        self.emit(UiEvent::StreamStart {
-            mode: mode.clone(),
-            language: language.clone(),
-        });
-
-        // Resolve active context OUTSIDE any lock — FFI can block for tens of ms.
-        let ctx_probe = self.context().clone();
-        let ctx = tokio::task::spawn_blocking(move || ctx_probe.active_context())
+    /// Resolve the active app context. The FFI behind it can block for tens
+    /// of ms, so never call this with the state locked.
+    async fn resolve_context(&self) -> AppContext {
+        let probe = self.context().clone();
+        tokio::task::spawn_blocking(move || probe.active_context())
             .await
-            .unwrap_or_default();
+            .unwrap_or_default()
+    }
 
-        let (original, system, user, history_en, tutor_en) = {
-            let s = self.state().lock().unwrap();
-            let built = crate::core::prompt::build_prompt(
-                &s.selected_text,
+    pub async fn execute_mode(&self, mode: String, language: String, source: Source) {
+        let settings = self.settings();
+        let op = self.start_primary(&mode, &language, &source);
+        self.run_primary(&op, async {
+            let ctx = self.resolve_context().await;
+            let original = self.if_current(&op, |s| s.selected_text.clone())?;
+            let (system, user) = crate::core::prompt::build_prompt(
+                &original,
                 &mode,
                 self.modes(),
                 &ctx,
                 &language,
-                &self.config().persona,
-                extra_instruction.as_deref(),
-            );
-            match built {
-                Ok((sys, usr)) => (
-                    s.selected_text.clone(),
-                    sys,
-                    usr,
-                    self.history_enabled(),
-                    self.tutor_enabled(),
-                ),
-                Err(err) => {
-                    drop(s);
-                    self.state().lock().unwrap().fail_stream(&err);
-                    self.emit(UiEvent::StreamError { message: err });
-                    return;
-                }
-            }
-        };
-
-        let engine = self.clone();
-        if let Some(full_text) = streaming::run_single_stream(engine.clone(), system, user).await {
-            streaming::finalize_result(
-                engine, &original, &full_text, &mode, &language, history_en, tutor_en,
-            )
-            .await;
-        }
+                &settings.config.persona,
+                None,
+            )?;
+            let text = streaming::run_single_stream(self, &settings, &op, &system, &user).await?;
+            streaming::finalize_result(self, &settings, &op, &original, &text, &mode, &language)
+                .await
+        })
+        .await;
     }
 
-    pub async fn execute_chain(
-        &self,
-        chain_id: String,
-        language: String,
-        extra_instruction: Option<String>,
-    ) {
-        let _ = self.cancel_stream();
-
+    pub async fn execute_chain(&self, chain_id: String, language: String, source: Source) {
         let steps = match self.chains().get(&chain_id).map(|c| c.steps.clone()) {
             Some(s) if !s.is_empty() => s,
             _ => {
-                let msg = format!("Unknown or empty chain: {chain_id}");
-                self.state().lock().unwrap().fail_stream(&msg);
-                self.emit(UiEvent::StreamError { message: msg });
+                let message = format!("Unknown or empty chain: {chain_id}");
+                let mut s = self.state().lock().unwrap();
+                s.tutor.stop();
+                s.fail_stream(&message);
+                self.emit(UiEvent::StreamError { message });
                 return;
             }
         };
 
+        let settings = self.settings();
         let total = steps.len();
-        let chain_original = self.state().lock().unwrap().selected_text.clone();
-        let mut current_text = chain_original.clone();
+        let chain_mode = format!("chain:{chain_id}");
+        let op = self.start_primary(&chain_mode, &language, &source);
+        self.run_primary(&op, async {
+            // Resolve context once — the active app doesn't change mid-chain.
+            let ctx = self.resolve_context().await;
+            // `selected_text` keeps the user's selection for the whole chain;
+            // the text passed between steps stays local.
+            let original = self.if_current(&op, |s| s.selected_text.clone())?;
+            let mut text = original.clone();
 
-        // Resolve context once — the active app doesn't change mid-chain.
-        let ctx_probe = self.context().clone();
-        let ctx = tokio::task::spawn_blocking(move || ctx_probe.active_context())
-            .await
-            .unwrap_or_default();
+            for (idx, step_mode) in steps.iter().enumerate() {
+                self.if_current(&op, |s| {
+                    if idx > 0 {
+                        // The UI clears its own copy of the buffer on
+                        // StreamStart.
+                        s.stream_buffer.clear();
+                        self.emit(UiEvent::StreamStart {
+                            mode: chain_mode.clone(),
+                            language: language.clone(),
+                            in_workspace: source != Source::Card,
+                        });
+                    }
+                    s.chain_progress = Some(crate::state::ChainProgress {
+                        step: idx + 1,
+                        total,
+                        mode: step_mode.clone(),
+                    });
+                    self.emit(UiEvent::ChainProgress {
+                        step: idx + 1,
+                        total,
+                        mode: step_mode.clone(),
+                    });
+                })?;
 
-        {
-            let mut s = self.state().lock().unwrap();
-            s.begin_stream(&format!("chain:{chain_id}"), &language);
-        }
-
-        self.emit(UiEvent::StreamStart {
-            mode: format!("chain:{chain_id}"),
-            language: language.clone(),
-        });
-
-        // Cleanup helper — must run on EVERY exit path (success, cancel,
-        // prompt-build error) so the user's original selection and a clean
-        // chain_progress are always restored. A scope-local closure keeps
-        // the logic in one place without requiring a full guard type.
-        let restore_session = |engine: &Engine, original: &str| {
-            let mut s = engine.state().lock().unwrap();
-            s.selected_text = original.to_string();
-            s.chain_progress = None;
-        };
-
-        for (idx, step_mode) in steps.iter().enumerate() {
-            self.emit(UiEvent::ChainProgress {
-                step: idx + 1,
-                total,
-                mode: step_mode.clone(),
-            });
-            {
-                let mut s = self.state().lock().unwrap();
-                s.chain_progress = Some(crate::state::ChainProgress {
-                    step: idx + 1,
-                    total,
-                    mode: step_mode.clone(),
-                });
-                // The next step's input is the previous step's output.
-                s.selected_text = current_text.clone();
-            }
-
-            let (system, user) = {
-                let s = self.state().lock().unwrap();
-                let built = crate::core::prompt::build_prompt(
-                    &current_text,
+                let (system, user) = crate::core::prompt::build_prompt(
+                    &text,
                     step_mode,
                     self.modes(),
                     &ctx,
                     &language,
-                    &self.config().persona,
-                    if idx == 0 {
-                        extra_instruction.as_deref()
-                    } else {
-                        None
-                    },
-                );
-                match built {
-                    Ok(p) => p,
-                    Err(err) => {
-                        drop(s);
-                        self.state().lock().unwrap().fail_stream(&err);
-                        self.emit(UiEvent::StreamError { message: err });
-                        // Restore before bailing so a retry sees the right
-                        // selection — previously the chain's intermediate
-                        // step text was left in selected_text.
-                        restore_session(self, &chain_original);
-                        return;
-                    }
-                }
-            };
-
-            match streaming::run_single_stream(self.clone(), system, user).await {
-                Some(text) => current_text = text,
-                None => {
-                    // Cancelled or errored mid-chain. Same restoration — we
-                    // must not leave the user's selection pointing at an
-                    // intermediate step's output.
-                    restore_session(self, &chain_original);
-                    return;
-                }
+                    &settings.config.persona,
+                    None,
+                )?;
+                text = streaming::run_single_stream(self, &settings, &op, &system, &user).await?;
             }
-        }
 
-        // Restore the original selection so a follow-up retry operates on
-        // what the user selected, not the last intermediate step's input.
-        let (history_en, tutor_en) = {
-            let mut s = self.state().lock().unwrap();
-            s.selected_text = chain_original.clone();
-            s.chain_progress = None;
-            (self.history_enabled(), self.tutor_enabled())
-        };
-
-        streaming::finalize_result(
-            self.clone(),
-            &chain_original,
-            &current_text,
-            &format!("chain:{chain_id}"),
-            &language,
-            history_en,
-            tutor_en,
-        )
+            streaming::finalize_result(
+                self,
+                &settings,
+                &op,
+                &original,
+                &text,
+                &chain_mode,
+                &language,
+            )
+            .await
+        })
         .await;
     }
 
@@ -486,29 +394,29 @@ impl Engine {
             ExecuteMode {
                 mode,
                 language,
-                extra,
+                source,
             } => {
-                self.execute_mode(mode, language, extra).await;
+                self.execute_mode(mode, language, source).await;
             }
             ExecuteChain {
                 chain_id,
                 language,
-                extra,
+                source,
             } => {
-                self.execute_chain(chain_id, language, extra).await;
+                self.execute_chain(chain_id, language, source).await;
             }
             CompareModes {
                 mode_a,
                 mode_b,
                 language,
-                extra,
+                source,
             } => {
-                compare::compare_modes(self.clone(), mode_a, mode_b, language, extra).await;
+                compare::compare_modes(self.clone(), mode_a, mode_b, language, source).await;
             }
             RequestTutorExplain { entry_id } => {
                 // id == 0 is a sentinel meaning "the UI didn't have an id,
                 // use whatever was last finalised". This matches the
-                // default-zero property on AppBridge.last-entry-id so a
+                // default-zero property of the Tutor tab, so a
                 // click fired before StreamDone has propagated still hits
                 // the right entry.
                 let resolved_id = if entry_id == 0 {
@@ -521,33 +429,18 @@ impl Engine {
                     // pane already shows "No explanation yet" copy).
                     return;
                 }
-                // History calls are blocking SQLite; run on the blocking
-                // pool so we don't stall a tokio worker.
-                let entry_res = tokio::task::spawn_blocking(move || {
-                    crate::core::history::get_entry(resolved_id)
-                })
-                .await;
-                if let Ok(Ok(entry)) = entry_res {
-                    tutor_flow::explain_entry(
-                        self.clone(),
-                        entry.id,
-                        entry.original_text,
-                        entry.output_text,
-                        entry.mode.unwrap_or_default(),
-                        entry.language.unwrap_or_default(),
-                    )
-                    .await;
-                }
+                tutor_flow::explain_stored_entry(self, resolved_id).await;
             }
             GenerateLesson { period } => {
                 tutor_flow::generate_lesson(self.clone(), period).await;
             }
-            ConfirmReplace => {
-                let (text, focus_target) = {
+            ConfirmReplace { chosen } => {
+                let (last_result, focus_target, [before, after]) = {
                     let s = self.state().lock().unwrap();
-                    (s.last_result.clone(), s.focus_target)
+                    (s.last_result.clone(), s.focus_target, s.margins.clone())
                 };
-                if !text.is_empty() {
+                let text = chosen.unwrap_or_else(|| last_result.clone());
+                if !last_result.is_empty() && !text.is_empty() {
                     // ORDER MATTERS here. SetForegroundWindow is gated by
                     // UIPI — the calling process must already be foreground
                     // (or have been granted permission via
@@ -563,7 +456,8 @@ impl Engine {
                     //   2. Let the OS process the visibility change (small
                     //      sleep; winit's hide isn't instantly synchronous
                     //      with DefWindowProc's foreground reassignment).
-                    //   3. NOW restore the user's original HWND as
+                    // `TextReplace::paste` does the rest, off this thread:
+                    //   3. NOW restore the user's original window as
                     //      foreground — our process no longer has a visible
                     //      window contending, so SetForegroundWindow
                     //      succeeds cleanly.
@@ -574,34 +468,36 @@ impl Engine {
                     //   5. Paste.
                     self.emit(crate::state::UiEvent::DismissOverlay);
                     tokio::time::sleep(std::time::Duration::from_millis(60)).await;
-                    if let Some(snapshot) = focus_target {
-                        restore_foreground_window(snapshot);
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
-                    if let Err(e) = self.replace().paste(&text).await {
-                        self.emit(crate::state::UiEvent::Error {
-                            message: format!("Paste failed: {e}"),
+                    // Without it, the result would touch the next word.
+                    let whole = format!("{before}{text}{after}");
+                    if let Err(e) = self.replace().paste(&whole, focus_target).await {
+                        // Under the lock, so that a new capture either comes
+                        // first and is seen here, or is shown after this.
+                        let s = self.state().lock().unwrap();
+                        self.emit(if s.is_done && s.last_result == last_result {
+                            crate::state::UiEvent::ReplaceFailed {
+                                result: text,
+                                message: format!("{e:#}"),
+                                page: page_of(&e),
+                            }
+                        } else {
+                            crate::state::UiEvent::Error {
+                                message: format!("Your text was not replaced: {e:#}"),
+                            }
                         });
                     }
                 }
             }
             CancelStream => {
-                let _ = self.cancel_stream_user();
+                self.cancel_stream_user();
             }
             Dismiss => {
                 // Overlay-only dismiss. The workspace has its own close
                 // path (window X / Esc call window.hide() directly on the
                 // Slint side — no engine round-trip needed).
-                let _ = self.cancel_stream();
-                {
-                    let mut s = self.state().lock().unwrap();
-                    s.is_streaming = false;
-                    // Also clear is_done — leaving it latched means the
-                    // next summon boots with a stale "done" flag until
-                    // begin_stream clears it, and the bridge's DismissOverlay
-                    // handler already clears both UI flags via apply_to_all.
-                    s.is_done = false;
-                }
+                let mut s = self.state().lock().unwrap();
+                s.tutor.stop();
+                s.stop_stream();
                 self.emit(crate::state::UiEvent::DismissOverlay);
             }
             DismissWorkspace => {
@@ -611,283 +507,86 @@ impl Engine {
                 self.emit(crate::state::UiEvent::DismissWorkspace);
             }
             LoadHistory { limit } => {
-                // SQLite calls are blocking. Running them directly on a
-                // tokio worker stalls the scheduler; spawn_blocking moves
-                // them to the dedicated blocking pool.
-                let result =
-                    tokio::task::spawn_blocking(move || crate::core::history::get_recent(limit))
-                        .await;
-                match result {
-                    Ok(Ok(entries)) => {
-                        self.state().lock().unwrap().history_entries = entries.clone();
-                        self.emit(crate::state::UiEvent::HistoryLoaded(entries));
-                    }
-                    Ok(Err(e)) => {
-                        self.emit(crate::state::UiEvent::Error {
-                            message: format!("History load failed: {e}"),
-                        });
-                    }
-                    Err(e) => {
-                        self.emit(crate::state::UiEvent::Error {
-                            message: format!("History load task failed: {e}"),
-                        });
-                    }
-                }
+                history_flow::search(self, 0, String::new(), limit).await;
+            }
+            SearchHistory {
+                request,
+                query,
+                limit,
+            } => {
+                history_flow::search(self, request, query, limit).await;
+            }
+            MoreHistory => {
+                history_flow::more(self, HISTORY_PAGE).await;
+            }
+            OpenHistoryEntry { entry_id } => {
+                history_flow::open(self, entry_id).await;
             }
             ToggleFavorite { entry_id } => {
-                let result = tokio::task::spawn_blocking(move || {
-                    crate::core::history::toggle_favorite(entry_id)
-                })
-                .await;
-                match result {
-                    Ok(Ok(new_state)) => {
-                        // Mirror into AppState so the Slint list can re-render.
-                        let mut s = self.state().lock().unwrap();
-                        if let Some(entry) = s.history_entries.iter_mut().find(|e| e.id == entry_id)
-                        {
-                            entry.favorited = new_state;
-                        }
-                        drop(s);
-                        self.emit(crate::state::UiEvent::HistoryEntryUpdated {
-                            id: entry_id,
-                            favorited: new_state,
-                        });
-                    }
-                    Ok(Err(e)) => {
-                        self.emit(crate::state::UiEvent::Error {
-                            message: format!("Toggle favorite failed: {e}"),
-                        });
-                    }
-                    Err(e) => {
-                        self.emit(crate::state::UiEvent::Error {
-                            message: format!("Toggle favorite task failed: {e}"),
-                        });
-                    }
-                }
+                history_flow::toggle_favorite(self, entry_id).await;
             }
-            ExportHistory { format: fmt, path } => {
-                // Export walks the full history table + writes the file —
-                // both blocking. Run on the blocking pool.
-                let path_for_msg = path.clone();
-                let result = tokio::task::spawn_blocking(move || match fmt.as_str() {
-                    "json" => export_history_json(&path),
-                    "csv" => export_history_csv(&path),
-                    "md" => export_history_md(&path),
-                    other => Err(anyhow::anyhow!("unknown export format: {other}")),
-                })
-                .await;
-                let msg = match result {
-                    Ok(Ok(())) => format!("Exported to {}", path_for_msg.display()),
-                    Ok(Err(e)) => format!("Export failed: {e}"),
-                    Err(e) => format!("Export task failed: {e}"),
-                };
-                self.emit(crate::state::UiEvent::Toast {
-                    kind: crate::state::app_state::ToastKind::Info,
-                    message: msg,
-                });
+            ExportHistory {
+                entry_id,
+                format,
+                path,
+            } => {
+                history_flow::export(self, entry_id, format, path).await;
             }
-            SaveConfig { updates } => {
-                let _w = self.inner.config_write_lock.lock().await;
-                // save_user_config does sync file I/O — run on blocking pool.
-                let result = tokio::task::spawn_blocking(move || {
-                    crate::core::config::save_user_config(updates)
-                })
-                .await;
-                match result {
-                    Ok(Ok(())) => {
-                        self.emit(crate::state::UiEvent::Toast {
-                            kind: crate::state::app_state::ToastKind::Success,
-                            message: "Settings saved".into(),
-                        });
-                    }
-                    Ok(Err(e)) => {
-                        self.emit(crate::state::UiEvent::Error {
-                            message: format!("Save config failed: {e}"),
-                        });
-                    }
-                    Err(e) => {
-                        self.emit(crate::state::UiEvent::Error {
-                            message: format!("Save config task failed: {e}"),
-                        });
-                    }
+            SaveConfig { form, updates } => {
+                let error = self.save_settings(updates).await;
+                let is_saved = error.is_none();
+                self.emit(UiEvent::ConfigSaved { form, error });
+                if is_saved && self.welcome_is_due() {
+                    self.emit(UiEvent::Ready);
                 }
             }
             SetLanguage { code } => {
-                // Broadcast to every window's AppBridge — the picker on
-                // one window must mirror to the other two. No AppState
-                // write needed: ExecuteMode carries the language as an arg
-                // (sourced from AppBridge.active-language); AppState no
-                // longer tracks an authoritative language of its own.
-                self.emit(crate::state::UiEvent::LanguageChanged { code: code.clone() });
-                // Persist to user.yaml under the config write lock.
-                let _w = self.inner.config_write_lock.lock().await;
-                let code_for_task = code;
-                let result = tokio::task::spawn_blocking(move || {
-                    let updates = serde_json::json!({ "language": code_for_task });
-                    crate::core::config::save_user_config(updates)
-                })
-                .await;
-                match result {
-                    Ok(Ok(())) => {}
-                    Ok(Err(e)) => self.emit(crate::state::UiEvent::Error {
+                // Every run carries its language, so AppState has none to change.
+                self.emit(UiEvent::LanguageChanged { code: code.clone() });
+                let updates = serde_json::json!({ "language": code });
+                if let Some(e) = self.save_settings(updates).await {
+                    self.emit(UiEvent::Error {
                         message: format!("Save language failed: {e}"),
-                    }),
-                    Err(e) => self.emit(crate::state::UiEvent::Error {
-                        message: format!("Save language task failed: {e}"),
-                    }),
+                    });
                 }
             }
-            EmitError { message } => {
-                self.emit(crate::state::UiEvent::Error { message });
+            Welcomed => {
+                if let Err(e) = self.inner.store.set_welcomed() {
+                    tracing::warn!("the user will be told again that Quill is ready: {e:#}");
+                }
             }
-            EmitInfo { message } => {
-                self.emit(crate::state::UiEvent::Toast {
-                    kind: crate::state::app_state::ToastKind::Info,
-                    message,
-                });
-            }
-            SwitchTab { tab } => {
-                // The bridge's local handler has already updated the Slint
-                // side (AppBridge.current-tab). Routing through the engine
-                // lets tab-switch side effects (e.g. auto-load history on
-                // entering the History tab) hook here.
-                if tab == "history" {
-                    // Inlined rather than re-dispatched as another UiCommand
-                    // so the tab switch and the history load are observed
-                    // atomically by the UI. SQLite is blocking — run the
-                    // get_recent call on the blocking pool so we don't stall
-                    // a tokio worker.
-                    let result =
-                        tokio::task::spawn_blocking(move || crate::core::history::get_recent(100))
-                            .await;
-                    match result {
-                        Ok(Ok(entries)) => {
-                            self.state().lock().unwrap().history_entries = entries.clone();
-                            self.emit(crate::state::UiEvent::HistoryLoaded(entries));
-                        }
-                        Ok(Err(e)) => {
-                            self.emit(crate::state::UiEvent::Error {
-                                message: format!("History load failed: {e}"),
-                            });
-                        }
-                        Err(e) => {
-                            self.emit(crate::state::UiEvent::Error {
-                                message: format!("History load task failed: {e}"),
-                            });
-                        }
-                    }
+            OpenSettingsPage { page } => {
+                let opened = tokio::task::spawn_blocking(move || open_page(page)).await;
+                if let Err(e) = opened.map_err(anyhow::Error::from).flatten() {
+                    self.emit(UiEvent::Error {
+                        message: format!("The page could not be opened: {e:#}"),
+                    });
                 }
             }
         }
     }
 }
 
-// ── Foreground window restore ────────────────────────────────────────────────
-
-/// Restore foreground to a previously snapshotted HWND. Called right before
-/// `Replace`'s Ctrl+V simulation so the paste lands in the original app.
-///
-/// Windows' `SetForegroundWindow` is gated by UIPI: it only succeeds when
-/// the calling process is already foreground OR was granted permission via
-/// `AllowSetForegroundWindow`. In our case the overlay just had foreground
-/// (the user clicked Replace), so we satisfy rule 1 and the call works.
-/// If it still fails we fall back to `BringWindowToTop` which at least
-/// raises the Z-order.
-fn restore_foreground_window(snapshot: crate::state::FocusSnapshot) {
-    #[cfg(target_os = "windows")]
-    {
-        use windows::Win32::Foundation::HWND;
-        use windows::Win32::UI::WindowsAndMessaging::{
-            BringWindowToTop, IsWindow, SetForegroundWindow, ShowWindow, SW_RESTORE,
-        };
-
-        let hwnd = HWND(snapshot.hwnd_raw as *mut _);
-        unsafe {
-            if !IsWindow(hwnd).as_bool() {
-                tracing::warn!(
-                    "restore_foreground_window: stale HWND {:p} — window no longer exists",
-                    hwnd.0
-                );
-                return;
-            }
-            // Unminimize in case the user minimized the target after the
-            // hotkey fired but before clicking Replace.
-            let _ = ShowWindow(hwnd, SW_RESTORE);
-            let _ = BringWindowToTop(hwnd);
-            if !SetForegroundWindow(hwnd).as_bool() {
-                tracing::warn!(
-                    "SetForegroundWindow({:p}) returned false — paste may land on wrong window",
-                    hwnd.0
-                );
-            }
-        }
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = snapshot;
-    }
+/// The environment variables that decide instead of what was saved.
+fn overruled(saved: &serde_json::Value, config: &Config) -> Vec<&'static str> {
+    let address = config.base_url.as_deref().unwrap_or_default();
+    [
+        ("provider", config.provider.as_str(), "QUILL_PROVIDER"),
+        ("model", config.model.as_str(), "QUILL_MODEL"),
+        ("base_url", address, "QUILL_BASE_URL"),
+    ]
+    .into_iter()
+    .filter(|(name, used, _)| saved[*name].as_str().is_some_and(|saved| saved != *used))
+    .map(|(_, _, variable)| variable)
+    .collect()
 }
 
-// ── History export helpers ───────────────────────────────────────────────────
-
-fn export_history_json(dest: &std::path::Path) -> anyhow::Result<()> {
-    let entries = crate::core::history::get_all_entries()?;
-    let json = serde_json::to_string_pretty(&entries)?;
-    std::fs::create_dir_all(dest.parent().unwrap_or(std::path::Path::new(".")))?;
-    std::fs::write(dest, json)?;
-    Ok(())
-}
-
-fn export_history_csv(dest: &std::path::Path) -> anyhow::Result<()> {
-    // RFC 4180: CRLF line terminators between records, fields wrapped in
-    // double quotes, inner quotes doubled. Literal newlines inside quoted
-    // fields are LEGAL — we normalise any `\r\n` inside a field to `\n` so
-    // Excel doesn't break the row boundary, but we keep the `\n`s because
-    // stripping them would mangle multi-line rewrites.
-    let entries = crate::core::history::get_all_entries()?;
-    let mut out = String::from("id,timestamp,mode,language,original,output,favorited\r\n");
-    for e in entries {
-        let original = e.original_text.replace("\r\n", "\n");
-        let output = e.output_text.replace("\r\n", "\n");
-        let fields = [
-            e.id.to_string(),
-            e.timestamp,
-            e.mode.unwrap_or_default(),
-            e.language.unwrap_or_default(),
-            original,
-            output,
-            if e.favorited { "1".into() } else { "0".into() },
-        ];
-        for (i, f) in fields.iter().enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
-            out.push('"');
-            out.push_str(&f.replace('"', "\"\""));
-            out.push('"');
-        }
-        out.push_str("\r\n");
+/// Drive `work` until it finishes or `op` stops being current, whichever comes
+/// first. `None` means stopped; `work` has then been dropped where it stood.
+pub(crate) async fn until_stopped<T>(op: &Operation, work: impl Future<Output = T>) -> Option<T> {
+    tokio::select! {
+        biased;
+        _ = op.stopped() => None,
+        out = work => Some(out),
     }
-    std::fs::create_dir_all(dest.parent().unwrap_or(std::path::Path::new(".")))?;
-    std::fs::write(dest, out)?;
-    Ok(())
-}
-
-fn export_history_md(dest: &std::path::Path) -> anyhow::Result<()> {
-    let entries = crate::core::history::get_all_entries()?;
-    let mut out = String::from("# Quill History Export\n\n");
-    for e in entries {
-        out.push_str(&format!(
-            "## {} — {}\n\n**Mode:** {}  \n**Language:** {}  \n\n### Original\n\n{}\n\n### Output\n\n{}\n\n---\n\n",
-            e.timestamp,
-            if e.favorited { "★" } else { "" },
-            e.mode.as_deref().unwrap_or("—"),
-            e.language.as_deref().unwrap_or("—"),
-            e.original_text,
-            e.output_text,
-        ));
-    }
-    std::fs::create_dir_all(dest.parent().unwrap_or(std::path::Path::new(".")))?;
-    std::fs::write(dest, out)?;
-    Ok(())
 }

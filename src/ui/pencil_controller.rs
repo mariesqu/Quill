@@ -6,9 +6,9 @@
 //! - Re-entrancy when UIA internally posts its own events
 //! - Blocking the tokio worker pool on synchronous COM calls
 //!
-//! The worker owns a single `Uia` instance constructed on its thread via
-//! `Uia::with` (a thread-local singleton — `Uia::new()` is called lazily on
-//! first access, which calls `CoInitializeEx` on that OS thread).
+//! The queries go through `platform::selection`, which on Windows keeps one
+//! thread-local `Uia` instance: COM is initialised on this worker's OS thread
+//! by its first query.
 //!
 //! The worker doubles as a selection-state poller. Because Windows does
 //! NOT emit focus events when the selection inside an already-focused
@@ -26,7 +26,8 @@ use std::time::Duration;
 use slint::ComponentHandle;
 
 use crate::platform::caret::FocusEvent;
-use crate::platform::uia::Uia;
+use crate::platform::selection::{self, CaretQuery, FocusedControl};
+use crate::platform::window as native_window;
 use crate::ui::{pencil_window, PencilWindow};
 
 /// How often the worker wakes up to re-query UIA selection state when no
@@ -35,8 +36,8 @@ use crate::ui::{pencil_window, PencilWindow};
 /// negligible (one cross-process COM call per tick).
 const POLL_INTERVAL: Duration = Duration::from_millis(120);
 
-/// Thread-local flag: have we applied Win32 styles to the pencil window yet?
-/// Styles must be applied AFTER the event loop creates the native HWND (i.e.,
+/// Thread-local flag: have we applied native styles to the pencil window yet?
+/// Styles must be applied AFTER the event loop creates the native window (i.e.,
 /// after the first `show()`). We do it once on the Slint thread.
 use std::cell::Cell;
 thread_local! {
@@ -98,11 +99,10 @@ impl PencilController {
                         Err(RecvTimeoutError::Disconnected) => break,
                     };
 
-                    // Uia::with lazily initialises COM + IUIAutomation on
-                    // this thread's first call.
-                    let cmd = Uia::with(|uia| query_pencil_state(uia, got_event))
-                        .ok()
-                        .flatten();
+                    // `None`: the accessibility service is unavailable, so
+                    // leave the pencil as it is.
+                    let cmd = selection::editable_caret_or_element_bounds()
+                        .and_then(|query| query_pencil_state(query, got_event));
 
                     // Dedup: only cross the thread boundary when the command
                     // actually changes. Slint windows are cheap to update,
@@ -144,19 +144,22 @@ impl Drop for PencilController {
     }
 }
 
-/// Query the current pencil state from UIA and translate it into a command.
+/// Translate the state of the focused control into a pencil command.
 ///
 /// Option B semantics: the pencil is visible ONLY when the focused control
 /// is an editable text control AND the user has a non-empty selection
-/// (`is_caret` is `true`, meaning `editable_caret_or_element_bounds`
-/// returned a real caret/selection rect — not the fallback element rect).
+/// (`has_selection`, so `rect` is that of the selection).
 ///
 /// `triggered_by_event` is purely for logging — the logic is identical
 /// regardless of whether this call was woken by a focus event or by the
 /// periodic poll.
-fn query_pencil_state(uia: &Uia, triggered_by_event: bool) -> Option<PencilCmd> {
-    match uia.editable_caret_or_element_bounds() {
-        Ok(Some((rect, true, true))) => {
+fn query_pencil_state(query: CaretQuery, triggered_by_event: bool) -> Option<PencilCmd> {
+    match query {
+        Ok(Some(FocusedControl {
+            rect,
+            editable: true,
+            has_selection: true,
+        })) => {
             // Editable + non-empty selection → anchor next to the caret.
             let caret_height = (rect.bottom - rect.top).max(1);
             let vertical_offset = (PENCIL_HEIGHT_PX - caret_height) / 2;
@@ -174,13 +177,9 @@ fn query_pencil_state(uia: &Uia, triggered_by_event: bool) -> Option<PencilCmd> 
             );
             Some(PencilCmd::ShowAt { x, y })
         }
-        Ok(Some((_, true, false))) => {
-            // Editable but no selection (caret rect unavailable) — hide.
-            // This is the "user deselected text" case.
-            Some(PencilCmd::Hide)
-        }
-        Ok(Some((_, false, _))) => {
-            // Focus moved to a non-editable control.
+        Ok(Some(_)) => {
+            // The user deselected the text, or the focus moved to a control
+            // that takes no text.
             Some(PencilCmd::Hide)
         }
         Ok(None) => {
@@ -200,22 +199,20 @@ fn query_pencil_state(uia: &Uia, triggered_by_event: bool) -> Option<PencilCmd> 
 fn apply_cmd(window: &PencilWindow, cmd: PencilCmd) {
     match cmd {
         PencilCmd::ShowAt { x, y } => {
-            // Materialise the native HWND first. Slint's winit backend creates
+            // Materialise the native window first. Slint's winit backend creates
             // the window lazily on the first `show()` call. Before that,
             // `Window::set_position()` is a silent no-op — which is why
             // positioning then showing (the old order) left the pencil at
             // Windows' default cascade position on the first ever focus event.
             let _ = window.show();
 
-            // Now that the HWND exists, apply Win32 extended styles (layered,
+            // Now that the native window exists, apply its styles (layered,
             // tool window, no-activate, click-through). Latched so we only
             // do it once per process.
             STYLES_APPLIED.with(|applied| {
                 if !applied.get() {
-                    if let Ok(hwnd) = pencil_window::hwnd_of(window) {
-                        pencil_window::apply_pencil_styles(hwnd, true);
-                        applied.set(true);
-                    }
+                    let styled = native_window::set_pencil_styles(window.window(), true);
+                    applied.set(styled.is_ok());
                 }
             });
 
@@ -233,5 +230,43 @@ fn apply_cmd(window: &PencilWindow, cmd: PencilCmd) {
             // stays alive and continues to participate in the click-through
             // logic installed by `pencil_window::install_proximity_toggle`.
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::platform::traits::ScreenRect;
+
+    fn state(editable: bool, has_selection: bool) -> Option<PencilCmd> {
+        let rect = ScreenRect {
+            left: 100,
+            top: 200,
+            right: 300,
+            bottom: 220,
+        };
+        query_pencil_state(
+            Ok(Some(FocusedControl {
+                rect,
+                editable,
+                has_selection,
+            })),
+            false,
+        )
+    }
+
+    #[test]
+    fn the_pencil_shows_only_next_to_selected_text_that_can_be_edited() {
+        // 8 px right of the selection, centred on its line.
+        assert_eq!(
+            state(true, true),
+            Some(PencilCmd::ShowAt { x: 308, y: 194 })
+        );
+        assert_eq!(state(true, false), Some(PencilCmd::Hide));
+        assert_eq!(state(false, true), Some(PencilCmd::Hide));
+        assert_eq!(state(false, false), Some(PencilCmd::Hide));
+        assert_eq!(query_pencil_state(Ok(None), false), Some(PencilCmd::Hide));
+        let failed = Err(anyhow::anyhow!("no answer"));
+        assert_eq!(query_pencil_state(failed, false), Some(PencilCmd::Hide));
     }
 }

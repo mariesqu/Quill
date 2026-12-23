@@ -1,0 +1,262 @@
+// The changes view of the card. Design: design/cleaner-quill/03-inline-review.html.
+// Rust places the words, see src/ui/review.rs.
+
+import { Theme } from "../theme.slint";
+import { CardBridge, Mark, MarkStyle } from "../card_bridge.slint";
+import { FocusRing } from "./card_controls.slint";
+
+// The look of a marked word. Its shape says as much as its colour.
+export component MarkedWord inherits Rectangle {
+    in property <MarkStyle> style;
+    in property <string> text;
+    in property <length> size: Theme.size-reading;
+    in property <bool> hovered;
+    // For words outside of the text.
+    out property <length> natural-width: word.preferred-width + 6px;
+
+    property <color> ink: root.style == MarkStyle.removed ? Theme.removed
+        : root.style == MarkStyle.added ? Theme.added : Theme.text;
+    property <length> baseline: root.height / 2 + 0.36 * root.size;
+
+    background: root.style == MarkStyle.removed ? Theme.removed-tint
+        : root.style == MarkStyle.added ? Theme.added-tint : Theme.inset;
+    border-radius: 3px;
+    border-width: root.hovered ? Theme.hairline : 0px;
+    border-color: root.ink;
+
+    word := Text {
+        x: 3px;
+        text: root.text;
+        color: root.ink;
+        font-size: root.size;
+        font-weight: root.style == MarkStyle.added && root.size == Theme.size-reading ? Theme.semibold : 400;
+        line-height-factor: Theme.line-height;
+        accessible-role: none;
+    }
+    if root.style == MarkStyle.removed: Rectangle {
+        x: 3px;
+        y: root.baseline - 0.27 * root.size - 0.75px;
+        width: root.width - 6px;
+        height: 1.5px;
+        background: root.ink;
+    }
+    if root.style == MarkStyle.added: Rectangle {
+        x: 3px;
+        y: root.baseline + 2px;
+        width: root.width - 6px;
+        height: 2px;
+        background: root.ink;
+    }
+    if root.style == MarkStyle.undone: Image {
+        x: 3px;
+        y: root.baseline + 2px;
+        width: root.width - 6px;
+        height: 2px;
+        source: @image-url("../icons/dot.svg");
+        horizontal-tiling: repeat;
+        colorize: Theme.text;
+        accessible-role: none;
+    }
+}
+
+export component ChangesView inherits Rectangle {
+    // The change that has the keyboard, or -1.
+    in-out property <int> focused-change: -1;
+    // The change that shall get it, or -1.
+    in-out property <int> wanted: -1;
+    property <int> hovered: -1;
+    callback toggled(change: int);
+    callback reveal(y: length, end: length);
+
+    for mark in CardBridge.marks: Rectangle {
+        x: mark.x;
+        y: mark.y;
+        width: mark.width;
+        height: 24px;
+
+        if mark.change < 0: Text {
+            x: 0;
+            text: mark.text;
+            color: Theme.text;
+            font-size: Theme.size-reading;
+            line-height-factor: Theme.line-height;
+        }
+        if mark.change >= 0: word := MarkedWord {
+            y: 1px;
+            height: 22px;
+            style: mark.style;
+            text: mark.text;
+            hovered: root.hovered == mark.change;
+
+            // A comma is hard to hit.
+            TouchArea {
+                property <length> extra: max(0px, (24px - word.width) / 2);
+                x: -self.extra;
+                y: -1px;
+                width: word.width + 2 * self.extra;
+                height: 24px;
+                mouse-cursor: pointer;
+                clicked => { root.toggled(mark.change); }
+                changed has-hover => {
+                    if (self.has-hover) {
+                        root.hovered = mark.change;
+                    } else if (root.hovered == mark.change) {
+                        root.hovered = -1;
+                    }
+                }
+            }
+            if mark.is-first: handle := Rectangle {
+                accessible-role: button;
+                accessible-label: mark.label;
+                accessible-description: mark.style == MarkStyle.undone ? "Your wording is kept" : "";
+                accessible-checkable: true;
+                accessible-checked: mark.style != MarkStyle.undone;
+                accessible-action-default => { root.toggled(mark.change); }
+
+                property <int> wanted: root.wanted;
+                function take-focus() {
+                    if (root.wanted == mark.change) {
+                        scope.focus();
+                        root.wanted = -1;
+                    }
+                }
+                changed wanted => { handle.take-focus(); }
+                init => { handle.take-focus(); }
+
+                scope := FocusScope {
+                    focus-on-click: false;
+                    changed has-focus => {
+                        if (self.has-focus) {
+                            root.focused-change = mark.change;
+                            root.reveal(mark.y, mark.end);
+                        } else if (root.focused-change == mark.change) {
+                            root.focused-change = -1;
+                        }
+                    }
+                    key-pressed(event) => {
+                        if (event.modifiers.control || event.modifiers.alt || event.modifiers.meta
+                            || (event.text != Key.Return && event.text != Key.Space)) {
+                            return reject;
+                        }
+                        if (!event.repeat) {
+                            root.toggled(mark.change);
+                        }
+                        return accept;
+                    }
+                }
+            }
+            // Around every piece of the change.
+            if root.focused-change == mark.change: FocusRing { offset: 2px; }
+        }
+    }
+}
+
+component ViewButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> chosen;
+    callback clicked();
+
+    // As wide as when it is chosen, so that nothing moves.
+    width: widest.preferred-width + 16px;
+    background: root.chosen ? Theme.selection : touch.has-hover ? Theme.inset : transparent;
+    border-radius: 5px;
+
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-description: "Switch with " + CardBridge.hints.view;
+    accessible-checkable: true;
+    accessible-checked: root.chosen;
+    accessible-action-default => { root.clicked(); }
+
+    widest := Text {
+        visible: false;
+        text: root.label;
+        font-size: Theme.size-control;
+        font-weight: Theme.semibold;
+        accessible-role: none;
+    }
+    Text {
+        text: root.label;
+        color: Theme.text;
+        font-size: Theme.size-control;
+        font-weight: root.chosen ? Theme.semibold : 400;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+    if root.chosen: Rectangle {
+        x: 3px;
+        y: root.height - 2px;
+        width: root.width - 6px;
+        height: 2px;
+        background: Theme.mark;
+    }
+    scope := FocusScope {
+        focus-on-click: false;
+        key-pressed(event) => {
+            if (event.modifiers.control || event.modifiers.alt || event.modifiers.meta
+                || (event.text != Key.Return && event.text != Key.Space)) {
+                return reject;
+            }
+            if (!event.repeat) {
+                root.clicked();
+            }
+            return accept;
+        }
+    }
+    touch := TouchArea { clicked => { root.clicked(); } }
+    if scope.has-focus: FocusRing { offset: 2px; }
+}
+
+export component ViewSwitch inherits Rectangle {
+    callback chosen(marked: bool);
+    width: row.preferred-width;
+    height: 30px;
+    border-width: Theme.hairline;
+    border-color: Theme.edge;
+    border-radius: Theme.radius-control;
+    row := HorizontalLayout {
+        padding: 1px;
+        ViewButton {
+            label: "Changes";
+            chosen: CardBridge.marked;
+            clicked => { root.chosen(true); }
+        }
+        ViewButton {
+            label: "Clean text";
+            chosen: !CardBridge.marked;
+            clicked => { root.chosen(false); }
+        }
+    }
+}
+
+component Sample inherits MarkedWord {
+    width: self.natural-width;
+    size: Theme.size-hint;
+}
+
+component Say inherits Text {
+    color: Theme.text-secondary;
+    font-size: Theme.size-hint;
+    vertical-alignment: center;
+}
+
+// One line below the text that says what the marks mean.
+export component Legend inherits HorizontalLayout {
+    height: 20px;
+    spacing: 6px;
+    property <bool> has-own-words: CardBridge.any-undone;
+
+    if CardBridge.marked && !root.has-own-words: Sample { style: MarkStyle.removed; text: "Removed"; }
+    if CardBridge.marked && !root.has-own-words: Sample { style: MarkStyle.added; text: "Added"; }
+    if CardBridge.marked && root.has-own-words: Sample { style: MarkStyle.undone; text: "Undone"; }
+    Say {
+        horizontal-stretch: 1;
+        overflow: elide;
+        text: !CardBridge.marked ? "This is the text with the changes you keep."
+            : root.has-own-words ? "Your own words. Select them to change them again."
+            : "Select a change to keep your wording.";
+    }
+    Say {
+        text: CardBridge.marked ? "Next " + CardBridge.hints.next : "Changes " + CardBridge.hints.view;
+    }
+}

@@ -1,21 +1,24 @@
-# Quill default configuration
-# Copy to config/user.yaml to override (user.yaml is gitignored)
+# Quill default configuration, compiled into the program.
+# Your own settings go into ~/.quill/config/user.yaml. See docs/configuration.md.
 
 provider: openrouter
-model: google/gemma-3-27b-it        # Free tier on OpenRouter
+model: google/gemma-3-27b-it
 api_key: null                        # Set via env QUILL_API_KEY or settings UI
-base_url: https://openrouter.ai/api/v1
+# Whom the key is for. Quill writes this next to a saved key and sends the key
+# nowhere else: "openai", or "generic https://api.example.com" with the server.
+# Remove the line when you put another key into the file yourself.
+api_key_for: null
+# null = the address of the chosen provider ("generic": http://localhost:1234/v1,
+# as LM Studio). Set it for the "generic" provider, for a proxy, or for Ollama on
+# another computer. It applies to every provider, so remove it when you change
+# the provider.
+base_url: null
 
-# Hotkey spec uses Windows modifier names (Ctrl / Shift / Alt / Win) —
-# Quill is Windows-only; macOS Cmd and Linux Super are not recognised.
-# null = Ctrl+Shift+Space (compiled default)
+# Ctrl / Alt / Shift / Cmd (or Win) and a key. On macOS, Ctrl is Control.
+# null = Ctrl+Shift+Space
 hotkey: null
-# Command palette (Tier 2). Ctrl+Shift+P matches VS Code / Slack / Sublime
-# muscle memory. Windows modifier names only (Ctrl/Shift/Alt/Win). Set to
-# null to skip registration.
-hotkey_palette: "Ctrl+Shift+P"
 
-language: auto                       # Default output language (overridden per-invocation by the overlay picker)
+language: auto                       # Default output language (another one can be chosen for each text)
 stream: true
 
 # ── Persona / Voice ───────────────────────────────────────────────────────────
@@ -53,17 +56,11 @@ templates: []
 
 # ── UI: per-surface customisation ─────────────────────────────────────────────
 ui:
+  theme: system                      # system | light | dark (anything else means system)
   overlay:
-    # The two pinned translation targets shown as quick-action buttons on
-    # the Tier 1 overlay. Labels derive from the codes (uppercased).
+    # The two pinned translation targets in the list of actions of
+    # the card.
     # Change these to the pair you translate between most.
     pinned_translate:
       a: "en"
       b: "fr"
-
-# Context-aware mode overrides (optional)
-# context:
-#   outlook:
-#     default_mode: formal
-#   code:
-#     default_mode: technical

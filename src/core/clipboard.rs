@@ -1,7 +1,9 @@
 #![allow(dead_code)] // clipboard monitor helpers — opt-in feature, not on the default hot path
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::LazyLock;
-use std::time::{Duration, Instant};
+#[cfg(not(target_os = "macos"))]
+use std::time::Duration;
+use std::time::Instant;
 use tokio::sync::mpsc;
 
 pub const POLL_INTERVAL_MS: u64 = 500;
@@ -46,6 +48,15 @@ pub fn mute_default() {
     mute_for(DEFAULT_MUTE_MS);
 }
 
+/// Whether the monitor has to ignore what is on the clipboard now.
+pub fn is_muted() -> bool {
+    mono_now_ms() < MUTE_UNTIL_MONO_MS.load(Ordering::Relaxed)
+}
+
+pub fn is_worth_reporting(text: &str) -> bool {
+    text.split_whitespace().count() >= MIN_WORDS
+}
+
 /// Spawns a background clipboard monitor task.
 ///
 /// Sends newly-copied text to the returned receiver. The monitor is only
@@ -55,57 +66,63 @@ pub fn mute_default() {
 ///
 /// * receiver dropped  → monitor thread exits cleanly.
 /// * mute window active → monitor updates `last_text` but skips emission.
+///
+/// On macOS a text may be empty: there is a new one, and reading it would make
+/// the system ask the user. See `platform::macos::monitor`.
 pub fn start_clipboard_monitor() -> mpsc::Receiver<String> {
     let (tx, rx) = mpsc::channel::<String>(32);
 
-    std::thread::spawn(move || {
-        let Ok(mut clipboard) = arboard::Clipboard::new() else {
-            tracing::warn!(
-                "clipboard monitor: arboard::Clipboard::new() failed — feature disabled for this session"
-            );
-            return;
-        };
-        let mut last_text = clipboard.get_text().unwrap_or_default();
-
-        loop {
-            std::thread::sleep(Duration::from_millis(POLL_INTERVAL_MS));
-
-            // Exit cleanly if every receiver has been dropped.
-            if tx.is_closed() {
-                break;
-            }
-
-            let Ok(current) = clipboard.get_text() else {
-                continue;
-            };
-            if current == last_text {
-                continue;
-            }
-            let previous_text = std::mem::replace(&mut last_text, current.clone());
-
-            // Respect the mute window — we've already updated `last_text`
-            // above, so we won't re-fire on this value after the mute lifts.
-            if mono_now_ms() < MUTE_UNTIL_MONO_MS.load(Ordering::Relaxed) {
-                continue;
-            }
-
-            // Ignore the very first transition from empty → something (e.g.
-            // the monitor starting up catches whatever was already copied).
-            if previous_text.is_empty() {
-                continue;
-            }
-
-            let word_count = current.split_whitespace().count();
-            if word_count >= MIN_WORDS {
-                // If the receiver vanished between the check above and now,
-                // `blocking_send` returns Err — exit the loop rather than
-                // leak the thread.
-                if tx.blocking_send(current).is_err() {
-                    break;
-                }
-            }
-        }
-    });
+    #[cfg(target_os = "macos")]
+    std::thread::spawn(move || crate::platform::watch_clipboard(&tx));
+    #[cfg(not(target_os = "macos"))]
+    std::thread::spawn(move || watch(&tx));
 
     rx
+}
+
+#[cfg(not(target_os = "macos"))]
+fn watch(tx: &mpsc::Sender<String>) {
+    let Ok(mut clipboard) = arboard::Clipboard::new() else {
+        tracing::warn!(
+            "clipboard monitor: arboard::Clipboard::new() failed — feature disabled for this session"
+        );
+        return;
+    };
+    let mut last_text = clipboard.get_text().unwrap_or_default();
+
+    loop {
+        std::thread::sleep(Duration::from_millis(POLL_INTERVAL_MS));
+
+        // Exit cleanly if every receiver has been dropped.
+        if tx.is_closed() {
+            break;
+        }
+
+        let Ok(current) = clipboard.get_text() else {
+            continue;
+        };
+        if current == last_text {
+            continue;
+        }
+        let previous_text = std::mem::replace(&mut last_text, current.clone());
+
+        // Respect the mute window — we've already updated `last_text`
+        // above, so we won't re-fire on this value after the mute lifts.
+        if is_muted() {
+            continue;
+        }
+
+        // Ignore the very first transition from empty → something (e.g.
+        // the monitor starting up catches whatever was already copied).
+        if previous_text.is_empty() {
+            continue;
+        }
+
+        // If the receiver vanished between the check above and now,
+        // `blocking_send` returns Err — exit the loop rather than
+        // leak the thread.
+        if is_worth_reporting(&current) && tx.blocking_send(current).is_err() {
+            break;
+        }
+    }
 }

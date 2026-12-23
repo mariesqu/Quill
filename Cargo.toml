@@ -1,14 +1,16 @@
 [package]
 name = "quill"
 version = "1.0.0"
-description = "Privacy-first, model-agnostic AI writing assistant — native Windows"
+description = "Privacy-first, model-agnostic AI writing assistant for macOS and Windows"
 authors = ["Quill Contributors"]
 license = "MIT"
 repository = "https://github.com/mariesqu/Quill"
 edition = "2021"
+# Slint 1.19 needs it.
+rust-version = "1.95"
 
 [build-dependencies]
-slint-build = "1.8"
+slint-build = "~1.19.1"
 resvg       = "0.42"
 # Multi-size .ico generation for the Windows resource icon (Explorer,
 # taskbar, Alt-Tab). Without this the exe ships without an embedded
@@ -20,13 +22,14 @@ winresource = "0.1"
 
 [dependencies]
 # UI
-slint            = { version = "1.8", features = ["compat-1-2", "backend-winit", "renderer-winit-skia", "raw-window-handle-06"] }
+# Pinned to one minor version: `unstable-winit-030` (used by the macOS backend
+# for the activation policy and window events) may change in any minor release.
+slint            = { version = "~1.19.1", features = ["compat-1-2", "backend-winit", "renderer-winit-skia", "raw-window-handle-06", "unstable-winit-030"] }
 raw-window-handle = { version = "0.6", package = "raw-window-handle" }
 
 # Platform integration
 global-hotkey    = "0.5"
 tray-icon        = "0.14"
-enigo            = "0.2"
 arboard          = "3"
 
 # Runtime + async
@@ -48,14 +51,66 @@ anyhow           = "1"
 dirs             = "5"
 regex            = "1"
 png              = "0.17"
-rfd              = "0.14"
+# GTK on Linux, as for the tray icon. The default there, the desktop portal,
+# needs an `ashpd` that does not compile with Rust 1.100.
+rfd              = { version = "0.14", default-features = false, features = ["gtk3"] }
 
 # Logging
 tracing             = "0.1"
 tracing-subscriber  = { version = "0.3", features = ["env-filter"] }
 tracing-appender    = "0.2"
 
-[dependencies.windows]
+# Not on macOS: enigo 0.2's backend there is not `Send`, overwrites a buffer in
+# its keycode lookup and calls main-thread-only APIs from other threads.
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+enigo            = "0.2"
+
+# Only `src/platform/macos/` may use these crates.
+[target.'cfg(target_os = "macos")'.dependencies]
+dispatch2             = "0.3"
+# Slint's own window backend, for the one switch `BackendSelector` lacks: no
+# default menu bar. Its muda version and tray-icon's define the same
+# Objective-C class, which aborts the process when both are used.
+i-slint-backend-winit = { version = "~1.19.1", default-features = false, features = ["muda"] }
+objc2                 = "0.6"
+objc2-foundation      = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSData", "NSObject", "NSString"] }
+objc2-app-kit         = { version = "0.3", default-features = false, features = [
+    "std",
+    "libc",
+    "NSApplication",
+    "NSPasteboard",
+    "NSPasteboardItem",
+    "NSResponder",
+    "NSRunningApplication",
+    "NSScreen",
+    "NSView",
+    "NSWindow",
+    "NSWorkspace",
+] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "CFArray",
+    "CFBase",
+    "CFCGTypes",
+    "CFData",
+    "CFDictionary",
+    "CFNumber",
+    "CFString",
+] }
+objc2-core-graphics   = { version = "0.3", default-features = false, features = [
+    "std",
+    "objc2",
+    "CGEvent",
+    "CGEventSource",
+    "CGEventTypes",
+    "CGGeometry",
+    "CGRemoteOperation",
+    "CGWindow",
+] }
+
+# Only `src/platform/` may use this crate; everything else goes through the
+# OS-neutral functions there.
+[target.'cfg(windows)'.dependencies.windows]
 version = "0.58"
 features = [
     "Win32_Foundation",
@@ -84,6 +139,13 @@ smoke   = []
 # unwind would let a debug-only panic poison the shared AppState and cause
 # "weird but rare" lock-poisoned crashes that don't reproduce in release.
 panic = "abort"
+
+# Keep target/ small: backtraces still show files and lines. Remove both for a
+# session with a debugger.
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
 
 [profile.release]
 panic         = "abort"

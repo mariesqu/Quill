@@ -1,109 +1,159 @@
-import { Theme }     from "../theme.slint";
-import { AppBridge } from "../app_bridge.slint";
+// The settings most people change. src/ui/settings.rs checks and saves them.
 
-component SettingField inherits Rectangle {
-    in property <string> label;
-    in-out property <string> value;
-    in property <bool> is-password;
-    height: 48px;
-    background: Theme.bg-elevated;
-    border-radius: Theme.radius-md;
-    border-width: Theme.border-w;
-    border-color: Theme.border;
-    VerticalLayout {
-        padding: Theme.sp-2;
-        spacing: 2px;
-        Text {
-            text: label;
-            color: Theme.muted;
-            font-family: Theme.font-mono;
-            font-size: Theme.fs-micro;
-            letter-spacing: 1px;
-        }
-        // Explicit display + edited pattern, consistent with overlay.slint.
-        // The previous `text <=> value` two-way binding had init-order
-        // ambiguity: a default TextInput.text could propagate upward
-        // and clobber the seeded AppBridge.settings-* values on first
-        // render. Reading one-way and writing back on `edited` avoids
-        // that round-trip.
-        TextInput {
-            text: value;
-            edited => {
-                value = self.text;
-            }
-            color: Theme.text;
-            font-family: Theme.font-mono;
-            font-size: Theme.fs-ui;
-            horizontal-alignment: left;
-            // Mask API keys and other secrets — InputType.password replaces
-            // each glyph with the platform's default masking character.
-            input-type: is-password ? InputType.password : InputType.text;
-        }
-    }
-}
+import { SaveResult, WorkspaceBridge } from "../workspace_bridge.slint";
+import { Field, Heading, LineField, MenuButton, SaveRow, ScrollArea, SectionTitle } from "../components/workspace_controls.slint";
 
 export component SettingsTab inherits Rectangle {
+    function edited() {
+        WorkspaceBridge.settings-saved = { text: "", failed: false };
+    }
+
     VerticalLayout {
-        spacing: Theme.sp-2;
+        padding: root.width < 640px ? 20px : 32px;
+        padding-top: 16px;
+        padding-bottom: 20px;
+        spacing: 10px;
 
-        SettingField {
-            label: "PROVIDER (openrouter | openai | ollama | claude-cli | generic)";
-            value <=> AppBridge.settings-provider;
-        }
-        // Hide API KEY for providers that don't authenticate via key:
-        //   - ollama: local daemon, no auth.
-        //   - claude-cli: uses the user's `claude login` session.
-        // The underlying AppBridge.settings-api-key value is untouched
-        // when the field is hidden, so a user switching back to a cloud
-        // provider doesn't lose their stored key.
-        if AppBridge.settings-provider != "ollama"
-                && AppBridge.settings-provider != "claude-cli"
-                && AppBridge.settings-provider != "claude_cli"
-                && AppBridge.settings-provider != "claude": SettingField {
-            label: "API KEY";
-            value <=> AppBridge.settings-api-key;
-            is-password: true;
-        }
-        SettingField {
-            label: "MODEL (claude-cli: haiku | sonnet | opus)";
-            value <=> AppBridge.settings-model;
-        }
-        SettingField {
-            label: "HOTKEY (e.g. Ctrl+Shift+Space)";
-            value <=> AppBridge.settings-hotkey;
-        }
-        SettingField {
-            label: "PALETTE HOTKEY (e.g. Ctrl+Shift+P)";
-            value <=> AppBridge.settings-palette-hotkey;
-        }
-
-        Rectangle {
-            width: 112px;
-            height: 30px;
-            border-radius: Theme.radius-sm;
-            background: save-touch.has-hover ? Theme.accent : Theme.accent-dim;
-            animate background { duration: 120ms; }
-            Text {
-                text: "SAVE";
-                color: Theme.on-accent;
-                font-family: Theme.font-mono;
-                font-size: Theme.fs-label;
-                font-weight: 600;
-                letter-spacing: 1.5px;
-                horizontal-alignment: center;
-                vertical-alignment: center;
+        Heading { text: "Settings"; }
+        form := ScrollArea {
+            SectionTitle { text: "Writing model"; }
+            Field {
+                label: "Provider";
+                has-focus: provider.has-focus;
+                reveal(top, height) => { form.reveal(top, height); }
+                provider := MenuButton {
+                    fills: true;
+                    description: "Provider";
+                    choices: WorkspaceBridge.providers;
+                    current: WorkspaceBridge.provider-row;
+                    chosen(row) => {
+                        WorkspaceBridge.choose-provider(row);
+                        root.edited();
+                    }
+                }
             }
-            save-touch := TouchArea {
-                clicked => { AppBridge.save-settings(); }
+            if WorkspaceBridge.needs-server: Field {
+                label: "Server address";
+                problem: WorkspaceBridge.problems.server;
+                has-focus: server.has-focus;
+                reveal(top, height) => { form.reveal(top, height); }
+                server := LineField {
+                    label: "Server address";
+                    text <=> WorkspaceBridge.server;
+                    has-error: WorkspaceBridge.problems.server != "";
+                    edited => {
+                        WorkspaceBridge.problems.server = "";
+                        WorkspaceBridge.server-edited();
+                        root.edited();
+                    }
+                }
+            }
+            Field {
+                label: "Model";
+                hint: WorkspaceBridge.model-example;
+                problem: WorkspaceBridge.problems.model;
+                has-focus: model.has-focus;
+                reveal(top, height) => { form.reveal(top, height); }
+                model := LineField {
+                    label: "Model";
+                    text <=> WorkspaceBridge.model;
+                    has-error: WorkspaceBridge.problems.model != "";
+                    edited => {
+                        WorkspaceBridge.problems.model = "";
+                        root.edited();
+                    }
+                }
+            }
+            // Not for providers that need none.
+            if WorkspaceBridge.needs-key: Field {
+                label: "API key";
+                hint: "Stored in user.yaml on this computer.";
+                problem: WorkspaceBridge.problems.api-key;
+                has-focus: key.has-focus;
+                reveal(top, height) => { form.reveal(top, height); }
+                key := LineField {
+                    label: "API key";
+                    is-password: true;
+                    placeholder: WorkspaceBridge.has-key ? "Saved. Type a new one to replace it." : "Paste your key here.";
+                    text <=> WorkspaceBridge.api-key;
+                    has-error: WorkspaceBridge.problems.api-key != "";
+                    edited => {
+                        WorkspaceBridge.problems.api-key = "";
+                        root.edited();
+                    }
+                }
+            }
+            Rectangle { height: 14px; }
+            SectionTitle { text: "Opening Quill"; }
+            Field {
+                label: "Shortcut";
+                hint: "Select text anywhere, then press this.";
+                problem: WorkspaceBridge.problems.shortcut;
+                has-focus: shortcut.has-focus;
+                reveal(top, height) => { form.reveal(top, height); }
+                shortcut := LineField {
+                    label: "Shortcut";
+                    placeholder: "Ctrl+Shift+Space";
+                    text <=> WorkspaceBridge.shortcut;
+                    has-error: WorkspaceBridge.problems.shortcut != "";
+                    edited => {
+                        WorkspaceBridge.problems.shortcut = "";
+                        root.edited();
+                    }
+                }
+            }
+            Field {
+                label: "Translate to";
+                hint: "These two appear in the action list.";
+                has-focus: first.has-focus || second.has-focus;
+                reveal(top, height) => { form.reveal(top, height); }
+                HorizontalLayout {
+                    spacing: 8px;
+                    first := MenuButton {
+                        fills: true;
+                        description: "First translation";
+                        choices: WorkspaceBridge.translations-a;
+                        current: WorkspaceBridge.translate-a-row;
+                        chosen(row) => {
+                            WorkspaceBridge.translate-a-row = row;
+                            root.edited();
+                        }
+                    }
+                    second := MenuButton {
+                        fills: true;
+                        description: "Second translation";
+                        choices: WorkspaceBridge.translations-b;
+                        current: WorkspaceBridge.translate-b-row;
+                        chosen(row) => {
+                            WorkspaceBridge.translate-b-row = row;
+                            root.edited();
+                        }
+                    }
+                }
+            }
+            Rectangle { height: 14px; }
+            SectionTitle { text: "Appearance"; }
+            Field {
+                label: "Theme";
+                has-focus: theme.has-focus;
+                reveal(top, height) => { form.reveal(top, height); }
+                theme := MenuButton {
+                    fills: true;
+                    description: "Theme";
+                    choices: WorkspaceBridge.themes;
+                    current: WorkspaceBridge.theme-row;
+                    chosen(row) => {
+                        WorkspaceBridge.theme-row = row;
+                        root.edited();
+                    }
+                }
             }
         }
-
-        Text {
-            text: "Edit ~/.quill/config/user.yaml directly for persona, custom modes, and advanced options.";
-            color: Theme.muted;
-            font-family: Theme.font-prose;
-            font-italic: true;
-            font-size: Theme.fs-ui;
+        SaveRow {
+            hint: "Custom actions live in user.yaml.";
+            result: WorkspaceBridge.settings-saved;
+            label: "Save settings";
+            save => { WorkspaceBridge.save-settings(); }
         }
     }
 }

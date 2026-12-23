@@ -2,7 +2,8 @@
 use async_trait::async_trait;
 use serde_json::json;
 
-use super::{post_openai_chat, ChunkStream, Provider};
+use super::line_stream::LIMITS;
+use super::{openai_answer, openai_request, ChunkStream, Provider};
 use crate::core::config::Config;
 
 pub struct GenericProvider {
@@ -16,18 +17,12 @@ impl GenericProvider {
         Self {
             model: cfg.model.clone(),
             api_key: cfg.api_key.clone().unwrap_or_default(),
-            base_url: cfg
-                .base_url
-                .clone()
-                .unwrap_or_else(|| "http://localhost:1234/v1".into()),
+            base_url: cfg.address().into(),
         }
     }
-}
 
-#[async_trait]
-impl Provider for GenericProvider {
-    async fn stream_completion(&self, system: &str, user: &str) -> Result<ChunkStream, String> {
-        let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
+    pub(super) fn request(&self, system: &str, user: &str) -> reqwest::RequestBuilder {
+        let url = format!("{}/chat/completions", self.base_url);
         let body = json!({
             "model": self.model,
             "stream": true,
@@ -36,8 +31,15 @@ impl Provider for GenericProvider {
                 {"role": "user",   "content": user},
             ]
         });
-        // Pass Some(&api_key) even when empty — post_openai_chat filters
+        // Pass Some(&api_key) even when empty — openai_request filters
         // empty strings so local endpoints without auth still work.
-        post_openai_chat(&url, body, Some(&self.api_key), &[]).await
+        openai_request(&url, body, Some(&self.api_key), &[])
+    }
+}
+
+#[async_trait]
+impl Provider for GenericProvider {
+    async fn stream_completion(&self, system: &str, user: &str) -> Result<ChunkStream, String> {
+        openai_answer(self.request(system, user), LIMITS).await
     }
 }

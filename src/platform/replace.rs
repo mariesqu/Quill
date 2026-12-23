@@ -1,9 +1,3 @@
-use std::sync::atomic::Ordering;
-use std::time::Duration;
-
-use crate::core::clipboard::mute_default;
-use crate::platform::{PASTE_GENERATION, SHARED_ENIGO};
-
 /// Paste `text` into the currently focused application.
 /// Sets the clipboard to `text`, simulates Ctrl/Cmd+V, then restores the clipboard.
 ///
@@ -18,7 +12,15 @@ use crate::platform::{PASTE_GENERATION, SHARED_ENIGO};
 /// past its snapshot and skips the restore, leaving the second paste's
 /// state intact. Before this, both threads would race to set the
 /// clipboard and one might win with stale data.
-pub fn paste_text(text: &str) -> Result<(), String> {
+#[cfg(not(target_os = "macos"))]
+fn paste_text(text: &str) -> Result<(), String> {
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    use crate::core::clipboard::mute_default;
+    use crate::platform::input::simulate_paste;
+    use crate::platform::PASTE_GENERATION;
+
     mute_default();
 
     // Bump the generation BEFORE spawning the restore thread so any
@@ -64,40 +66,53 @@ pub fn paste_text(text: &str) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
-fn simulate_paste() -> Result<(), String> {
-    use enigo::{Direction, Key, Keyboard};
-    let mut guard = SHARED_ENIGO
-        .lock()
-        .map_err(|e| format!("Enigo mutex poisoned: {e}"))?;
-    let e = guard
-        .as_mut()
-        .ok_or_else(|| "Enigo not available on this platform".to_string())?;
-    e.key(Key::Meta, Direction::Press)
-        .map_err(|e| e.to_string())?;
-    e.key(Key::Unicode('v'), Direction::Click)
-        .map_err(|e| e.to_string())?;
-    e.key(Key::Meta, Direction::Release)
-        .map_err(|e| e.to_string())?;
-    Ok(())
+/// Time for the target to give the keyboard back to its text field.
+const FOCUS_SETTLE_DELAY: std::time::Duration = std::time::Duration::from_millis(60);
+
+/// Bring back the app the request was made for and paste `text` into it and
+/// no other. Blocks for up to about two seconds; call it on a blocking thread.
+///
+/// On macOS this fails without a target, or when the target does not come to
+/// the front. Elsewhere it is [`crate::platform::focus::restore`], a short
+/// wait and [`paste_text`], and a failed restore is only logged.
+pub fn restore_and_paste(text: &str, target: Option<FocusSnapshot>) -> anyhow::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        use crate::platform::macos::{apps, clipboard};
+
+        let target = target
+            .and_then(crate::platform::focus::target_pid)
+            .ok_or_else(apps::unknown_target)?;
+        // Without a prompt: the text could only be captured with the
+        // permission, so Quill is in the list, and the card says the rest.
+        crate::platform::permission::check()?;
+        apps::bring_to_front(target)?;
+        std::thread::sleep(FOCUS_SETTLE_DELAY);
+        clipboard::paste_text(text, target)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if let Some(target) = target {
+            if let Err(e) = crate::platform::focus::restore(target) {
+                tracing::warn!("{e:#}");
+            }
+        }
+        std::thread::sleep(FOCUS_SETTLE_DELAY);
+        paste_text(text).map_err(anyhow::Error::msg)
+    }
 }
 
-#[cfg(not(target_os = "macos"))]
-fn simulate_paste() -> Result<(), String> {
-    use enigo::{Direction, Key, Keyboard};
-    let mut guard = SHARED_ENIGO
-        .lock()
-        .map_err(|e| format!("Enigo mutex poisoned: {e}"))?;
-    let e = guard
-        .as_mut()
-        .ok_or_else(|| "Enigo not available on this platform".to_string())?;
-    e.key(Key::Control, Direction::Press)
-        .map_err(|e| e.to_string())?;
-    e.key(Key::Unicode('v'), Direction::Click)
-        .map_err(|e| e.to_string())?;
-    e.key(Key::Control, Direction::Release)
-        .map_err(|e| e.to_string())?;
-    Ok(())
+/// Put the user's clipboard back now instead of half a second after a paste,
+/// and refuse later captures and pastes. Call it on the main thread when the
+/// event loop has ended. When AppKit ends the process instead, the macOS
+/// backend calls it; calling it again is harmless. Does nothing on other
+/// systems.
+pub fn flush_clipboard() {
+    #[cfg(target_os = "macos")]
+    match crate::platform::macos::clipboard::close() {
+        Ok(()) => tracing::info!("clipboard closed"),
+        Err(e) => tracing::error!("the clipboard was not put back: {e:#}"),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -107,19 +122,19 @@ fn simulate_paste() -> Result<(), String> {
 use async_trait::async_trait;
 
 use super::traits::TextReplace;
+use crate::state::FocusSnapshot;
 
-/// Production implementation of `TextReplace`. Wraps the existing `paste_text`
-/// function (enigo-based Ctrl+V simulation).
+/// Production implementation of `TextReplace`. Wraps [`restore_and_paste`]
+/// function.
 #[derive(Default)]
 pub struct Replace;
 
 #[async_trait]
 impl TextReplace for Replace {
-    async fn paste(&self, text: &str) -> anyhow::Result<()> {
+    async fn paste(&self, text: &str, target: Option<FocusSnapshot>) -> anyhow::Result<()> {
         let text = text.to_owned();
-        tokio::task::spawn_blocking(move || paste_text(&text))
+        tokio::task::spawn_blocking(move || restore_and_paste(&text, target))
             .await
             .map_err(|e| anyhow::anyhow!("paste task join error: {e}"))?
-            .map_err(|e| anyhow::anyhow!("{e}"))
     }
 }

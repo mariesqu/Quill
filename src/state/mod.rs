@@ -3,4 +3,4 @@ pub mod app_state;
 pub mod events;
 
 pub use app_state::{AppState, ChainProgress, FocusSnapshot, ToastKind};
-pub use events::{Suggestion, UiCommand, UiEvent};
+pub use events::{Form, Source, Suggestion, UiCommand, UiEvent};

@@ -1,79 +1,60 @@
-//! Tier 1 — Ephemeral Overlay Window.
+//! The floating card's window.
 //!
-//! Constructs the Slint `OverlayWindow`, applies the DWM drop shadow, and
+//! Constructs the Slint `OverlayWindow`, applies the native drop shadow, and
 //! exposes helpers to position / show / focus the window. Lives on the
 //! Slint main thread like `pencil_window` and `workspace_window`.
 //!
-//! Near-caret positioning is handled by `bridge::position_overlay` using
-//! the `anchor_rect` attached to `UiEvent::ShowOverlay` (captured via UIA
-//! in `engine::hotkey_flow::handle_hotkey` before focus is stolen).
+//! `card::Placement` decides where it goes, from the `anchor_rect` attached to
+//! `UiEvent::ShowOverlay`.
 
 use std::sync::Once;
 
 use anyhow::{Context, Result};
 use slint::ComponentHandle;
-use windows::Win32::Foundation::HWND;
 
-use crate::platform::dwm_shadow;
-use crate::ui::OverlayWindow;
+use crate::platform::{screen, window as native_window};
+use crate::ui::{CardBridge, OverlayWindow};
 
-/// Guard so the DWM drop shadow attribute is written exactly once per
+/// Guard so the native drop shadow attribute is written exactly once per
 /// process lifetime — same pattern as `workspace_window::VISUAL_ONCE`.
 static VISUAL_ONCE: Once = Once::new();
 
-/// Build the overlay window. The OS HWND is not created until the event
-/// loop first spins and `show()` is called, so DWM shadow application is
+/// Build the overlay window. The native window is not created until the event
+/// loop first spins and `show()` is called, so native shadow application is
 /// deferred to `reapply_visual_treatment` after the first show.
 pub fn build() -> Result<OverlayWindow> {
-    OverlayWindow::new().context("OverlayWindow::new failed")
+    let window = OverlayWindow::new().context("OverlayWindow::new failed")?;
+    native_window::install_hooks(window.window(), true);
+    // macOS shapes the shadow after what is drawn. The shadow Quill asks
+    // Windows for is that of a rectangle, and a Linux desktop may have no
+    // transparency at all.
+    window
+        .global::<CardBridge>()
+        .set_see_through(cfg!(target_os = "macos"));
+    Ok(window)
 }
 
-/// Re-apply the DWM drop shadow after the overlay has been shown for the
-/// first time. No-op on subsequent calls (guarded by `Once`).
+/// Re-apply the native drop shadow after the overlay has been shown for the
+/// first time. The shadow is applied only once (guarded by `Once`).
 pub fn reapply_visual_treatment(window: &OverlayWindow) {
-    VISUAL_ONCE.call_once(|| match hwnd_of(window) {
-        Ok(hwnd) => {
-            if let Err(e) = dwm_shadow::enable(hwnd) {
-                tracing::warn!("overlay DWM shadow enable failed (non-fatal): {e}");
-            }
-            tracing::debug!("overlay DWM shadow applied after first show");
-        }
-        Err(e) => {
-            tracing::warn!("overlay HWND unavailable after show — shadow skipped: {e}");
-        }
+    screen::set_reference_scale(window.window().scale_factor());
+    VISUAL_ONCE.call_once(|| match native_window::enable_shadow(window.window()) {
+        Ok(()) => tracing::debug!("overlay native shadow applied after first show"),
+        Err(e) => tracing::warn!("overlay native shadow skipped (non-fatal): {e:#}"),
     });
 }
 
-/// Place the overlay at a given screen-physical position. Coordinates are
-/// in the same space as UIA `GetBoundingRectangles` and Win32 `POINT`.
+/// Place the overlay at a given screen position. Coordinates are
+/// in the same space as `platform::traits::ScreenRect`.
 pub fn set_position(window: &OverlayWindow, x: i32, y: i32) {
-    window
-        .window()
-        .set_position(slint::PhysicalPosition::new(x, y));
+    window.window().set_position(screen::window_position(x, y));
 }
 
-/// Move input focus to the overlay's TextInput so the user can type
-/// immediately without a prior mouse click. Invokes the Slint-side
-/// `focus-text-input` callback which internally calls `text-input.focus()`.
-///
-/// MUST be called AFTER `show()` — the TextInput element does not exist
-/// as a focusable target until the window is materialized.
+/// Give the card the keyboard: its main button, or the text field when there
+/// is no text yet. Call it after `show()`.
 pub fn focus_text_input(window: &OverlayWindow) {
-    window.invoke_focus_text_input();
-}
-
-/// Extract the native Win32 HWND from the overlay window. Returns an error
-/// before the event loop has spun and `show()` has been called, because
-/// winit creates the OS window lazily on first show.
-pub fn hwnd_of(window: &OverlayWindow) -> Result<HWND> {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-
-    let slint_handle = window.window().window_handle();
-    let rw_handle = slint_handle
-        .window_handle()
-        .context("overlay window has no raw window handle (not yet shown)")?;
-    match rw_handle.as_raw() {
-        RawWindowHandle::Win32(h) => Ok(HWND(h.hwnd.get() as *mut _)),
-        other => Err(anyhow::anyhow!("expected Win32 handle, got {:?}", other)),
+    if let Err(e) = native_window::focus_for_typing(window.window()) {
+        tracing::warn!("overlay has no keyboard focus: {e:#}");
     }
+    window.invoke_focus_text_input();
 }

@@ -1,10 +1,15 @@
+#[cfg(not(target_os = "macos"))]
 use std::time::Duration;
 
 use async_trait::async_trait;
 
-use super::traits::{CaptureResult, CaptureSource, ScreenRect, TextCapture};
+#[cfg(not(target_os = "macos"))]
+use super::input::simulate_copy;
+use super::permission::{page_of, Access, SettingsPage};
+use super::selection::selected_text_and_bounds;
+use super::traits::{CaptureResult, CaptureSource, TextCapture};
+#[cfg(not(target_os = "macos"))]
 use crate::core::clipboard::mute_default;
-use crate::platform::SHARED_ENIGO;
 
 /// Maximum time to wait for the user's physical hotkey modifiers to be
 /// released before we go ahead and inject the capture `Ctrl+C` anyway.
@@ -27,46 +32,65 @@ const MODIFIER_POLL_INTERVAL: Duration = Duration::from_millis(5);
 ///   3. Fall back to the clipboard hack (save → Ctrl+C → read → restore) when
 ///      UIA returns nothing (element doesn't support Text pattern, or focus is
 ///      in a non-UIA control).
+///
+/// A result without text and without a `failure` means that nothing was
+/// selected.
 pub fn capture_selection_blocking() -> CaptureResult {
+    match super::permission::request() {
+        Access::Granted => {}
+        Access::SystemAsks => {
+            return CaptureResult {
+                system_asks: true,
+                ..CaptureResult::default()
+            }
+        }
+        Access::Missing(e) => {
+            tracing::warn!("selection not captured: {e}");
+            return failed(e.message, Some(e.page));
+        }
+    }
+
     // Step 1: wait for Ctrl/Shift/Alt modifiers to release before any
     // injection. See `wait_for_hotkey_modifiers_released` for details.
     wait_for_hotkey_modifiers_released();
 
     // Step 2: try UIA — no clipboard side effects.
-    if let Ok((Some(text), anchor_opt)) = uia_capture() {
+    if let Ok((Some(text), anchor_opt)) = selected_text_and_bounds() {
         return CaptureResult {
             text,
             anchor: anchor_opt,
             source: CaptureSource::Uia,
+            ..CaptureResult::default()
         };
     }
 
     // Step 3: clipboard fallback.
-    if let Some(text) = clipboard_capture_fallback() {
-        if !text.is_empty() {
-            return CaptureResult {
-                text,
-                anchor: None,
-                source: CaptureSource::Clipboard,
-            };
+    #[cfg(not(target_os = "macos"))]
+    let captured = clipboard_capture_fallback().map_err(anyhow::Error::msg);
+    #[cfg(target_os = "macos")]
+    let captured = super::macos::clipboard::capture_selection();
+    match captured {
+        Ok(Some(text)) => CaptureResult {
+            text,
+            anchor: None,
+            source: CaptureSource::Clipboard,
+            ..CaptureResult::default()
+        },
+        Ok(None) => CaptureResult::default(),
+        Err(e) => {
+            tracing::warn!("clipboard capture: {e:#}");
+            let why = format!("Could not read the selection: {e:#}");
+            failed(why, page_of(&e))
         }
     }
-
-    CaptureResult::default()
 }
 
-/// Attempt to read the selected text (and its bounding rect) via UI Automation.
-///
-/// Returns `Ok((None, None))` when the focused element doesn't support the
-/// Text pattern or nothing is selected — NOT an error.  Returns `Err` only on
-/// COM initialisation or fatal UIA failures.
-fn uia_capture() -> anyhow::Result<(Option<String>, Option<ScreenRect>)> {
-    use super::uia::Uia;
-    Uia::with(|uia| {
-        let text = uia.selected_text().ok().flatten();
-        let anchor = uia.selection_bounds().ok().flatten();
-        (text, anchor)
-    })
+fn failed(why: String, page: Option<SettingsPage>) -> CaptureResult {
+    CaptureResult {
+        failure: Some(why),
+        page,
+        ..CaptureResult::default()
+    }
 }
 
 /// Clipboard-hack fallback.
@@ -88,20 +112,16 @@ fn uia_capture() -> anyhow::Result<(Option<String>, Option<ScreenRect>)> {
 ///
 /// NOTE: `wait_for_hotkey_modifiers_released` is NOT called here; it is called
 /// once at the top of `capture_selection_blocking` before either path runs.
-fn clipboard_capture_fallback() -> Option<String> {
+#[cfg(not(target_os = "macos"))]
+fn clipboard_capture_fallback() -> Result<Option<String>, String> {
     tracing::debug!("clipboard_capture_fallback: starting");
     // Silence the clipboard monitor for the whole capture window.
     // `DEFAULT_MUTE_MS` = 2 × poll interval + 200 ms headroom, so the
     // monitor can never observe the capture's own transient clipboard state.
     mute_default();
 
-    let mut clipboard = match arboard::Clipboard::new() {
-        Ok(c) => c,
-        Err(e) => {
-            tracing::warn!("clipboard_capture_fallback: arboard init failed: {e}");
-            return None;
-        }
-    };
+    let mut clipboard =
+        arboard::Clipboard::new().map_err(|e| format!("the clipboard is not available ({e})"))?;
 
     // Capture the existing text clipboard state.
     let saved = clipboard.get_text().ok();
@@ -111,7 +131,9 @@ fn clipboard_capture_fallback() -> Option<String> {
     );
 
     // Trigger a copy and give the target app a moment to respond.
-    simulate_copy();
+    // After an error the keystroke may still have arrived, so what follows
+    // happens either way.
+    let copied = simulate_copy();
     std::thread::sleep(Duration::from_millis(80));
 
     // Read the (possibly updated) clipboard.
@@ -149,32 +171,17 @@ fn clipboard_capture_fallback() -> Option<String> {
         }
     }
 
-    // Reject the capture if it's empty OR identical to the pre-existing
+    // Reject the capture if it's blank OR identical to the pre-existing
     // text clipboard (meaning Ctrl+C had no effect — nothing was selected).
-    let selected = match selected_raw {
-        Some(s) => s,
-        None => {
-            tracing::debug!(
-                "clipboard_capture_fallback: post-copy clipboard was None (non-text or empty)"
-            );
-            return None;
-        }
-    };
-    if let Some(prev) = saved.as_deref() {
-        if selected == prev {
-            tracing::debug!(
-                "clipboard_capture_fallback: rejected — copy didn't change clipboard (Ctrl+C had no effect)"
-            );
-            return None;
-        }
-    }
-    let text = selected.trim().to_string();
-    if text.is_empty() {
-        tracing::debug!("clipboard_capture_fallback: trimmed to empty");
-        None
-    } else {
-        tracing::debug!(len = text.len(), "clipboard_capture_fallback: success");
-        Some(text)
+    let selected = selected_raw.filter(|text| {
+        let is_new = saved.as_ref() != Some(text);
+        tracing::debug!(len = text.len(), is_new, "clipboard_capture_fallback: done");
+        is_new && !text.trim().is_empty()
+    });
+    match (selected, copied) {
+        (Some(text), _) => Ok(Some(text)),
+        (None, Ok(())) => Ok(None),
+        (None, Err(e)) => Err(format!("Ctrl+C could not be sent ({e})")),
     }
 }
 
@@ -183,9 +190,9 @@ fn clipboard_capture_fallback() -> Option<String> {
 ///
 /// On Windows this uses `GetAsyncKeyState`, which reads the real physical
 /// key state — unaffected by synthetic `SendInput` releases from enigo or
-/// other injectors. On other platforms we fall back to a fixed short sleep
-/// because macOS/Linux don't exhibit the same enigo modifier-desync failure
-/// mode (their injection paths handle held real-user modifiers differently).
+/// other injectors. macOS reads the hardware state the same way. On Linux we
+/// fall back to a fixed short sleep because it doesn't exhibit the same enigo modifier-desync failure
+/// mode (its injection path handles held real-user modifiers differently).
 #[cfg(target_os = "windows")]
 fn wait_for_hotkey_modifiers_released() {
     use std::time::Instant;
@@ -213,37 +220,18 @@ fn wait_for_hotkey_modifiers_released() {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
+fn wait_for_hotkey_modifiers_released() {
+    super::macos::keys::wait_for_modifiers_released();
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
 fn wait_for_hotkey_modifiers_released() {
     // Give the user a brief window to release the hotkey before we inject.
-    // On macOS/Linux the enigo-vs-held-modifier desync hasn't been observed
+    // On Linux the enigo-vs-held-modifier desync hasn't been observed
     // in practice — the platform injection paths handle it — but a small
     // pause still helps avoid edge-case key-state flaps.
     std::thread::sleep(Duration::from_millis(30));
-}
-
-#[cfg(target_os = "macos")]
-fn simulate_copy() {
-    use enigo::{Direction, Key, Keyboard};
-    if let Ok(mut guard) = SHARED_ENIGO.lock() {
-        if let Some(e) = guard.as_mut() {
-            let _ = e.key(Key::Meta, Direction::Press);
-            let _ = e.key(Key::Unicode('c'), Direction::Click);
-            let _ = e.key(Key::Meta, Direction::Release);
-        }
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-fn simulate_copy() {
-    use enigo::{Direction, Key, Keyboard};
-    if let Ok(mut guard) = SHARED_ENIGO.lock() {
-        if let Some(e) = guard.as_mut() {
-            let _ = e.key(Key::Control, Direction::Press);
-            let _ = e.key(Key::Unicode('c'), Direction::Click);
-            let _ = e.key(Key::Control, Direction::Release);
-        }
-    }
 }
 
 /// Production implementation of `TextCapture`. Dispatches the synchronous
@@ -255,8 +243,30 @@ pub struct Capture;
 #[async_trait]
 impl TextCapture for Capture {
     async fn capture(&self) -> CaptureResult {
-        tokio::task::spawn_blocking(capture_selection_blocking)
-            .await
-            .unwrap_or_default()
+        run(capture_selection_blocking).await
+    }
+}
+
+/// Run `work` on a blocking thread. If it crashes, that is a failure and not an
+/// empty selection.
+async fn run(work: impl FnOnce() -> CaptureResult + Send + 'static) -> CaptureResult {
+    tokio::task::spawn_blocking(work).await.unwrap_or_else(|e| {
+        tracing::error!("capture: {e}");
+        let why = "Could not read the selection: something went wrong in Quill. Try again.";
+        failed(why.into(), None)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_crashed_capture_is_a_failure_and_no_empty_selection() {
+        let crashed = run(|| panic!("on purpose")).await;
+        assert_eq!(crashed.text, "");
+        let failure = crashed.failure.expect("it is reported");
+        assert!(failure.starts_with("Could not read"), "{failure}");
+        assert_eq!(run(CaptureResult::default).await.failure, None);
     }
 }

@@ -1,7 +1,8 @@
 use async_trait::async_trait;
 use serde_json::json;
 
-use super::{post_openai_chat, ChunkStream, Provider};
+use super::line_stream::LIMITS;
+use super::{openai_answer, openai_request, ChunkStream, Provider};
 use crate::core::config::Config;
 
 pub struct OpenRouterProvider {
@@ -15,18 +16,12 @@ impl OpenRouterProvider {
         Self {
             model: cfg.model.clone(),
             api_key: cfg.api_key.clone().unwrap_or_default(),
-            base_url: cfg
-                .base_url
-                .clone()
-                .unwrap_or_else(|| "https://openrouter.ai/api/v1".into()),
+            base_url: cfg.address().into(),
         }
     }
-}
 
-#[async_trait]
-impl Provider for OpenRouterProvider {
-    async fn stream_completion(&self, system: &str, user: &str) -> Result<ChunkStream, String> {
-        let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
+    pub(super) fn request(&self, system: &str, user: &str) -> reqwest::RequestBuilder {
+        let url = format!("{}/chat/completions", self.base_url);
         let body = json!({
             "model": self.model,
             "stream": true,
@@ -37,7 +32,7 @@ impl Provider for OpenRouterProvider {
         });
         // OpenRouter uses HTTP-Referer + X-Title for app-attribution;
         // repository URL is read from Cargo.toml so forks identify themselves.
-        post_openai_chat(
+        openai_request(
             &url,
             body,
             Some(&self.api_key),
@@ -46,6 +41,12 @@ impl Provider for OpenRouterProvider {
                 ("X-Title", "Quill"),
             ],
         )
-        .await
+    }
+}
+
+#[async_trait]
+impl Provider for OpenRouterProvider {
+    async fn stream_completion(&self, system: &str, user: &str) -> Result<ChunkStream, String> {
+        openai_answer(self.request(system, user), LIMITS).await
     }
 }

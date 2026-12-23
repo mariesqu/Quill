@@ -1,0 +1,102 @@
+// Everything the floating card shares with Rust, apart from the texts, which
+// are in AppBridge. Rust owns the state (src/ui/card.rs) and copies it here;
+// the card only reads it and reports what the user did.
+
+import { Choice, ToastKind } from "./app_bridge.slint";
+
+export enum CardPhase { ready, streaming, finished, error }
+
+
+export struct CardNotice {
+    visible: bool,
+    kind: ToastKind,
+    title: string,
+    detail: string,
+    fades: bool,
+    // It has a button that opens the page of the system settings.
+    has-page: bool,
+    // Different for every message, also when the text is the same.
+    id: int,
+}
+
+export enum MarkStyle { same, removed, added, undone }
+
+// Words of the changes view that are drawn as one piece, within one line.
+export struct Mark {
+    x: length,
+    y: length,
+    width: length,
+    text: string,
+    style: MarkStyle,
+    change: int,        // its number, or -1
+    is-first: bool,     // the first piece of its change
+    end: length,        // where the change ends, only for that piece
+    label: string,      // what a screen reader says for the change
+}
+
+export struct KeyHints {
+    enter: string,
+    run: string,    // Enter while the text field has the keyboard
+    escape: string,
+    copy: string,
+    retry: string,
+    view: string,
+    next: string,
+}
+
+export global CardBridge {
+    in property <CardPhase> phase;
+    in property <[Choice]> actions;
+    // The action to run, or the one that ran.
+    in property <string> action-id;
+    in property <string> action-label;
+    in property <int> action-row: -1;
+    // The answer is advice about the text, not a new version of it.
+    in property <bool> is-advice;
+    in property <string> status;
+    // The main button after a run.
+    in property <string> main-label;
+
+    // ── The changes of a correction (src/ui/review.rs) ───────────────────
+    // Whether the result was compared with the original.
+    in property <bool> compared;
+    in property <int> changes;
+    // They are shown, instead of the clean text.
+    in property <bool> marked;
+    in property <bool> any-undone;
+    in property <string> change-count;
+    in property <string> short-count;
+    in property <[Mark]> marks;
+    in property <length> marks-height;
+    // Undo a change, or make it again.
+    callback toggle-change(change: int);
+    callback show-marks(shown: bool);
+
+    // The run has only just ended: ignore what was meant for it.
+    in property <bool> settling;
+    in property <CardNotice> notice;
+    // Where the text came from.
+    in property <string> app;
+    in property <KeyHints> hints;
+    // Tallest window that fits on the screen.
+    in property <length> max-height: 560px;
+    // Whether the window can have rounded corners.
+    in property <bool> see-through;
+
+    pure callback describe(text: string, app: string) -> string;
+
+    callback run(id: string);
+    callback select(id: string);
+    callback cancel();
+    callback replace();
+    callback close();
+    callback copied();
+    callback drag();
+    callback open-workspace(tab: string);
+    callback dismiss-notice();
+    callback open-page();
+    callback status-shown();
+    callback settled();
+    // The window may need another position for its new height.
+    callback resized();
+}

@@ -1,5 +1,6 @@
 pub mod clipboard;
 pub mod config;
+pub mod diff;
 pub mod history;
 pub mod modes;
 pub mod prompt;

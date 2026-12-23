@@ -1,8 +1,8 @@
 //! System tray icon + menu, powered by the `tray-icon` crate.
 //!
 //! Ownership: `TrayService` owns the `TrayIcon`. Drop it to remove the icon
-//! from the tray. Events flow out through `poll()` which drains the
-//! global `TrayIconEvent` and `MenuEvent` receivers exposed by the crate.
+//! from the tray. Events go to the handler given to `on_event`, so nothing has
+//! to poll for them.
 
 use anyhow::{Context, Result};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
@@ -12,7 +12,6 @@ use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayMenu {
     Show,
-    Palette,
     Workspace,
     Settings,
     Quit,
@@ -27,43 +26,66 @@ pub enum TrayEvent {
     MenuItem(TrayMenu),
 }
 
+/// Every menu item with the identifier its events carry.
+const MENU: [(TrayMenu, &str, &str); 4] = [
+    (TrayMenu::Show, "show", "Open Quill"),
+    (TrayMenu::Workspace, "workspace", "Open workspace"),
+    (TrayMenu::Settings, "settings", "Settings…"),
+    (TrayMenu::Quit, "quit", "Quit Quill"),
+];
+
+fn classify_icon(event: TrayIconEvent) -> Option<TrayEvent> {
+    match event {
+        TrayIconEvent::Click {
+            button: tray_icon::MouseButton::Left,
+            button_state: tray_icon::MouseButtonState::Up,
+            ..
+        } => Some(TrayEvent::IconClicked),
+        _ => None,
+    }
+}
+
+fn classify_menu(event: &MenuEvent) -> Option<TrayEvent> {
+    MENU.iter()
+        .find(|(_, id, _)| event.id == *id)
+        .map(|(item, ..)| TrayEvent::MenuItem(*item))
+}
+
 pub struct TrayService {
     _icon: TrayIcon,
-    id_show: String,
-    id_palette: String,
-    id_workspace: String,
-    id_settings: String,
-    id_quit: String,
 }
 
 impl TrayService {
+    /// Send every tray event to `handler`, on the thread that runs the event
+    /// loop and from inside a native callback: return quickly. Call it once,
+    /// before `new`; later events no longer reach `poll`.
+    pub fn on_event(handler: impl Fn(TrayEvent) + Send + Sync + 'static) {
+        let handler = std::sync::Arc::new(handler);
+        let for_menu = std::sync::Arc::clone(&handler);
+        TrayIconEvent::set_event_handler(Some(move |event| {
+            if let Some(event) = classify_icon(event) {
+                handler(event);
+            }
+        }));
+        MenuEvent::set_event_handler(Some(move |event| {
+            if let Some(event) = classify_menu(&event) {
+                for_menu(event);
+            }
+        }));
+    }
+
     /// Build the tray icon and menu. `icon_bytes` is typically the embedded
     /// `TRAY_ICON_PNG` from this module — see the const below.
     pub fn new(icon_bytes: &[u8]) -> Result<Self> {
         let menu = Menu::new();
-
-        let mi_show = MenuItem::new("Show Overlay", true, None);
-        let mi_palette = MenuItem::new("Command Palette", true, None);
-        let mi_workspace = MenuItem::new("Open Workspace", true, None);
-        let mi_settings = MenuItem::new("Settings…", true, None);
-        let sep = PredefinedMenuItem::separator();
-        let mi_quit = MenuItem::new("Quit Quill", true, None);
-
-        menu.append(&mi_show).context("append Show menu item")?;
-        menu.append(&mi_palette)
-            .context("append Palette menu item")?;
-        menu.append(&mi_workspace)
-            .context("append Workspace menu item")?;
-        menu.append(&mi_settings)
-            .context("append Settings menu item")?;
-        menu.append(&sep).context("append separator")?;
-        menu.append(&mi_quit).context("append Quit menu item")?;
-
-        let id_show = mi_show.id().0.clone();
-        let id_palette = mi_palette.id().0.clone();
-        let id_workspace = mi_workspace.id().0.clone();
-        let id_settings = mi_settings.id().0.clone();
-        let id_quit = mi_quit.id().0.clone();
+        for (item, id, label) in MENU {
+            if item == TrayMenu::Quit {
+                menu.append(&PredefinedMenuItem::separator())
+                    .context("append separator")?;
+            }
+            menu.append(&MenuItem::with_id(id, label, true, None))
+                .with_context(|| format!("append menu item {label}"))?;
+        }
 
         let icon = load_icon_from_png(icon_bytes).context("load tray icon")?;
 
@@ -74,55 +96,18 @@ impl TrayService {
             .build()
             .context("build TrayIconBuilder")?;
 
-        Ok(Self {
-            _icon: tray,
-            id_show,
-            id_palette,
-            id_workspace,
-            id_settings,
-            id_quit,
-        })
+        Ok(Self { _icon: tray })
     }
 
-    /// Drain pending tray events and classify them.
-    /// Call this from a polling timer or dedicated thread.
+    /// Drain and classify the events nobody has handled. Only for tests: the
+    /// app uses `on_event`.
+    #[allow(dead_code)]
     pub fn poll(&self) -> Vec<TrayEvent> {
-        let mut out = Vec::new();
-
-        while let Ok(event) = TrayIconEvent::receiver().try_recv() {
-            if let TrayIconEvent::Click {
-                button,
-                button_state,
-                ..
-            } = event
-            {
-                if matches!(button, tray_icon::MouseButton::Left)
-                    && matches!(button_state, tray_icon::MouseButtonState::Up)
-                {
-                    out.push(TrayEvent::IconClicked);
-                }
-            }
-        }
-
-        while let Ok(event) = MenuEvent::receiver().try_recv() {
-            let id = event.id.0.clone();
-            let item = if id == self.id_show {
-                TrayMenu::Show
-            } else if id == self.id_palette {
-                TrayMenu::Palette
-            } else if id == self.id_workspace {
-                TrayMenu::Workspace
-            } else if id == self.id_settings {
-                TrayMenu::Settings
-            } else if id == self.id_quit {
-                TrayMenu::Quit
-            } else {
-                continue;
-            };
-            out.push(TrayEvent::MenuItem(item));
-        }
-
-        out
+        let icon = TrayIconEvent::receiver().try_iter();
+        let menu = MenuEvent::receiver().try_iter();
+        icon.filter_map(classify_icon)
+            .chain(menu.filter_map(|event| classify_menu(&event)))
+            .collect()
     }
 }
 
@@ -144,7 +129,7 @@ fn load_icon_from_png(bytes: &[u8]) -> Result<Icon> {
         png::ColorType::Rgba => buf,
         png::ColorType::Rgb => {
             let mut out = Vec::with_capacity(buf.len() / 3 * 4);
-            for chunk in buf.chunks_exact(3) {
+            for chunk in buf.as_chunks::<3>().0 {
                 out.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
             }
             out
@@ -153,4 +138,22 @@ fn load_icon_from_png(bytes: &[u8]) -> Result<Icon> {
     };
 
     Icon::from_rgba(rgba, info.width, info.height).context("Icon::from_rgba")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn menu_events_name_their_item() {
+        for (item, id, _) in MENU {
+            let event = MenuEvent { id: id.into() };
+            assert!(matches!(
+                classify_menu(&event),
+                Some(TrayEvent::MenuItem(found)) if found == item
+            ));
+        }
+        let other = MenuEvent { id: "other".into() };
+        assert!(classify_menu(&other).is_none());
+    }
 }

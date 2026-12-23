@@ -14,17 +14,27 @@
 use async_trait::async_trait;
 
 use crate::platform::context::AppContext;
+use crate::platform::permission::SettingsPage;
+use crate::state::FocusSnapshot;
 
 /// Result of capturing selected text from the currently focused control.
 #[derive(Debug, Clone, Default)]
 pub struct CaptureResult {
-    /// The captured text. Empty if nothing was captured.
+    /// The captured text with all its outer whitespace, which Replace has to
+    /// put back. Empty if nothing but whitespace was selected.
     pub text: String,
     /// Screen-space rectangle of the selection, if UIA could provide it.
     /// Used to anchor the overlay to the user's focus.
     pub anchor: Option<ScreenRect>,
     /// Which code path produced this result — useful for diagnostics.
     pub source: CaptureSource,
+    /// Why the selection could not be read, in words for the user. `None` if
+    /// it was read or nothing was selected.
+    pub failure: Option<String>,
+    /// Where the user can allow it, if that is the reason of `failure`.
+    pub page: Option<SettingsPage>,
+    /// The system has just asked the user for the permission itself.
+    pub system_asks: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -59,10 +69,12 @@ pub trait TextCapture: Send + Sync {
     async fn capture(&self) -> CaptureResult;
 }
 
-/// Paste text into the currently focused control (simulated Ctrl+V).
+/// Give the focus back to `target` and paste text there (simulated Ctrl+V).
 #[async_trait]
 pub trait TextReplace: Send + Sync {
-    async fn paste(&self, text: &str) -> anyhow::Result<()>;
+    /// `target` is where the text came from. Without one, macOS refuses; the
+    /// other systems paste into whatever has the focus.
+    async fn paste(&self, text: &str, target: Option<FocusSnapshot>) -> anyhow::Result<()>;
 }
 
 /// Read metadata about the currently foregrounded application.
