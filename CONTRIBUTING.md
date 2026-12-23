@@ -102,7 +102,7 @@ The README has [the folders](README.md#find-your-way), and [docs/architecture.md
 ### Rust
 
 - Style enforced by **`cargo fmt`** — run it before committing
-- **`cargo clippy --all-targets -- -D warnings`** must be clean
+- Clippy must be clean, with the command from the [quality gates](#quality-gates)
 - Use `anyhow::Result` for functions whose errors reach the user or the log
 - Only `src/platform/` may call the operating system
 - Never block the main thread or a Tokio worker — use `tokio::task::spawn_blocking` for the disk and system calls

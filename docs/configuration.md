@@ -51,6 +51,8 @@ tutor:
 # Offer to work on every text you copy
 clipboard_monitor:
   enabled: false
+
+templates: []                 # reserved; does nothing yet
 ```
 
 **Shortcut:** write it like `Ctrl+Shift+Space`. `Ctrl`, `Alt` (or `Option`), `Shift` and `Cmd` (or `Win`) are possible. On a Mac, `Ctrl` is the Control key.
