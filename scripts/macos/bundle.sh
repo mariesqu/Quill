@@ -5,7 +5,8 @@
 #
 # The app is signed for this Mac only ("ad hoc"). macOS ties the Accessibility
 # permission to that signature, so after every rebuild it has to be turned off
-# and on again in System Settings > Privacy & Security > Accessibility.
+# and on again in System Settings > Privacy & Security > Accessibility, which
+# macOS 27 calls "Device Control and Data Access".
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 out="${1:-target/macos}"
