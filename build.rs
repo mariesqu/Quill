@@ -71,12 +71,29 @@ fn main() {
     icon_dir.write(&mut ico_file).expect("write quill.ico");
     drop(ico_file);
 
+    // ── Icons for the downloads ───────────────────────────────────────────
+    // The scripts in `scripts/` put these into Quill.app and the Linux packages.
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let png = |size: u32| {
+        let mut pix = Pixmap::new(size, size).expect("allocate icon pixmap");
+        let scale = Transform::from_scale(
+            size as f32 / svg_size.width(),
+            size as f32 / svg_size.height(),
+        );
+        resvg::render(&tree, scale, &mut pix.as_mut());
+        pix.encode_png().expect("encode icon")
+    };
+    if target_os == "macos" {
+        std::fs::write(out_dir.join("quill.icns"), icns(png)).expect("write quill.icns");
+    }
+    if target_os == "linux" {
+        std::fs::write(out_dir.join("quill-256.png"), png(256)).expect("write quill-256.png");
+    }
+
     // ── Embed the .ico into the exe resource table ────────────────────────
     // Check the TARGET OS (not the build host) so cross-compilation from
     // Linux/macOS to Windows still embeds the resource. On a non-Windows
-    // target this block is a no-op — the .ico above is still generated
-    // because cargo-wix references it for the MSI installer branding.
-    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    // target this block is a no-op, and nothing uses the .ico above.
     if target_os == "windows" {
         let mut res = winresource::WindowsResource::new();
         res.set_icon(ico_path.to_str().expect("ico path must be UTF-8"));
@@ -92,4 +109,34 @@ fn main() {
             println!("cargo:warning=winresource failed to embed icon: {e}");
         }
     }
+}
+
+/// The icon format of macOS: a list of PNG files, each after its type and length.
+fn icns(png: impl Fn(u32) -> Vec<u8>) -> Vec<u8> {
+    // The types of the second half are for screens with two pixels per point.
+    let types: [(&[u8; 4], u32); 10] = [
+        (b"icp4", 16),
+        (b"icp5", 32),
+        (b"ic07", 128),
+        (b"ic08", 256),
+        (b"ic09", 512),
+        (b"ic11", 32),
+        (b"ic12", 64),
+        (b"ic13", 256),
+        (b"ic14", 512),
+        (b"ic10", 1024),
+    ];
+    const HEADER: usize = 8;
+    let length = |bytes: usize| u32::try_from(bytes).expect("a small icon").to_be_bytes();
+    let mut images = Vec::new();
+    for (kind, size) in types {
+        let image = png(size);
+        images.extend_from_slice(kind);
+        images.extend(length(HEADER + image.len()));
+        images.extend(image);
+    }
+    let mut file = b"icns".to_vec();
+    file.extend(length(HEADER + images.len()));
+    file.extend(images);
+    file
 }

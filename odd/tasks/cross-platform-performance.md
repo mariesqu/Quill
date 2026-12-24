@@ -30,7 +30,7 @@ Branch: `feat/cross-platform-performance`. Base: `b1af4fa`.
 - [x] **T13** (S1) Fix the notes of the second review round (L43). Part A, platform and providers: writer now. Part B, keys, settings, history, whitespace: writer after T10 slice 3. Commit: 38e8cc3, 81dc15a, 7ef3809, dd7be96
 - [x] **T14** (S2) An app opened from Finder finds `claude`; the opt-in clipboard monitor no longer reads the clipboard from a background thread on macOS. Route: writer, with T13 A. Commit: 38e8cc3, 81dc15a, 7ef3809, dd7be96
 - [x] **T15** (S1, S3) What the user's live test found: (1) opening Quill while it runs shows nothing; (2) Settings asks for a restart but offers none, and closing the window does not quit; (3) nothing says that Quill is ready and which shortcut to press; (4) macOS 27 calls the Accessibility page "Device Control and Data Access", so the message sent the user to a page that does not exist. Route: one writer, one build. Commit: 2971e7d
-- [ ] **T17** (S1, S3) Quill sleeps when idle on Windows too (L58), and the points of L59. Route: writer. Commit: -
+- [x] **T17** (S1, S3) Quill sleeps when idle on Windows too (L58), and the points of L59. Route: writer. Commit: f086be4, 124d745, 262dc5f, 51f394d, 75cfeb9, 93ff7b4
 - [ ] **T16** (S2) Release after T7: version, changelog, Windows installer, macOS download, Linux download. Nothing is published before the user has seen it. Route: inline. Commit: -
 
 ## Log
@@ -123,6 +123,14 @@ Branch: `feat/cross-platform-performance`. Base: `b1af4fa`.
   1. If sending Ctrl+V fails before any key was pressed, nothing can arrive: give the clipboard back at once and tell the real reason. Only a partial send is uncertain.
   2. Any `@autostart.service` in the cgroup counts as a start at login, so Quill started by hand from an autostarted launcher or terminal stays silent. Only Quill's own unit may count.
   3. At a start at login on Wayland nobody is told that the shortcut does not work. Stay silent at login, but say it when the user first opens a Quill window.
+- **L60** Release decisions for T16:
+  1. Version 1.1.0. A tag `v1.1.0` builds everything and creates a **draft** release; publishing it is a click of the user. A manual run builds the same files without a release.
+  2. Windows: the MSI, as before.
+  3. macOS: one `Quill.app` for Apple chips and Intel in a DMG with a link to Applications, with the plume as its icon. Built on `macos-26-intel`, because Apple-chip machines are rarely free. Signed ad hoc, not notarised, unless the user has an Apple developer account: macOS warns at the first start, so the notes say what to do.
+  4. Linux: a `.deb` and a `.tar.gz`, x86-64, built on the oldest Ubuntu that GitHub offers and that works, so that they run on older systems too. With a menu entry and icon.
+  5. SHA-256 sums of all files.
+  6. Every download is installed and started on GitHub before it is attached.
+  7. Release notes: plain words, the OpenAI key warning first, what is new, how to install on each system, what is not tried by hand, Linux as "early, X11 only".
 - **L61** First run of T17 on real systems (51592592578, `f086be4`). Linux: a closed window still named as active had given its number to a hidden window; only a visible window counts now. Windows: 0 looks while idle, but selecting text in a WinForms text box woke nothing, neither a WinEvent nor a UI Automation event, so the pencil never came. This replaces the design "events only":
   1. A selection changes only after input of the user. While the pencil is hidden, the worker asks `GetLastInputInfo` every 250 ms and looks at the focused control only if there was input since the last look, and once more after that. Without input for 10 s it asks every 2 s.
   2. The WinEvents stay (foreground, focus, end of a mouse capture, selection, scrolling): they make the pencil immediate where an app sends them, and end the 2 s wait.
@@ -135,3 +143,4 @@ Branch: `feat/cross-platform-performance`. Base: `b1af4fa`.
   2. In a RichEdit the caret has a rectangle too, and Quill took it for a selection, so the pencil came with nothing selected.
   Both fixed, and Quill never reads a password field now. Measured on real Windows while idle: 12 wake-ups in 3 s, then 5 in 10 s, no question to other apps.
 - **L63** Release trials: macOS and Linux downloads passed (51594577268), the Windows installer passed install, update of 1.0.0 with settings and history, and uninstall (51602835682, `5e083f2`).
+- **L64** Run 51604694419 (`93ff7b4`): the pencil follows the keyboard in Notepad and in a RichEdit on real Windows, sleeps while idle, and ignores a password field. Reviews approved the whole of T17 (`review-be1d2539b40ead4a`) and the last fixes (`review-19f2660962fd273a`), the release setup (`review-77e00d6b77147357`, `review-a8b46064a8004709`).

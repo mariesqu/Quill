@@ -1,94 +1,286 @@
 name: Release
 
-# Triggered ONLY when a `v*` tag is pushed (e.g. `v1.0.0`, `v1.0.1`).
-# Tagging a commit cuts an installable release: this workflow builds
-# `quill.exe` in release mode, packages it into a Windows MSI installer
-# via cargo-wix + WiX Toolset, and attaches the MSI to a GitHub Release
-# matching the tag.
+# Builds the downloads for Windows, macOS and Linux, installs and starts each of
+# them, and collects them with their SHA-256 sums.
 #
-# Trigger manually:
-#   git tag v1.0.0
-#   git push origin v1.0.0
+# - Started by hand (Actions > Release > Run workflow, or
+#   `gh workflow run release.yml --ref <branch>`): the files are attached to the
+#   run, and nothing is published.
+# - For a tag `v<version>`: the same, and then a DRAFT release with the text of
+#   docs/release-notes/<version>.md. A person publishes it.
 #
-# The MSI lands at https://github.com/<owner>/<repo>/releases/tag/v<x>.<y>.<z>
-# as a downloadable artifact users can double-click to install.
+# The repository's tests run in ci.yml, not here.
 
 on:
   push:
-    tags:
-      - 'v*'
-  # Manual trigger from the Actions tab — useful for re-running a build
-  # against an existing tag without having to delete + re-push it.
+    tags: ['v*']
   workflow_dispatch:
 
 permissions:
-  contents: write  # required by softprops/action-gh-release to create the Release
+  contents: read
+
+env:
+  # The compiler of the downloads, so that a second run builds the same.
+  RUSTUP_TOOLCHAIN: '1.100.1'
+  CARGO_TERM_COLOR: always
+
+defaults:
+  run:
+    shell: bash
 
 jobs:
-  build-msi:
-    runs-on: windows-latest
-
+  version:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
-      - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache cargo registry + build
-        uses: Swatinem/rust-cache@v2
-
-      # WiX Toolset 3.x is preinstalled on the windows-latest runner image,
-      # but `candle.exe` / `light.exe` aren't on PATH by default. Add them
-      # so cargo-wix can find the toolchain.
-      - name: Add WiX Toolset to PATH
-        shell: pwsh
+      - name: The version, and its texts
+        id: version
         run: |
-          $wix = "C:\Program Files (x86)\WiX Toolset v3.14\bin"
-          if (-not (Test-Path $wix)) {
-            $wix = (Get-ChildItem "C:\Program Files (x86)" -Directory -Filter "WiX Toolset*" |
-                    Sort-Object Name -Descending | Select-Object -First 1).FullName + "\bin"
-          }
-          if (-not (Test-Path $wix)) { throw "WiX Toolset not found on runner" }
-          echo $wix | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-          Write-Host "Added to PATH: $wix"
+          version="$(sed -n 's/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -1)"
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::The tag is $GITHUB_REF_NAME, but Cargo.toml has version $version"
+            exit 1
+          fi
+          if [ ! -s "docs/release-notes/$version.md" ]; then
+            echo "::error::docs/release-notes/$version.md is missing"
+            exit 1
+          fi
+          if ! grep -qF "## [$version]" CHANGELOG.md; then
+            echo "::error::CHANGELOG.md has no entry for $version"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
 
-      - name: Install cargo-wix
-        # `--locked` uses the published Cargo.lock so the build is
-        # reproducible regardless of when this workflow last ran.
-        run: cargo install cargo-wix --locked
+  windows:
+    needs: version
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
-      - name: Build release exe
-        run: cargo build --release
+      - name: Rust
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
 
-      - name: Build MSI installer
-        # `--no-build` skips a redundant rebuild — we already produced
-        # `target/release/quill.exe` above. cargo-wix takes ~30s to
-        # invoke candle + light + signtool (signing skipped for this
-        # unsigned build).
-        run: cargo wix --no-build --nocapture
-
-      - name: List MSI output (diagnostic)
+      - name: Build the installer
         shell: pwsh
-        run: Get-ChildItem target\wix\*.msi | Format-Table Name, Length
+        run: scripts/windows/msi.ps1 dist
 
-      # Attach the MSI to a GitHub Release matching the pushed tag. The
-      # action creates the release if it doesn't exist yet, or updates it
-      # if a draft is already there.
-      - name: Create GitHub Release with MSI
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
-        with:
-          files: target/wix/*.msi
-          generate_release_notes: true
-          draft: false
-          prerelease: false
+      # To update it, as many users will.
+      - name: Get the installer of 1.0.0
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download v1.0.0 --repo "$GITHUB_REPOSITORY" --pattern quill-1.0.0-x86_64.msi --dir old
+          echo "fcfdea5fb249b86aba989e12c34a16d9bc0260f29f693b22d3707d675dd67e26  old/quill-1.0.0-x86_64.msi" |
+            sha256sum --check
 
-      # For workflow_dispatch (manual reruns without a tag) just upload
-      # the MSI as a workflow artifact — no release is created.
-      - name: Upload MSI as workflow artifact
-        if: github.event_name == 'workflow_dispatch'
-        uses: actions/upload-artifact@v4
+      - name: Install, start, update and uninstall it
+        timeout-minutes: 20
+        shell: pwsh
+        run: scripts/windows/check-msi.ps1 "dist/quill-$env:VERSION-x86_64.msi" $env:VERSION old/quill-1.0.0-x86_64.msi
+
+      - uses: actions/upload-artifact@v7
         with:
-          name: quill-msi
-          path: target/wix/*.msi
+          name: download-windows
+          path: dist/*
           if-no-files-found: error
+
+  macos:
+    needs: version
+    # An Intel Mac builds for both chips. Machines with an Apple chip are rarely
+    # free.
+    runs-on: macos-26-intel
+    timeout-minutes: 150
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Rust
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal \
+            --target x86_64-apple-darwin --target aarch64-apple-darwin
+
+      # Without these secrets, the app is signed ad hoc and not notarised.
+      - name: The certificate, if there is one
+        env:
+          CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE_P12 }}
+          CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+        run: |
+          if [ -z "$CERTIFICATE" ]; then
+            echo "::notice::No Apple certificate: Quill.app is signed ad hoc"
+            exit 0
+          fi
+          keychain="$RUNNER_TEMP/release.keychain-db"
+          password="$(openssl rand -hex 20)"
+          base64 --decode <<< "$CERTIFICATE" > "$RUNNER_TEMP/certificate.p12"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 14400 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security import "$RUNNER_TEMP/certificate.p12" -k "$keychain" \
+            -P "$CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -k "$password" "$keychain" > /dev/null
+          security list-keychains -d user -s "$keychain" login.keychain-db
+          identity="$(security find-identity -v -p codesigning "$keychain" | awk '/Developer ID Application/ { print $2 }')"
+          [ -n "$identity" ]
+          echo "QUILL_SIGN_IDENTITY=$identity" >> "$GITHUB_ENV"
+
+      - name: Build Quill.app
+        run: scripts/macos/bundle.sh --universal target/macos
+
+      - name: Build the disk image
+        timeout-minutes: 45
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: |
+          mkdir dist
+          scripts/macos/dmg.sh target/macos/Quill.app "dist/Quill-$VERSION-macos.dmg"
+
+      - name: Open it, check it and start Quill
+        timeout-minutes: 10
+        run: scripts/macos/check-dmg.sh "dist/Quill-$VERSION-macos.dmg" "$VERSION"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: download-macos
+          path: dist/*
+          if-no-files-found: error
+
+  linux:
+    needs: version
+    # The oldest Ubuntu here. Programs built on it run on newer systems, but not
+    # the other way round. GitHub removes it in April 2027.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Rust and system libraries
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          sudo apt-get update
+          sudo apt-get install -y dpkg-dev libgtk-3-dev libayatana-appindicator3-dev \
+            libssl-dev libfontconfig1-dev libfreetype-dev
+
+      - name: Build the packages
+        run: scripts/linux/package.sh dist
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: download-linux
+          path: dist/*
+          if-no-files-found: error
+
+  linux-check:
+    name: linux-check (${{ matrix.system }})
+    needs: [version, linux]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # Bare systems: a missing dependency shows here. The two oldest that the
+        # packages are for, and the newest Ubuntu, which has renamed libraries.
+        system: ['ubuntu:22.04', 'debian:12', 'ubuntu:26.04']
+    container: ${{ matrix.system }}
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: download-linux
+          path: dist
+
+      - name: Install, start and remove both
+        timeout-minutes: 20
+        run: >-
+          scripts/linux/check.sh "dist/quill_${VERSION}_amd64.deb"
+          "dist/quill-$VERSION-linux-x86_64.tar.gz" "$VERSION"
+
+  downloads:
+    name: All downloads with their sums
+    needs: [version, windows, macos, linux, linux-check]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: download-*
+          merge-multiple: true
+          path: dist
+
+      - name: SHA-256 sums
+        working-directory: dist
+        run: |
+          # Exactly these. A missing one is an error of sha256sum.
+          sha256sum "quill-$VERSION-x86_64.msi" "Quill-$VERSION-macos.dmg" \
+            "quill_${VERSION}_amd64.deb" "quill-$VERSION-linux-x86_64.tar.gz" > SHA256SUMS
+          cat SHA256SUMS
+          [ "$(ls | wc -l)" -eq 5 ]
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: quill-${{ needs.version.outputs.version }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: Draft release
+    needs: [version, downloads]
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write # to create the release
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: quill-${{ needs.version.outputs.version }}
+          path: dist
+
+      - name: Create the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          (cd dist && sha256sum --check SHA256SUMS)
+          # When this job is run again, the draft may be there already.
+          # An error of GitHub ends the job here, and is not taken for "no draft".
+          draft="$(gh release list --limit 100 --json tagName,isDraft \
+            --jq ".[] | select(.tagName == \"$GITHUB_REF_NAME\") | .isDraft")"
+          case "$draft" in
+            true)
+              gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+              gh release edit "$GITHUB_REF_NAME" --title "Quill $VERSION" \
+                --notes-file "docs/release-notes/$VERSION.md" ;;
+            false) echo "::error::$GITHUB_REF_NAME is published already"; exit 1 ;;
+            *) gh release create "$GITHUB_REF_NAME" dist/* --draft --verify-tag \
+                 --title "Quill $VERSION" --notes-file "docs/release-notes/$VERSION.md" ;;
+          esac

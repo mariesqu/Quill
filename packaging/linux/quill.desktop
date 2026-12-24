@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Quill
+GenericName=Writing assistant
+Comment=Correct, rewrite or translate the text you select
+Exec=quill
+Icon=quill
+Terminal=false
+Categories=Utility;TextTools;
+Keywords=grammar;spelling;translate;rewrite;AI;
+StartupWMClass=quill
