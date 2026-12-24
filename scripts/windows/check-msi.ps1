@@ -66,16 +66,22 @@ function Start-Quill {
     Assert $false 'Quill did not start'
 }
 
+# Select-String fails when there is no such folder yet, whatever ErrorAction says.
+function Test-Log($text) {
+    $files = @(Get-ChildItem $logs -ErrorAction Ignore)
+    $files.Count -gt 0 -and [bool](Select-String -Quiet -SimpleMatch $text $files)
+}
+
 function Assert-Runs($process) {
-    for ($waited = 0; -not (Select-String -Quiet ' started at_login=' $logs -ErrorAction Ignore); $waited++) {
+    for ($waited = 0; -not (Test-Log ' started at_login='); $waited++) {
         Assert (-not $process.HasExited) 'Quill has ended'
         Assert ($waited -lt 60) 'Quill did not start within a minute'
         Start-Sleep 1
     }
     Start-Sleep 10
     Assert (-not $process.HasExited) 'Quill has ended after its start'
-    Assert (Select-String -Quiet 'overlay hotkey registered' $logs) 'Quill has no shortcut'
-    Assert (-not (Select-String -Quiet ' ERROR ' $logs)) 'Quill has logged an error'
+    Assert (Test-Log 'overlay hotkey registered') 'Quill has no shortcut'
+    Assert (-not (Test-Log ' ERROR ')) 'Quill has logged an error'
     # Not from Windows, where another program has installed it.
     $runtime = @($process.Modules | Where-Object ModuleName -match '^(vcruntime|msvcp)')
     $runtime | Select-Object -ExpandProperty FileName | Out-Host
