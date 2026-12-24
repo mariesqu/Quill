@@ -1180,7 +1180,13 @@ impl StalledApp {
             .unwrap();
         let app = Self(child);
         let started = Instant::now();
-        while private.outline().is_empty() {
+        // While the helper is writing, the system may contradict itself, which
+        // is an error and only means "not yet" here.
+        while private
+            .pasteboard()
+            .outline()
+            .map_or(true, |o| o.is_empty())
+        {
             assert!(started.elapsed() < Duration::from_secs(20), "no helper");
             std::thread::sleep(ms(5));
         }
