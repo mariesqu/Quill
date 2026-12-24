@@ -3,6 +3,7 @@
 
 use std::io::Write;
 use std::os::unix::net::UnixStream;
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Sender};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -11,14 +12,15 @@ use anyhow::{Context, Result};
 use x11rb::protocol::xproto::Window;
 
 use super::keys::{self, Shortcut};
-use super::rules::{NO_PASTING, NO_READING};
-use super::server::{Server, Work, LATE_COPY_WINDOW};
+use super::rules::{NO_PASTING, NO_READING, PASTE_LIMIT};
+use super::server::{Server, Work, IS_CLOSING, LATE_COPY_WINDOW};
 use super::session::{for_user, plain, require_x11};
 use super::{apps, server};
 use crate::core::clipboard::{mute_for, DEFAULT_MUTE_MS};
 use crate::state::FocusSnapshot;
 
-/// Longest wait for a paste that is still running when Quill ends.
+/// Longest wait for a capture that is still running when Quill ends. A paste
+/// stops waiting then.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 
 enum Thread {
@@ -91,32 +93,22 @@ fn run<R: Send + 'static>(
     send(work)?.recv().context("the clipboard thread ended")?
 }
 
-/// The text that is selected in the active app, without any key press. `None`
-/// if the app does not tell.
-pub fn selected_text() -> Result<Option<String>> {
-    require_x11(NO_READING)?;
-    let Some(target) = apps::active_other_window()? else {
-        return Ok(None);
-    };
-    run(move |server| server.selected_text(target))
-}
-
-/// Copy the selection of the active app with Ctrl+C. `None` when nothing is
-/// selected.
+/// The text that is selected in the active app. `None` when nothing is.
+///
+/// A terminal tells it, and never gets a Ctrl+C, which would stop the running
+/// program. Every other app has to copy it: only that is what is selected now.
 pub fn capture_selection() -> Result<Option<String>> {
     require_x11(NO_READING)?;
-    copy_selection().map_err(for_user)
+    capture().map_err(for_user)
 }
 
-fn copy_selection() -> Result<Option<String>> {
+fn capture() -> Result<Option<String>> {
     let Some(target) = apps::active_other_window()? else {
         return Ok(None);
     };
-    // It would stop the running program. Terminals tell what is selected, so
-    // nothing is.
     if apps::is_terminal(target)? {
-        tracing::debug!("no Ctrl+C for a terminal");
-        return Ok(None);
+        tracing::debug!("a terminal: no Ctrl+C");
+        return run(move |server| server.selected_in_terminal(target));
     }
     // Also a copy that arrives late must not look like one of the user.
     mute_for(LATE_COPY_WINDOW.as_millis() as u64 + DEFAULT_MUTE_MS);
@@ -146,7 +138,7 @@ fn paste(text: String, target: Option<FocusSnapshot>, settle: Duration) -> Resul
     apps::bring_to_front(target)?;
     std::thread::sleep(settle);
     // For the time until the old content is back, however long the app takes.
-    mute_for(CLOSE_TIMEOUT.as_millis() as u64);
+    mute_for(PASTE_LIMIT.as_millis() as u64 + DEFAULT_MUTE_MS);
     run(move |server| server.paste(&text, target, move || press(shortcut, target)))?;
     mute_for(DEFAULT_MUTE_MS);
     Ok(())
@@ -154,6 +146,7 @@ fn paste(text: String, target: Option<FocusSnapshot>, settle: Duration) -> Resul
 
 /// Put the user's content back now, and refuse everything from now on.
 pub fn close() -> Result<()> {
+    IS_CLOSING.store(true, Ordering::Release);
     let is_running = matches!(*THREAD.lock().unwrap(), Thread::Running(..));
     let result = is_running.then(|| send(Server::close)).transpose()?;
     // Its end of the wake-up line has to stay open until it is done.

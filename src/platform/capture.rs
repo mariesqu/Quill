@@ -31,7 +31,7 @@ const MODIFIER_POLL_INTERVAL: Duration = Duration::from_millis(5);
 ///   2. Try UIA first — zero side-effects, also yields the selection rectangle.
 ///   3. Fall back to the clipboard hack (save → Ctrl+C → read → restore) when
 ///      UIA returns nothing (element doesn't support Text pattern, or focus is
-///      in a non-UIA control).
+///      in a non-UIA control). Linux always does its own version of this.
 ///
 /// A result without text and without a `failure` means that nothing was
 /// selected.
@@ -192,8 +192,8 @@ fn clipboard_capture_fallback() -> Result<Option<String>, String> {
 ///
 /// On Windows this uses `GetAsyncKeyState`, which reads the real physical
 /// key state — unaffected by synthetic `SendInput` releases from enigo or
-/// other injectors. macOS reads the hardware state the same way. Linux reads
-/// the selected text without any key press, so it waits only before Ctrl+C.
+/// other injectors. macOS reads the hardware state the same way. Linux waits
+/// right before it sends Ctrl+C, which a terminal never gets.
 #[cfg(target_os = "windows")]
 fn wait_for_hotkey_modifiers_released() {
     use std::time::Instant;

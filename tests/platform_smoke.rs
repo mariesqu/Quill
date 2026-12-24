@@ -587,7 +587,8 @@ mod linux {
     use x11rb::protocol::xkb::{self, ConnectionExt as _};
     use x11rb::protocol::xproto::{
         Atom, AtomEnum, ConnectionExt as _, CreateWindowAux, ModMask, Window, WindowClass,
-        KEY_PRESS_EVENT, KEY_RELEASE_EVENT,
+        BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT, KEY_PRESS_EVENT, KEY_RELEASE_EVENT,
+        MOTION_NOTIFY_EVENT,
     };
     use x11rb::protocol::xtest::ConnectionExt as _;
     use x11rb::rust_connection::RustConnection;
@@ -595,6 +596,7 @@ mod linux {
     const CONTROL: u32 = 0xffe3;
     const SHIFT: u32 = 0xffe1;
     const ALT: u32 = 0xffe9;
+    const LEFT: u32 = 0xff51;
     const RIGHT: u32 = 0xff53;
     const SPACE: u32 = 0x20;
 
@@ -727,6 +729,24 @@ mod linux {
             }
         }
 
+        /// Double-click at this place in `window`.
+        fn double_click(&self, window: Window, x: i16, y: i16) {
+            let at = self.conn.translate_coordinates(window, self.root, x, y);
+            let at = at.unwrap().reply().unwrap();
+            let send = |kind, detail| {
+                let (x, y) = (at.dst_x, at.dst_y);
+                let request = self
+                    .conn
+                    .xtest_fake_input(kind, detail, 0, self.root, x, y, 0);
+                request.unwrap().check().unwrap();
+            };
+            send(MOTION_NOTIFY_EVENT, 0);
+            for _ in 0..2 {
+                send(BUTTON_PRESS_EVENT, 1);
+                send(BUTTON_RELEASE_EVENT, 1);
+            }
+        }
+
         fn layout(&self) -> u8 {
             let keyboard = u16::from(xkb::ID::USE_CORE_KBD);
             let state = self.conn.xkb_get_state(keyboard).unwrap();
@@ -792,6 +812,7 @@ mod linux {
     }
 
     const TEXT: &str = "Hello smoke";
+    const LAST_WORD: &str = "smoke";
 
     /// An editor in front, with all of [`TEXT`] selected.
     struct Editor {
@@ -900,36 +921,89 @@ mod linux {
         captured.text
     }
 
+    fn image() -> ImageData<'static> {
+        let pixels: Vec<u8> = (0..4 * 4 * 4u8).map(|n| n | 0x80).collect();
+        ImageData {
+            width: 4,
+            height: 4,
+            bytes: pixels.into(),
+        }
+    }
+
+    fn has_image(clipboard: &mut Clipboard) -> bool {
+        let now = clipboard.get_image();
+        now.is_ok_and(|now| now.bytes == image().bytes)
+    }
+
     #[test]
-    fn the_selection_is_read_without_touching_the_clipboard() {
+    fn the_clipboard_is_back_after_a_capture() {
         let mut clipboard = Clipboard::new().unwrap();
-        clipboard.set_text("old").unwrap();
         let _editor = Editor::mousepad(&mut clipboard);
-        let owner = desktop().owner("CLIPBOARD");
+        clipboard.set_text("old").unwrap();
         assert_eq!(captured(), TEXT);
-        assert_eq!(desktop().owner("CLIPBOARD"), owner, "it was borrowed");
+        // At once, not a moment later.
+        assert_eq!(clipboard.get_text().unwrap(), "old");
+
+        clipboard.set_image(image()).unwrap();
+        assert_eq!(captured(), TEXT);
+        assert!(has_image(&mut clipboard), "the image is gone");
+
+        // It was empty.
+        clipboard.clear().unwrap();
+        wait_until("the clipboard is empty", || {
+            desktop().owner("CLIPBOARD") == x11rb::NONE
+        });
+        assert_eq!(captured(), TEXT);
+        assert_eq!(desktop().owner("CLIPBOARD"), x11rb::NONE);
+    }
+
+    /// Select the last word with the keyboard, which puts it in PRIMARY as the
+    /// mouse does.
+    fn select_last_word(editor: &Editor, clipboard: &mut Clipboard) {
+        // From all of the text to its end.
+        desktop().press(&[RIGHT]);
+        for _ in LAST_WORD.chars() {
+            desktop().press(&[SHIFT, LEFT]);
+        }
+        wait_until("the last word is in PRIMARY", || {
+            let owner = desktop().owner("PRIMARY");
+            desktop().is_same_app(editor.window, owner)
+                && primary(clipboard).as_deref() == Some(LAST_WORD)
+        });
+    }
+
+    /// Replace would put the new word in the place of the whole text.
+    #[test]
+    fn select_all_is_captured_and_not_the_word_that_was_selected_before() {
+        let mut clipboard = Clipboard::new().unwrap();
+        let editor = Editor::featherpad(&mut clipboard);
+        select_last_word(&editor, &mut clipboard);
+        clipboard.set_text("old").unwrap();
+        assert_eq!(captured(), LAST_WORD);
+
+        desktop().press(&[CONTROL, letter('a')]);
+        assert_eq!(captured(), TEXT);
+        // The app still has the word there, so it could have been read.
+        assert_eq!(primary(&mut clipboard).as_deref(), Some(LAST_WORD));
         assert_eq!(clipboard.get_text().unwrap(), "old");
     }
 
     #[test]
-    fn ctrl_c_is_used_when_primary_belongs_to_another_app() {
+    fn nothing_is_captured_when_nothing_is_selected() {
         let mut clipboard = Clipboard::new().unwrap();
-        let _editor = Editor::featherpad(&mut clipboard);
+        let editor = Editor::featherpad(&mut clipboard);
+        select_last_word(&editor, &mut clipboard);
+        desktop().press(&[RIGHT]);
         clipboard.set_text("old").unwrap();
-        let take_primary = |clipboard: &mut Clipboard| {
-            let primary = clipboard.set().clipboard(LinuxClipboardKind::Primary);
-            primary.text("of another app").unwrap();
-        };
-        take_primary(&mut clipboard);
-        assert_eq!(captured(), TEXT);
-        // It is back when the capture returns.
+        assert_eq!(captured(), "");
+        assert_eq!(primary(&mut clipboard).as_deref(), Some(LAST_WORD));
         assert_eq!(clipboard.get_text().unwrap(), "old");
 
-        // Nothing is selected.
+        // The text on the clipboard is from the same app.
+        editor.select_all(&mut clipboard, TEXT);
         desktop().press(&[RIGHT]);
-        take_primary(&mut clipboard);
         assert_eq!(captured(), "");
-        assert_eq!(clipboard.get_text().unwrap(), "old");
+        assert_eq!(clipboard.get_text().unwrap(), TEXT);
     }
 
     #[test]
@@ -951,24 +1025,13 @@ mod linux {
     }
 
     #[test]
-    fn an_image_on_the_clipboard_survives() {
+    fn an_image_on_the_clipboard_survives_a_paste() {
         let mut clipboard = Clipboard::new().unwrap();
-        let pixels: Vec<u8> = (0..4 * 4 * 4u8).map(|n| n | 0x80).collect();
-        let image = ImageData {
-            width: 4,
-            height: 4,
-            bytes: pixels.clone().into(),
-        };
         let editor = Editor::mousepad(&mut clipboard);
-        clipboard.set_image(image).unwrap();
-        // As the X server has it, which may differ from `pixels` in nothing.
-        let before = clipboard.get_image().unwrap().bytes.into_owned();
-        assert_eq!(before, pixels);
+        clipboard.set_image(image()).unwrap();
+        assert!(has_image(&mut clipboard));
         replace::restore_and_paste("Pasted by Quill", Some(target())).expect("paste");
-        wait_until("the image is back", || {
-            let image = clipboard.get_image();
-            image.is_ok_and(|image| *image.bytes == before[..])
-        });
+        wait_until("the image is back", || has_image(&mut clipboard));
         editor.expect_document("Pasted by Quill");
     }
 
@@ -1007,6 +1070,9 @@ mod linux {
         assert_eq!(clipboard.get_text().unwrap(), "old");
     }
 
+    /// What the terminal shows in its first line.
+    const PRINTED: &str = "Printed";
+
     /// A terminal in front that writes every key it gets to `typed`, also
     /// Ctrl+C.
     struct Terminal {
@@ -1022,12 +1088,13 @@ mod linux {
             let dir = TempDir::new("xterm");
             let (ready, typed) = (dir.0.join("ready"), dir.0.join("typed"));
             let script = format!(
-                "stty raw -echo; echo > '{}'; exec cat > '{}'",
+                "stty raw -echo; printf {PRINTED}; echo > '{}'; exec cat > '{}'",
                 ready.display(),
                 typed.display()
             );
             let mut command = Command::new("xterm");
-            command.args(["-e", "sh", "-c", &script]);
+            // Without a scroll bar, so that the text begins at the edge.
+            command.args(["+sb", "-e", "sh", "-c", &script]);
             let mut app = App::start(&mut command, &dir.0);
             wait_until("the script in xterm runs", || {
                 let ended = app.0.try_wait().unwrap();
@@ -1048,12 +1115,28 @@ mod linux {
     /// xterm does not know Ctrl+Shift+V, so it stands for an app that ignores
     /// a paste as well.
     #[test]
-    fn a_terminal_never_gets_ctrl_c() {
+    fn a_terminal_tells_what_is_selected_and_never_gets_ctrl_c() {
         let mut clipboard = Clipboard::new().unwrap();
         clipboard.set_text("old").unwrap();
         let terminal = Terminal::open();
         let typed = &terminal.typed;
+        let primary_of_another = clipboard.set().clipboard(LinuxClipboardKind::Primary);
+        primary_of_another.text("of another app").unwrap();
+        let owner = desktop().owner("CLIPBOARD");
         assert_eq!(captured(), "", "nothing is selected");
+
+        let window = desktop().active_window().expect("xterm is in front");
+        repeat_until(
+            "the word in the first line is selected",
+            // Inside the first line, whatever the font.
+            || desktop().double_click(window, 8, 8),
+            || {
+                desktop().is_same_app(window, desktop().owner("PRIMARY"))
+                    && primary(&mut clipboard).as_deref() == Some(PRINTED)
+            },
+        );
+        assert_eq!(captured(), PRINTED);
+        assert_eq!(desktop().owner("CLIPBOARD"), owner, "it was borrowed");
         // What Quill has pressed would come first.
         repeat_until(
             "a key arrives in xterm",

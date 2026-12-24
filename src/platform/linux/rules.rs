@@ -95,20 +95,39 @@ pub fn whose_copy(owner: &Client, target: &Client, user_acted: bool) -> Copy {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Paste {
     Taken,
+    /// The target has begun to read a long text and has not finished.
+    Unfinished,
     /// Somebody has read the text, but maybe a clipboard manager.
     Unknown,
     Ignored,
 }
 
-/// `readers`: who has read the text since the Ctrl+V.
-pub fn paste_result(readers: &[Client], target: &Client, own_pid: u32) -> Paste {
+/// `readers`: who has read the text since the Ctrl+V. `is_reading`: a long text
+/// is on its way to the target.
+pub fn paste_result(readers: &[Client], target: &Client, own_pid: u32, is_reading: bool) -> Paste {
     if readers.iter().any(|reader| reader.is_same(target)) {
         Paste::Taken
+    } else if is_reading {
+        Paste::Unfinished
     } else if readers.iter().any(|reader| reader.pid != Some(own_pid)) {
         Paste::Unknown
     } else {
         Paste::Ignored
     }
+}
+
+/// Longest wait for the target to ask for the text, or for its next part.
+const PASTE_ANSWER: Duration = Duration::from_secs(3);
+/// Longest wait for a text that is on its way. A capture has to wait as well.
+pub const PASTE_LIMIT: Duration = Duration::from_secs(10);
+
+/// How much longer to wait for the target to take the text. `None` if it is
+/// time to give up. `since_part`: the target has taken a part of a long text
+/// then, and the rest is on its way.
+pub fn paste_wait(since_paste: Duration, since_part: Option<Duration>) -> Option<Duration> {
+    let answer = PASTE_ANSWER.saturating_sub(since_part.unwrap_or(since_paste));
+    let left = answer.min(PASTE_LIMIT.saturating_sub(since_paste));
+    (!left.is_zero()).then_some(left)
 }
 
 /// Time without a request of the target until it has all it wants of the pasted
@@ -433,10 +452,30 @@ mod tests {
     fn a_text_that_nobody_reads_was_not_pasted() {
         let manager = client(0x0400_0000, Some(80));
         let quill = client(0x0500_0000, Some(1));
-        assert_eq!(paste_result(&[manager, EDITOR], &EDITOR, 1), Paste::Taken);
-        assert_eq!(paste_result(&[quill, manager], &EDITOR, 1), Paste::Unknown);
-        assert_eq!(paste_result(&[quill], &EDITOR, 1), Paste::Ignored);
-        assert_eq!(paste_result(&[], &EDITOR, 1), Paste::Ignored);
+        let result = |readers: &[Client], is_reading| paste_result(readers, &EDITOR, 1, is_reading);
+        assert_eq!(result(&[manager, EDITOR], false), Paste::Taken);
+        assert_eq!(result(&[quill, manager], false), Paste::Unknown);
+        assert_eq!(result(&[quill], false), Paste::Ignored);
+        assert_eq!(result(&[], false), Paste::Ignored);
+        // A long text is on its way. A manager may have it already.
+        assert_eq!(result(&[manager], true), Paste::Unfinished);
+        assert_eq!(result(&[EDITOR], true), Paste::Taken, "it asks once more");
+    }
+
+    #[test]
+    fn a_long_text_gets_more_time_while_the_target_reads_it() {
+        let ms = Duration::from_millis;
+        // Nobody has asked.
+        assert_eq!(paste_wait(ms(0), None), Some(ms(3000)));
+        assert_eq!(paste_wait(ms(2999), None), Some(ms(1)));
+        assert_eq!(paste_wait(ms(3000), None), None);
+        // It goes on, slowly.
+        assert_eq!(paste_wait(ms(5000), Some(ms(400))), Some(ms(2600)));
+        // It has stopped.
+        assert_eq!(paste_wait(ms(5000), Some(ms(3000))), None);
+        // Not for ever.
+        assert_eq!(paste_wait(ms(9500), Some(ms(0))), Some(ms(500)));
+        assert_eq!(paste_wait(PASTE_LIMIT, Some(ms(0))), None);
     }
 
     #[test]

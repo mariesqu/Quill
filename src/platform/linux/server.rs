@@ -15,6 +15,7 @@
 use std::io::Read;
 use std::os::unix::net::UnixStream;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
@@ -37,19 +38,24 @@ use super::rules::{self, Client, Copied, Copy, Paste, Worth};
 use super::session::plain;
 use super::x11::x11;
 
+// A capture takes no longer than on macOS, however slow the app is.
+
 /// Longest wait for the app to react to Ctrl+C. All of it is spent only when
 /// nothing is selected.
-const COPY_TIMEOUT: Duration = Duration::from_millis(300);
+const COPY_TIMEOUT: Duration = Duration::from_millis(250);
+/// Longest time to read what the app has copied, from the Ctrl+C on.
+const READ_TIMEOUT: Duration = Duration::from_secs(1);
 /// How long after Ctrl+C a copy may still arrive and be undone.
 pub const LATE_COPY_WINDOW: Duration = Duration::from_secs(2);
-/// Longest wait for the app to fetch the text after Ctrl+V.
-const PASTE_TIMEOUT: Duration = Duration::from_secs(3);
 /// Longest wait for one answer of the owner of a selection.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(1);
-/// Longest time to save the clipboard, and all its spare picture formats.
-const SAVE_TIMEOUT: Duration = Duration::from_secs(3);
+/// Longest time to save the clipboard before a capture, when a user waits for
+/// the card, and before a paste.
+const SAVE_FOR_CAPTURE: Duration = Duration::from_secs(1);
+const SAVE_FOR_PASTE: Duration = Duration::from_secs(3);
+/// The same for all its spare picture formats.
 const SPARE_TIMEOUT: Duration = Duration::from_millis(500);
-/// Longest wait for a clipboard that keeps changing.
+/// Longest wait to put a text on a clipboard that keeps changing.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(2);
 /// An app that has not fetched the next part of a long text by then is gone.
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(10);
@@ -110,6 +116,7 @@ struct Serving {
 /// A long content on its way to an app.
 struct Transfer {
     to: Window,
+    reader: Client,
     property: Atom,
     content: Content,
     format: usize,
@@ -139,6 +146,9 @@ struct ExpectedCopy {
     content: Content,
     changes: u64,
 }
+
+/// Quill is about to end, so a paste must not wait any longer.
+pub static IS_CLOSING: AtomicBool = AtomicBool::new(false);
 
 /// Quill's text is on the clipboard instead of the user's content.
 struct Lent {
@@ -502,9 +512,9 @@ impl Server {
     }
 
     /// Read everything that is on the clipboard.
-    fn save(&mut self) -> Result<Saved> {
-        let started = Instant::now();
-        while started.elapsed() < BUSY_TIMEOUT {
+    fn save(&mut self, timeout: Duration) -> Result<Saved> {
+        let until = Instant::now() + timeout;
+        while Instant::now() < until {
             let time = self.clock()?;
             let changes = self.changes;
             let saved = |content| Saved {
@@ -521,7 +531,7 @@ impl Server {
                 let own = self.serving.as_ref().map(|serving| &serving.content);
                 return Ok(saved(lent.or(own).cloned().unwrap_or_default()));
             }
-            let content = self.read_everything()?;
+            let content = self.read_everything(until)?;
             self.receive_all()?;
             if self.changes != changes {
                 continue;
@@ -536,11 +546,12 @@ impl Server {
         ))
     }
 
-    /// `None` if the owner does not answer.
-    fn read_everything(&mut self) -> Result<Option<Vec<Format>>> {
-        let started = Instant::now();
+    /// `None` if the owner does not give all of it. Only spare picture formats
+    /// may be missing.
+    fn read_everything(&mut self, until: Instant) -> Result<Option<Vec<Format>>> {
+        let spare_until = until.min(Instant::now() + SPARE_TIMEOUT);
         let clipboard = self.atoms.CLIPBOARD;
-        let Some(offered) = self.offered(clipboard)? else {
+        let Some(offered) = self.offered(clipboard, until)? else {
             return Ok(None);
         };
         let names = self.names(&offered)?;
@@ -548,21 +559,22 @@ impl Server {
         let wanted = rules::formats_to_save(&names);
         let has_any = !wanted.is_empty();
         for (at, worth) in wanted {
-            let timeout = match worth {
-                Worth::Main => SAVE_TIMEOUT,
-                Worth::Spare => SPARE_TIMEOUT,
+            let until = match worth {
+                Worth::Main => until,
+                Worth::Spare => spare_until,
             };
-            if started.elapsed() >= timeout || bytes >= MAX_BYTES {
-                tracing::info!("clipboard format not kept: {}", names[at]);
-                continue;
-            }
-            match self.fetch(clipboard, offered[at], MAX_BYTES - bytes)? {
+            match self.fetch(clipboard, offered[at], MAX_BYTES - bytes, until)? {
                 Answer::Data(format) => {
                     bytes += format.data.len();
                     formats.push(format);
                 }
                 Answer::Refused => {}
-                Answer::Failed => tracing::info!("clipboard format not kept: {}", names[at]),
+                Answer::Failed => {
+                    tracing::info!("clipboard format not read: {}", names[at]);
+                    if worth == Worth::Main {
+                        return Ok(None);
+                    }
+                }
             }
         }
         Ok((!formats.is_empty() || !has_any).then_some(formats))
@@ -571,18 +583,20 @@ impl Server {
     // ── Reading ───────────────────────────────────────────────────────────
 
     /// The formats of a selection. `None` if its owner does not answer.
-    fn offered(&mut self, selection: Atom) -> Result<Option<Vec<Atom>>> {
-        Ok(match self.fetch(selection, self.atoms.TARGETS, 1 << 16)? {
-            Answer::Data(list) if list.bits == 32 => {
-                let (atoms, _) = list.data.as_chunks::<4>();
-                Some(atoms.iter().map(|a| Atom::from_ne_bytes(*a)).collect())
-            }
-            // It is an old app then, which knows only text.
-            Answer::Data(_) | Answer::Refused => {
-                Some(vec![self.atoms.UTF8_STRING, AtomEnum::STRING.into()])
-            }
-            Answer::Failed => None,
-        })
+    fn offered(&mut self, selection: Atom, until: Instant) -> Result<Option<Vec<Atom>>> {
+        Ok(
+            match self.fetch(selection, self.atoms.TARGETS, 1 << 16, until)? {
+                Answer::Data(list) if list.bits == 32 => {
+                    let (atoms, _) = list.data.as_chunks::<4>();
+                    Some(atoms.iter().map(|a| Atom::from_ne_bytes(*a)).collect())
+                }
+                // It is an old app then, which knows only text.
+                Answer::Data(_) | Answer::Refused => {
+                    Some(vec![self.atoms.UTF8_STRING, AtomEnum::STRING.into()])
+                }
+                Answer::Failed => None,
+            },
+        )
     }
 
     fn names(&self, atoms: &[Atom]) -> Result<Vec<String>> {
@@ -597,7 +611,18 @@ impl Server {
         Ok(names.collect())
     }
 
-    fn fetch(&mut self, selection: Atom, target: Atom, max: usize) -> Result<Answer> {
+    /// One format of a selection, with at most `max` bytes.
+    fn fetch(
+        &mut self,
+        selection: Atom,
+        target: Atom,
+        max: usize,
+        until: Instant,
+    ) -> Result<Answer> {
+        let left = || {
+            let left = until.saturating_duration_since(Instant::now());
+            left.min(ANSWER_TIMEOUT)
+        };
         // Another one each time, so that an answer that comes too late is not
         // taken for the next one.
         let atoms = &self.atoms;
@@ -609,7 +634,7 @@ impl Server {
         self.answers.clear();
         self.conn
             .convert_selection(self.window, selection, target, property, time)?;
-        let answer = self.wait_for(ANSWER_TIMEOUT, |server| {
+        let answer = self.wait_for(left(), |server| {
             let is_mine = |a: &&SelectionNotifyEvent| {
                 a.selection == selection
                     && a.target == target
@@ -636,7 +661,7 @@ impl Server {
         // It comes in parts, the next one each time the last one is deleted.
         let mut whole: Option<Format> = None;
         loop {
-            let has_part = self.wait_for(ANSWER_TIMEOUT, |server| {
+            let has_part = self.wait_for(left(), |server| {
                 let at = server.written.iter().position(|(p, _)| *p == property)?;
                 server.written.remove(at);
                 Some(())
@@ -676,8 +701,8 @@ impl Server {
 
     /// The text of a selection. An error for the user if it is something else,
     /// `None` if it is blank.
-    fn text_of(&mut self, selection: Atom) -> Result<Option<String>> {
-        let Some(offered) = self.offered(selection)? else {
+    fn text_of(&mut self, selection: Atom, until: Instant) -> Result<Option<String>> {
+        let Some(offered) = self.offered(selection, until)? else {
             return Err(plain("the app did not answer. Try again"));
         };
         let names = self.names(&offered)?;
@@ -687,7 +712,7 @@ impl Server {
             Copied::Image => return Err(plain("an image is selected, and Quill works with text")),
             Copied::Nothing => return Ok(None),
         };
-        match self.fetch(selection, offered[at], MAX_BYTES)? {
+        match self.fetch(selection, offered[at], MAX_BYTES, until)? {
             Answer::Data(format) => {
                 let text = rules::decode(&names[at], &format.data);
                 Ok(Some(text).filter(|text| !text.trim().is_empty()))
@@ -697,9 +722,12 @@ impl Server {
         }
     }
 
-    /// The text that is selected in the app of `target`, if it tells. X11 keeps
-    /// it in the selection PRIMARY, but another app may still have that one.
-    pub fn selected_text(&mut self, target: Window) -> Result<Option<String>> {
+    /// The text that is selected in the terminal `target`. It is in the
+    /// selection PRIMARY then, unless another app has taken that since.
+    ///
+    /// Only for terminals. Other apps may still have an older text there: the
+    /// word that was selected with the mouse before "Select All", for one.
+    pub fn selected_in_terminal(&mut self, target: Window) -> Result<Option<String>> {
         let primary = AtomEnum::PRIMARY.into();
         let owner = self.owner(primary)?;
         if owner == NONE {
@@ -710,7 +738,7 @@ impl Server {
             tracing::debug!("PRIMARY belongs to another app");
             return Ok(None);
         }
-        self.text_of(primary)
+        self.text_of(primary, Instant::now() + READ_TIMEOUT)
     }
 
     /// The text that `copy` makes the app of `target` copy, or `None` if it
@@ -723,7 +751,7 @@ impl Server {
         self.give_back()?;
         self.expect_nothing()?;
         let target = x11()?.client_of(target);
-        let saved = self.save()?;
+        let saved = self.save(SAVE_FOR_CAPTURE)?;
         self.watch_user(true)?;
         let sent = copy();
         // Also after an error: the keys may have arrived.
@@ -735,9 +763,9 @@ impl Server {
         });
         sent?;
 
-        let started = Instant::now();
+        let until = Instant::now() + READ_TIMEOUT;
         let mut seen = saved.changes;
-        while started.elapsed() < BUSY_TIMEOUT {
+        while Instant::now() < until {
             let change = self.wait_for(COPY_TIMEOUT, |server| {
                 let change = server.last_change.filter(|change| change.owner != NONE);
                 change.filter(|_| server.changes > seen)
@@ -755,7 +783,7 @@ impl Server {
                     "another app used the clipboard at the same moment. Try again",
                 ));
             }
-            let text = self.text_of(self.atoms.CLIPBOARD);
+            let text = self.text_of(self.atoms.CLIPBOARD, until);
             self.receive_all()?;
             if self.changes != seen {
                 continue; // the app has written again
@@ -791,7 +819,7 @@ impl Server {
         let text: Content = Rc::new(self.formats_of(text));
         let started = Instant::now();
         let saved = loop {
-            let saved = self.save()?;
+            let saved = self.save(SAVE_FOR_PASTE)?;
             if self.own(Rc::clone(&text), saved.time)? {
                 break saved;
             }
@@ -821,12 +849,33 @@ impl Server {
             return Err(e);
         }
 
-        let result =
-            |server: &Self| rules::paste_result(&server.readers, &target, std::process::id());
-        self.wait_for(PASTE_TIMEOUT, |server| {
-            let is_over = result(server) == Paste::Taken || server.lent.is_none();
-            is_over.then_some(())
-        })?;
+        // When the target has taken the last part of a long text so far.
+        let last_part = |server: &Self| {
+            let to_target = server
+                .transfers
+                .iter()
+                .filter(|t| t.reader.is_same(&target));
+            to_target.map(|transfer| transfer.last).max()
+        };
+        let result = |server: &Self| {
+            let is_reading = last_part(server).is_some();
+            rules::paste_result(&server.readers, &target, std::process::id(), is_reading)
+        };
+        let started = Instant::now();
+        while let Some(left) = rules::paste_wait(
+            started.elapsed(),
+            last_part(self).map(|last| last.elapsed()),
+        ) {
+            let is_over = self.wait_for(left, |server| {
+                let is_over = result(server) == Paste::Taken
+                    || server.lent.is_none()
+                    || IS_CLOSING.load(Ordering::Acquire);
+                is_over.then_some(())
+            })?;
+            if is_over.is_some() {
+                break;
+            }
+        }
         let result = result(self);
         tracing::debug!(?result, readers = ?self.readers, "paste");
         let is_lost = self.lent.is_none();
@@ -838,6 +887,10 @@ impl Server {
             Paste::Taken => Ok(()),
             _ if is_lost => Err(plain(
                 "another app used the clipboard at the same moment. \
+                 Check your text before you try again",
+            )),
+            Paste::Unfinished => Err(plain(
+                "the app is slow and has not taken all of the text yet. \
                  Check your text before you try again",
             )),
             Paste::Unknown => {
@@ -985,8 +1038,10 @@ impl Server {
             .change_property32(replace, to, property, kind, &[length])?;
         self.transfers
             .retain(|t| (t.to, t.property) != (to, property));
+        let reader = x11()?.client_of(to);
         self.transfers.push(Transfer {
             to,
+            reader,
             property,
             content: Rc::clone(&serving.content),
             format: at,

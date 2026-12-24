@@ -1,6 +1,6 @@
 //! Accessibility queries about the focused control: selected text, bounds,
-//! editability. Backed by UI Automation on Windows, the Accessibility API on
-//! macOS and the PRIMARY selection of X11 on Linux, which has no bounds.
+//! editability. Backed by UI Automation on Windows and the Accessibility API on
+//! macOS. Nothing on Linux: there `platform::capture` copies the selection.
 //!
 //! All functions are synchronous and may block on another process — call
 //! them from a blocking thread.
@@ -103,8 +103,7 @@ mod imp {
     use super::*;
 
     pub fn selected_text_and_bounds() -> Result<(Option<String>, Option<ScreenRect>)> {
-        let text = crate::platform::linux::clipboard::selected_text()?;
-        Ok((text, None))
+        Ok((None, None))
     }
 
     pub fn focused_element_bounds() -> Option<ScreenRect> {
