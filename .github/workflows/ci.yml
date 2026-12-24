@@ -22,7 +22,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest, ubuntu-latest]
+        # An Intel Mac: jobs for `macos-latest` (Apple chip) often found no free
+        # machine and were cancelled after 15 minutes.
+        os: [windows-latest, macos-26-intel, ubuntu-latest]
 
     steps:
       - uses: actions/checkout@v4
