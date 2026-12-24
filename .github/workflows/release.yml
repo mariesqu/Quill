@@ -272,9 +272,14 @@ jobs:
         run: |
           (cd dist && sha256sum --check SHA256SUMS)
           # When this job is run again, the draft may be there already.
-          draft="$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft 2> /dev/null || true)"
+          # An error of GitHub ends the job here, and is not taken for "no draft".
+          draft="$(gh release list --limit 100 --json tagName,isDraft \
+            --jq ".[] | select(.tagName == \"$GITHUB_REF_NAME\") | .isDraft")"
           case "$draft" in
-            true) gh release upload "$GITHUB_REF_NAME" dist/* --clobber ;;
+            true)
+              gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+              gh release edit "$GITHUB_REF_NAME" --title "Quill $VERSION" \
+                --notes-file "docs/release-notes/$VERSION.md" ;;
             false) echo "::error::$GITHUB_REF_NAME is published already"; exit 1 ;;
             *) gh release create "$GITHUB_REF_NAME" dist/* --draft --verify-tag \
                  --title "Quill $VERSION" --notes-file "docs/release-notes/$VERSION.md" ;;

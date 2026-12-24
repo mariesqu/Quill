@@ -106,13 +106,25 @@ Assert-Uninstalled
 Write-Host '── an update of 1.0.0 while it runs'
 Invoke-Msi /i $OldMsi
 Assert-Installed '1.0.0'
+# The installer ends Quill by force, and what the user has must survive that.
+$settings = "$HOME\.quill\config\user.yaml"
+$history = "$HOME\.quill\history.db"
+Remove-Item "$HOME\.quill" -Recurse -Force -ErrorAction Ignore
+$null = New-Item (Split-Path $settings) -ItemType Directory -Force
+Set-Content $settings "provider: ollama`nmodel: smoke-model`n"
+$before = (Get-FileHash $settings).Hash
 $old = Start-Quill
 Start-Sleep 5
 Assert (-not $old.HasExited) '1.0.0 has ended'
+Assert (Test-Path $history) '1.0.0 has made no history'
 Invoke-Msi /i $Msi
 Assert $old.HasExited '1.0.0 still runs'
 Assert-Installed $Version
 Assert-Runs (Start-Quill)
+Assert ((Get-FileHash $settings).Hash -eq $before) 'the settings have changed'
+Assert (Test-Path $history) 'the history is gone'
+Assert (-not (Test-Log 'history::init_db failed')) 'the history of 1.0.0 cannot be opened'
 Invoke-Msi /x $Msi
 Assert-Uninstalled
+Assert (Test-Path $settings) 'the settings went with the program'
 Write-Host 'The installer works'
