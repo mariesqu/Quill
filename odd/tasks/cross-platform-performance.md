@@ -130,3 +130,8 @@ Branch: `feat/cross-platform-performance`. Base: `b1af4fa`.
   4. Quill's own windows get no pencil, so that quitting never waits for a query into Quill itself.
   5. While the pencil is visible, everything stays as in `f086be4`.
   Before this work it was about 60 wake-ups a second with 8 UI Automation queries, always.
+- **L62** Windows, found by the smoke test with real apps (51601863590, `75cfeb9`): two faults older than this work.
+  1. Quill created the older `CUIAutomation` object. It reports the simple text fields of Windows (class `Edit`, as in Notepad) without a text pattern, through a proxy for MSAA; `CUIAutomation8` has the text. So the pencil never came there, and a capture had to use Ctrl+C.
+  2. In a RichEdit the caret has a rectangle too, and Quill took it for a selection, so the pencil came with nothing selected.
+  Both fixed, and Quill never reads a password field now. Measured on real Windows while idle: 12 wake-ups in 3 s, then 5 in 10 s, no question to other apps.
+- **L63** Release trials: macOS and Linux downloads passed (51594577268), the Windows installer passed install, update of 1.0.0 with settings and history, and uninstall (51602835682, `5e083f2`).

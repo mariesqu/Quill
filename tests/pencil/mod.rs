@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use quill::platform::caret::{last_input, CaretHookService, FocusEvent};
 use quill::platform::focus::is_quill_in_front;
+use quill::platform::selection::selected_text_and_bounds;
 use quill::platform::uia::Uia;
 use quill::ui::pencil_controller::{PencilCmd, PencilController};
 use windows::core::{w, BSTR, GUID, HSTRING, PCWSTR};
@@ -36,9 +37,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClassLongPtrW, GetClassNameW,
     GetForegroundWindow, GetGUIThreadInfo, GetMessageW, GetTopWindow, GetWindow, GetWindowTextW,
     GetWindowThreadProcessId, IsWindowVisible, RegisterClassW, SendMessageW, SetForegroundWindow,
-    TranslateMessage, ES_AUTOVSCROLL, ES_MULTILINE, GCLP_HMODULE, GUITHREADINFO, GW_CHILD,
-    GW_HWNDNEXT, MSG, WINDOW_EX_STYLE, WINDOW_STYLE, WM_KEYDOWN, WM_SETFOCUS, WNDCLASSW, WS_CHILD,
-    WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    TranslateMessage, ES_AUTOVSCROLL, ES_MULTILINE, ES_PASSWORD, GCLP_HMODULE, GUITHREADINFO,
+    GW_CHILD, GW_HWNDNEXT, MSG, WINDOW_EX_STYLE, WINDOW_STYLE, WM_KEYDOWN, WM_SETFOCUS, WNDCLASSW,
+    WS_CHILD, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 
 /// Longest wait for the other program. Only a failure takes that long.
@@ -67,9 +68,10 @@ enum Kind {
     RichEdit,
     /// The simple field of an app with a manifest, as nearly every one has it.
     Edit,
-    /// The one of an app without a manifest, for comparison. It had no text
-    /// pattern on Windows Server 2025.
+    /// The one of an app without a manifest.
     OldEdit,
+    /// A field that shows dots. Quill must not read it.
+    Password,
 }
 
 const KINDS: [Kind; 4] = [Kind::Notepad, Kind::RichEdit, Kind::Edit, Kind::OldEdit];
@@ -94,7 +96,8 @@ fn text_field() {
         // SAFETY: a library of Windows, which registers the class.
         unsafe { LoadLibraryW(w!("msftedit.dll")) }.expect("the RichEdit control");
     }
-    if kind == format!("{:?}", Kind::Edit) {
+    let is_password = kind == format!("{:?}", Kind::Password);
+    if is_password || kind == format!("{:?}", Kind::Edit) {
         use_new_controls(&name);
     }
     let field = if is_rich {
@@ -130,7 +133,12 @@ fn text_field() {
             None,
         )
         .expect("the window");
-        let style = WS_CHILD | WS_VISIBLE | WINDOW_STYLE((ES_MULTILINE | ES_AUTOVSCROLL) as u32);
+        let kind_of_edit = if is_password {
+            ES_PASSWORD
+        } else {
+            ES_MULTILINE | ES_AUTOVSCROLL
+        };
+        let style = WS_CHILD | WS_VISIBLE | WINDOW_STYLE(kind_of_edit as u32);
         let edit = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             field,
@@ -592,6 +600,7 @@ fn look_at(kind: Kind) -> Option<Seen> {
 }
 
 /// A null pointer instead of the pattern looks the same as a wrong question.
+/// Every one of these fields tells its text to whom asks in the right way.
 #[test]
 fn quill_asks_for_the_text_pattern_in_the_right_way() {
     let wrong: Vec<_> = survey()
@@ -599,6 +608,30 @@ fn quill_asks_for_the_text_pattern_in_the_right_way() {
         .filter_map(|seen| seen.contradiction.as_ref())
         .collect();
     assert!(wrong.is_empty(), "{wrong:?}");
+    let usable = survey().iter().filter(|seen| seen.is_usable);
+    let usable: Vec<_> = usable.map(|seen| seen.kind).collect();
+    assert_eq!(usable, KINDS);
+}
+
+#[test]
+fn a_password_is_never_read() {
+    let mut field = Field::open(Kind::Password);
+    assert!(field.wait(), "see above");
+    let pencil = Pencil::start(true);
+    pencil.expect(false, "a password");
+    press(&[VK_CONTROL, VK_A]);
+    std::thread::sleep(2 * SECOND);
+    say(&pencil.state());
+    assert_eq!(selected(), None);
+    assert!(
+        pencil.cmds.try_recv().is_err(),
+        "the pencil offers to read it"
+    );
+}
+
+/// What Quill would work with.
+fn selected() -> Option<String> {
+    selected_text_and_bounds().expect("UI Automation").0
 }
 
 struct Pencil {
@@ -669,16 +702,12 @@ impl Pencil {
     }
 }
 
-fn follow_the_keyboard(has_events: bool) {
+fn follow_the_keyboard(kind: Kind, has_events: bool) {
     let _ = tracing_subscriber::fmt()
         .with_env_filter("quill=debug")
         .with_ansi(false)
         .with_writer(std::io::stderr)
         .try_init();
-    let usable = survey().iter().find(|seen| seen.is_usable);
-    let kind = usable
-        .expect("no program here tells about its text; see above")
-        .kind;
     say(&format!(
         "── {kind:?}, the pencil gets events: {has_events}"
     ));
@@ -704,8 +733,10 @@ fn follow_the_keyboard(has_events: bool) {
 
     press(&[VK_CONTROL, VK_A]);
     pencil.expect(true, "Ctrl+A after a pause");
+    assert_eq!(selected().as_deref(), Some(TEXT));
     press(&[VK_RIGHT]);
     pencil.expect(false, "an arrow ends the selection");
+    assert_eq!(selected(), None);
     press(&[VK_SHIFT, VK_LEFT]);
     pencil.expect(true, "Shift and an arrow");
     press(&[VK_RIGHT]);
@@ -737,10 +768,11 @@ fn follow_the_keyboard(has_events: bool) {
 /// Many apps send no event for a selection with the keyboard.
 #[test]
 fn the_pencil_follows_the_keyboard_in_an_app_that_tells_nothing() {
-    follow_the_keyboard(false);
+    follow_the_keyboard(Kind::Notepad, false);
 }
 
+/// This field has a rectangle for the caret as well.
 #[test]
 fn the_pencil_follows_the_keyboard_with_the_events_of_windows() {
-    follow_the_keyboard(true);
+    follow_the_keyboard(Kind::RichEdit, true);
 }
