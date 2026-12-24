@@ -52,15 +52,16 @@ fn classify_menu(event: &MenuEvent) -> Option<TrayEvent> {
 }
 
 pub struct TrayService {
+    #[cfg(not(target_os = "linux"))]
     _icon: TrayIcon,
-    /// The icon answers the desktop only while this runs.
     #[cfg(target_os = "linux")]
-    _pump: slint::Timer,
+    _icon: super::linux::tray::Icon,
 }
 
 impl TrayService {
     /// Send every tray event to `handler`, on the thread that runs the event
-    /// loop and from inside a native callback: return quickly. Call it once,
+    /// loop, or on Linux the one of GTK, and from inside a native callback:
+    /// return quickly. Call it once,
     /// before `new`; later events no longer reach `poll`.
     pub fn on_event(handler: impl Fn(TrayEvent) + Send + Sync + 'static) {
         let handler = std::sync::Arc::new(handler);
@@ -82,7 +83,16 @@ impl TrayService {
     /// fails if the libraries for it are missing.
     pub fn new(icon_bytes: &[u8]) -> Result<Self> {
         #[cfg(target_os = "linux")]
-        let pump = super::linux::tray::start()?;
+        let icon = {
+            let icon_bytes = icon_bytes.to_vec();
+            super::linux::tray::Icon::new(move || Self::build(&icon_bytes))?
+        };
+        #[cfg(not(target_os = "linux"))]
+        let icon = Self::build(icon_bytes)?;
+        Ok(Self { _icon: icon })
+    }
+
+    fn build(icon_bytes: &[u8]) -> Result<TrayIcon> {
         let menu = Menu::new();
         for (item, id, label) in MENU {
             if item == TrayMenu::Quit {
@@ -95,18 +105,12 @@ impl TrayService {
 
         let icon = load_icon_from_png(icon_bytes).context("load tray icon")?;
 
-        let tray = TrayIconBuilder::new()
+        TrayIconBuilder::new()
             .with_menu(Box::new(menu))
             .with_tooltip("Quill")
             .with_icon(icon)
             .build()
-            .context("build TrayIconBuilder")?;
-
-        Ok(Self {
-            _icon: tray,
-            #[cfg(target_os = "linux")]
-            _pump: pump,
-        })
+            .context("build TrayIconBuilder")
     }
 
     /// Whether the desktop shows the icon. Some on Linux have no place for it,

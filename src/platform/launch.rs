@@ -114,6 +114,18 @@ pub fn notice(has_tray: bool) -> Option<String> {
     }
 }
 
+/// How long to look for a tray that was not there at the start.
+pub const TRAY_LOOK_AGAIN: Duration = Duration::from_secs(120);
+
+/// Whether to tell the user, who has `waited` so long, that there is no tray.
+/// `None`: not decided yet. Only Linux desktops can be without one.
+pub fn tells_no_tray(_waited: Duration) -> Option<bool> {
+    #[cfg(target_os = "linux")]
+    return super::linux::rules::no_tray(_waited, started_at_login());
+    #[cfg(not(target_os = "linux"))]
+    Some(false)
+}
+
 /// Call `handler` when the user opens Quill while it runs, as far as macOS
 /// tells. Call this on the main thread once the event loop runs.
 pub fn on_reopen(_handler: impl Fn() + 'static) {
@@ -121,12 +133,14 @@ pub fn on_reopen(_handler: impl Fn() + 'static) {
     super::macos::launch::on_reopen(Box::new(_handler));
 }
 
-/// Whether the system has started Quill at login, and not the user. Only macOS
-/// tells. Call this on the main thread once the event loop runs.
+/// Whether the system has started Quill at login, and not the user. Windows does
+/// not tell. Call this on the main thread once the event loop runs.
 pub fn started_at_login() -> bool {
     #[cfg(target_os = "macos")]
     return super::macos::launch::started_at_login();
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    return super::linux::session::started_at_login();
+    #[cfg(windows)]
     false
 }
 

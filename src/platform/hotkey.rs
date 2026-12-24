@@ -30,6 +30,13 @@ pub fn on_press(handler: impl Fn() + Send + Sync + 'static) {
     }));
 }
 
+/// Call `handler` with a message for the user when the shortcut has stopped to
+/// work, as after a keyboard change on Linux. The other systems do not tell.
+pub fn on_lost(_handler: impl Fn(String) + Send + Sync + 'static) {
+    #[cfg(target_os = "linux")]
+    super::linux::shortcut::on_lost(_handler);
+}
+
 /// A new manager per service, as each owns its hidden message window.
 #[cfg(windows)]
 fn manager() -> global_hotkey::Result<Arc<GlobalHotKeyManager>> {
@@ -157,7 +164,7 @@ impl HotkeyService {
 
 /// Why the system did not accept a shortcut, for the user. Windows and X11 say
 /// when somebody has it. macOS gives no reason, and mostly not even an error.
-fn refusal(error: &global_hotkey::Error) -> String {
+pub(super) fn refusal(error: &global_hotkey::Error) -> String {
     let why = match error {
         global_hotkey::Error::AlreadyRegistered(_) => "Another app uses it.",
         // Comes from `linux::shortcut`, with what to do.

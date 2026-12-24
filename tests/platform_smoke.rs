@@ -581,13 +581,15 @@ mod linux {
 
     use arboard::{Clipboard, GetExtLinux, ImageData, LinuxClipboardKind, SetExtLinux};
     use quill::platform::hotkey::{self, HotkeyService};
+    use quill::platform::replace::Unsure;
+    use quill::platform::tray::{TrayService, TRAY_ICON_PNG};
     use quill::platform::{capture, context, focus, replace, screen};
     use quill::state::FocusSnapshot;
     use x11rb::connection::Connection;
     use x11rb::protocol::xkb::{self, ConnectionExt as _};
     use x11rb::protocol::xproto::{
-        Atom, AtomEnum, ConnectionExt as _, CreateWindowAux, ModMask, Window, WindowClass,
-        BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT, KEY_PRESS_EVENT, KEY_RELEASE_EVENT,
+        Atom, AtomEnum, ConnectionExt as _, CreateWindowAux, GrabMode, ModMask, Window,
+        WindowClass, BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT, KEY_PRESS_EVENT, KEY_RELEASE_EVENT,
         MOTION_NOTIFY_EVENT,
     };
     use x11rb::protocol::xtest::ConnectionExt as _;
@@ -797,6 +799,13 @@ mod linux {
                 .env("NO_AT_BRIDGE", "1")
                 .spawn();
             Self(child.unwrap_or_else(|e| panic!("start {program:?}: {e}")))
+        }
+
+        fn signal(&self, name: &str) {
+            let signal = Command::new("kill")
+                .args([format!("-{name}"), self.0.id().to_string()])
+                .status();
+            assert!(signal.expect("start kill").success());
         }
 
         fn end(&mut self) {
@@ -1145,8 +1154,36 @@ mod linux {
         );
         assert_eq!(std::fs::read(typed).unwrap()[0], b'q');
 
+        // Quill cannot know that xterm will never want it, so the old content
+        // has to wait until xterm is gone.
         let error = replace::restore_and_paste("ignored", Some(target())).unwrap_err();
-        assert!(error.to_string().contains("did not take"), "{error}");
+        assert!(error.is::<Unsure>(), "{error}");
+        assert_eq!(clipboard.get_text().unwrap(), "ignored");
+        drop(terminal);
+        expect_clipboard(&mut clipboard, "old");
+    }
+
+    /// An app that hangs still has the Ctrl+V in its queue. When it wakes up, it
+    /// inserts what is on the clipboard then, which must not be the old content.
+    #[test]
+    fn an_app_that_hangs_gets_the_text_later_and_never_the_old_clipboard() {
+        let mut clipboard = Clipboard::new().unwrap();
+        clipboard.set_text("old").unwrap();
+        let editor = Editor::mousepad(&mut clipboard);
+        editor.app.signal("STOP");
+        let error = replace::restore_and_paste("Pasted by Quill", Some(target())).unwrap_err();
+        assert!(error.is::<Unsure>(), "{error}");
+        assert!(error.to_string().contains("may still arrive"), "{error}");
+        assert_eq!(clipboard.get_text().unwrap(), "Pasted by Quill");
+        editor.app.signal("CONT");
+        expect_clipboard(&mut clipboard, "old");
+        editor.expect_document("Pasted by Quill");
+
+        // One that is ended while it hangs will not paste any more.
+        editor.app.signal("STOP");
+        replace::restore_and_paste("Never read", Some(target())).unwrap_err();
+        assert_eq!(clipboard.get_text().unwrap(), "Never read");
+        drop(editor);
         expect_clipboard(&mut clipboard, "old");
     }
 
@@ -1165,6 +1202,11 @@ mod linux {
             let keyboard = desktop().conn.xkb_use_extension(1, 0).unwrap();
             assert!(keyboard.reply().unwrap().supported);
             Self::set("us,ru");
+            Self
+        }
+
+        fn french() -> Self {
+            Self::set("fr");
             Self
         }
     }
@@ -1210,13 +1252,57 @@ mod linux {
         assert!(screen::cursor_position().is_some());
     }
 
+    /// Every press of a shortcut in this process. There is one handler for all.
+    fn presses() -> std::sync::MutexGuard<'static, mpsc::Receiver<()>> {
+        static PRESSES: OnceLock<Mutex<mpsc::Receiver<()>>> = OnceLock::new();
+        let presses = PRESSES.get_or_init(|| {
+            let (tx, presses) = mpsc::channel();
+            hotkey::on_press(move || {
+                let _ = tx.send(());
+            });
+            Mutex::new(presses)
+        });
+        presses.lock().unwrap()
+    }
+
+    /// On a French keyboard, Q is where A is on an English one.
+    #[test]
+    fn a_shortcut_that_a_keyboard_change_takes_away_is_told_and_comes_back() {
+        const A_KEY: u8 = 38;
+        let desktop = desktop();
+        let presses = presses();
+        let (tx, lost) = mpsc::channel();
+        hotkey::on_lost(move |message| {
+            let _ = tx.send(message);
+        });
+        let mut service = HotkeyService::new().unwrap();
+        service.register("Ctrl+Alt+Q").unwrap();
+        // The test is another app, which has the key that Quill will need.
+        let modifiers = ModMask::CONTROL | ModMask::M1;
+        let (grab, mode) = (&desktop.conn, GrabMode::ASYNC);
+        grab.grab_key(false, desktop.root, modifiers, A_KEY, mode, mode)
+            .unwrap()
+            .check()
+            .unwrap();
+        let french = Layouts::french();
+        let message = lost.recv_timeout(LIMIT).expect("the user is told");
+        assert!(message.contains("Another app uses it"), "{message}");
+
+        let ungrab = grab.ungrab_key(A_KEY, desktop.root, modifiers).unwrap();
+        ungrab.check().unwrap();
+        let press = || desktop.press(&[CONTROL, ALT, letter('q')]);
+        let is_received = || presses.try_recv().is_ok();
+        repeat_until("the shortcut is back", press, is_received);
+        drop(french);
+        repeat_until("it works on the English keyboard", press, is_received);
+        assert!(lost.try_recv().is_err(), "it is told once");
+    }
+
     #[test]
     fn the_shortcut_is_received_and_a_taken_one_is_noticed() {
         desktop();
-        let (tx, pressed) = mpsc::channel();
-        hotkey::on_press(move || {
-            let _ = tx.send(());
-        });
+        let pressed = presses();
+        while pressed.try_recv().is_ok() {}
         let mut service = HotkeyService::new().unwrap();
         service.register("Ctrl+Alt+K").unwrap();
         for n in 1..=3 {
@@ -1505,6 +1591,111 @@ mod linux {
         let status = quill_app.0.wait().unwrap();
         assert!(status.success(), "{status}\n{}", log(&home));
         assert!(log(&home).contains("clipboard closed"), "{}", log(&home));
+    }
+
+    /// How often the threads of `pid` have waited for something so far: the ones
+    /// that would have to look for GTK's events, and all.
+    fn wake_ups(pid: u32) -> [u64; 2] {
+        let mut count = [0, 0];
+        let tasks = std::fs::read_dir(format!("/proc/{pid}/task")).unwrap();
+        for task in tasks.flatten() {
+            let read = |name| std::fs::read_to_string(task.path().join(name)).unwrap_or_default();
+            let status = read("status");
+            let line = status.lines().find_map(|line| {
+                let number = line.strip_prefix("voluntary_ctxt_switches:")?;
+                number.trim().parse::<u64>().ok()
+            });
+            let is_main = task.file_name().to_string_lossy() == pid.to_string();
+            if is_main || read("comm").trim() == "quill-gtk" {
+                count[0] += line.unwrap_or(0);
+            }
+            count[1] += line.unwrap_or(0);
+        }
+        count
+    }
+
+    /// Every day a window about the missing tray would be a nuisance.
+    #[test]
+    fn a_start_at_login_is_silent_and_then_quill_sleeps() {
+        desktop();
+        let home = quill_home("login");
+        let mut command = quill(&home);
+        command.env("DESKTOP_AUTOSTART_ID", "smoke");
+        let mut quill_app = App::start(&mut command, &home.0);
+        wait_for_log(&mut quill_app, &home, "tray icon created");
+        wait_for_log(&mut quill_app, &home, "this desktop has no tray");
+        assert!(log(&home).contains("at_login=true"), "{}", log(&home));
+
+        // Not a wait for something, but the time that is measured.
+        const SECONDS: u64 = 5;
+        let before = wake_ups(quill_app.0.id());
+        std::thread::sleep(Duration::from_secs(SECONDS));
+        let after = wake_ups(quill_app.0.id());
+        let [ours, all] = [0, 1].map(|n| after[n] - before[n]);
+        // Not `eprintln`, which only a failed test shows.
+        let _ = std::io::Write::write_fmt(
+            &mut std::io::stderr(),
+            format_args!(
+                "idle for {SECONDS} s: {ours} wake-ups for the windows and GTK, {all} in all\n"
+            ),
+        );
+        // Looking for GTK's events 20 times a second would be 100.
+        assert!(ours < 50, "{ours} wake-ups while nothing happens");
+
+        assert!(!log(&home).contains("told the user"), "{}", log(&home));
+        assert_ne!(desktop().active_pid(), Some(quill_app.0.id()));
+    }
+
+    #[test]
+    fn the_message_about_the_tray_goes_when_the_panel_comes() {
+        let desktop = desktop();
+        let home = quill_home("panel");
+        let mut quill_app = App::start(&mut quill(&home), &home.0);
+        wait_for_log(&mut quill_app, &home, "open Quill again");
+        // A panel owns this selection. The first screen is number 0.
+        let name = b"_NET_SYSTEM_TRAY_S0";
+        let tray = desktop.conn.intern_atom(false, name).unwrap();
+        let tray = tray.reply().unwrap().atom;
+        let panel = desktop.conn.generate_id().unwrap();
+        let class = WindowClass::INPUT_ONLY;
+        let values = CreateWindowAux::new();
+        let window =
+            desktop
+                .conn
+                .create_window(0, panel, desktop.root, 0, 0, 1, 1, 0, class, 0, &values);
+        window.unwrap().check().unwrap();
+        let own = desktop.conn.set_selection_owner(panel, tray, 0u32).unwrap();
+        own.check().unwrap();
+        wait_for_log(&mut quill_app, &home, "the message is taken back");
+        let gone = desktop.conn.destroy_window(panel).unwrap();
+        gone.check().unwrap();
+    }
+
+    /// The dialog needs GTK while the caller waits, as the main thread does for
+    /// "Export".
+    #[test]
+    fn a_file_dialog_opens_while_there_is_a_tray_icon() {
+        const ESCAPE: u32 = 0xff1b;
+        desktop();
+        let tray = TrayService::new(TRAY_ICON_PNG).expect("build tray");
+        let (tx, answer) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(rfd::FileDialog::new().save_file());
+        });
+        wait_until("the dialog is in front", || {
+            desktop().active_pid() == Some(std::process::id())
+        });
+        let mut answered = None;
+        repeat_until(
+            "Escape closes the dialog",
+            || desktop().press(&[ESCAPE]),
+            || {
+                answered = answer.try_recv().ok();
+                answered.is_some()
+            },
+        );
+        assert_eq!(answered, Some(None), "nothing was chosen");
+        drop(tray);
     }
 
     #[test]

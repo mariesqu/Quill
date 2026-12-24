@@ -56,9 +56,9 @@ pub fn install_hooks(_window: &Window, _is_reference: bool) {
 
 /// Let Ctrl+Q quit Quill from its windows, for a Linux desktop without a tray
 /// and so without the menu that quits. Does nothing elsewhere.
-pub fn enable_quit_shortcut() {
+pub fn enable_quit_shortcut(_on: bool) {
     #[cfg(target_os = "linux")]
-    imp::enable_quit_shortcut();
+    imp::enable_quit_shortcut(_on);
 }
 
 /// Start moving a frameless window with the mouse button currently held.

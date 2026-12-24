@@ -156,6 +156,8 @@ pub enum UiEvent {
         message: String,
         /// Where the user can allow it, if that is why.
         page: Option<SettingsPage>,
+        /// The text may have arrived, or may still arrive.
+        is_unsure: bool,
     },
     /// User-initiated cancel of a stream (single, compare). Tutor cancels do NOT
     /// use this — a tutor flow runs AFTER `finalize_result` has latched

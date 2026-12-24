@@ -6,6 +6,7 @@ use anyhow::{anyhow, Context, Result};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use slint::winit_030::winit::event::{ElementState, KeyEvent, WindowEvent};
 use slint::winit_030::winit::keyboard::{Key, KeyCode, PhysicalKey};
+use slint::winit_030::winit::window::WindowId;
 use slint::winit_030::{EventResult, WinitWindowAccessor};
 use slint::Window;
 
@@ -44,27 +45,40 @@ pub fn begin_drag(window: &Window) -> Result<()> {
         .with_winit_window(|w| w.drag_window())
         .ok_or_else(|| anyhow!("the window does not exist yet"))?
         .context("drag the window")?;
-    DRAGGED.set(true);
+    DRAGGED.set(id_of(window));
     Ok(())
 }
 
 thread_local! {
-    /// A drag started and Slint has not seen the button release yet.
-    static DRAGGED: Cell<bool> = const { Cell::new(false) };
+    /// The window that is dragged, until Slint has seen the button release.
+    static DRAGGED: Cell<Option<WindowId>> = const { Cell::new(None) };
     static CONTROL_HELD: Cell<bool> = const { Cell::new(false) };
     static HAS_QUIT_SHORTCUT: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Without a tray there is no menu to quit from, so Ctrl+Q does it.
-pub fn enable_quit_shortcut() {
-    HAS_QUIT_SHORTCUT.set(true);
+pub fn enable_quit_shortcut(on: bool) {
+    HAS_QUIT_SHORTCUT.set(on);
+}
+
+fn id_of(window: &Window) -> Option<WindowId> {
+    window.with_winit_window(|w| w.id())
+}
+
+/// Whether `window` was dragged. It is no longer after this.
+fn take_drag(window: &Window) -> bool {
+    let is_this = DRAGGED.get().is_some_and(|id| id_of(window) == Some(id));
+    if is_this {
+        DRAGGED.set(None);
+    }
+    is_this
 }
 
 /// The window manager keeps the release that ends a drag to itself, which
 /// leaves the title area pressed. Release it on the next sign of the pointer,
 /// outside the window so that nothing is clicked.
 fn finish_drag(window: &Window) {
-    if DRAGGED.take() {
+    if take_drag(window) {
         let release = slint::platform::WindowEvent::PointerReleased {
             position: slint::LogicalPosition::new(-1.0, -1.0),
             button: slint::platform::PointerEventButton::Left,
@@ -87,7 +101,9 @@ fn is_q(event: &KeyEvent) -> bool {
 pub fn install_hooks(window: &Window) {
     window.on_winit_window_event(|window, event| {
         match event {
-            WindowEvent::MouseInput { .. } => DRAGGED.set(false),
+            WindowEvent::MouseInput { .. } => {
+                take_drag(window);
+            }
             WindowEvent::CursorMoved { .. } => finish_drag(window),
             WindowEvent::ModifiersChanged(held) => CONTROL_HELD.set(held.state().control_key()),
             WindowEvent::KeyboardInput { event, .. }

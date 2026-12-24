@@ -6,6 +6,7 @@ use anyhow::Result;
 
 use super::rules::{self, Plain, Session};
 use super::x11::x11;
+use crate::platform::replace::Unsure;
 
 /// Does not change while Quill runs.
 pub fn current() -> Session {
@@ -48,6 +49,20 @@ pub fn notice() -> Option<&'static str> {
     (current() == Session::Wayland).then_some(rules::ON_WAYLAND)
 }
 
+/// Whether the desktop has started Quill at login, and not the user.
+pub fn started_at_login() -> bool {
+    let read = |path: String| std::fs::read_to_string(path).unwrap_or_default();
+    rules::is_start_at_login(
+        std::env::var_os("DESKTOP_AUTOSTART_ID").is_some(),
+        &read("/proc/self/cgroup".into()),
+        read(format!(
+            "/proc/{}/comm",
+            std::os::unix::process::parent_id()
+        ))
+        .trim(),
+    )
+}
+
 /// An error in words for the user.
 pub fn plain(message: impl Into<String>) -> anyhow::Error {
     Plain(message.into()).into()
@@ -56,7 +71,7 @@ pub fn plain(message: impl Into<String>) -> anyhow::Error {
 /// `error` if it is for the user. Everything else is technical and goes to the
 /// log.
 pub fn for_user(error: anyhow::Error) -> anyhow::Error {
-    if error.is::<Plain>() {
+    if error.is::<Plain>() || error.is::<Unsure>() {
         return error;
     }
     tracing::warn!("X11: {error:#}");

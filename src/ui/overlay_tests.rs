@@ -590,6 +590,7 @@ fn a_missing_permission_has_a_button_that_opens_its_page() {
         result: "result".into(),
         message: "not allowed".into(),
         page: Some(SettingsPage::Accessibility),
+        is_unsure: false,
     });
     ui.bridge().invoke_open_page();
     assert_eq!(ui.sent(), [PAGE]);
@@ -653,6 +654,7 @@ fn a_failed_replace_brings_the_result_back() {
         result: "result".into(),
         message: "the app has quit".into(),
         page: None,
+        is_unsure: false,
     });
     assert_eq!(ui.bridge().get_phase(), CardPhase::Finished);
     assert_eq!(ui.shown(), "result");
@@ -838,6 +840,7 @@ fn a_change_is_undone_and_made_again_with_the_keyboard() {
         result: chosen.clone(),
         message: "the app has quit".into(),
         page: None,
+        is_unsure: false,
     });
     ui.look();
     assert_eq!(ui.count(), "5 of 6 changes", "the choice is not lost");
@@ -1211,6 +1214,7 @@ fn pictures() {
             result: result.into(),
             message: "the app you were using has quit".into(),
             page: None,
+            is_unsure: false,
         });
         save("replace-failed");
         ui.start();

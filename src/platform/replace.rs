@@ -66,6 +66,21 @@ fn paste_text(text: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The text may have arrived, or may still arrive, so nothing may be said that
+/// is only true if it has not. In words for the user. Only Linux can tell: there
+/// Quill sees who reads the clipboard.
+#[derive(Debug)]
+#[allow(dead_code)] // the other systems make none
+pub struct Unsure(pub String);
+
+impl std::fmt::Display for Unsure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Unsure {}
+
 /// Time for the target to give the keyboard back to its text field.
 const FOCUS_SETTLE_DELAY: std::time::Duration = std::time::Duration::from_millis(60);
 

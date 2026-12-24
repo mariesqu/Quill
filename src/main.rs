@@ -133,6 +133,14 @@ fn main() -> Result<()> {
         tracing::info!("overlay hotkey registered: {shortcut}");
     }
     bridge::spawn_event_pump(&workspace, &overlay, card, event_rx, &rt_handle);
+    {
+        let workspace = workspace.as_weak();
+        let engine = engine.clone();
+        hotkey::on_lost(move |message| {
+            summon_workspace(workspace.clone(), Some("settings".into()));
+            warn(&engine, message);
+        });
+    }
 
     // "Open workspace" in the card's action menu, and "Open settings" when a
     // run failed.
@@ -296,7 +304,7 @@ fn main() -> Result<()> {
             let is_new = engine.welcome_is_due();
             let mut tab = workspace_window::tab_at_start(at_login, can_be_used, is_new);
             // Not about the tray: a panel may be starting together with Quill.
-            let notice = launch::notice(true);
+            let notice = launch::notice(true).filter(|_| !at_login);
             if notice.is_some() && is_usable {
                 tab = Some("write");
             }
@@ -312,9 +320,7 @@ fn main() -> Result<()> {
                 warn(&engine, message);
             }
             if cfg!(target_os = "linux") {
-                slint::Timer::single_shot(TRAY_PATIENCE, move || {
-                    tell_if_no_tray(&tray.borrow(), workspace, &engine);
-                });
+                look_for_tray(tray, workspace, engine);
             }
         });
     }
@@ -512,25 +518,63 @@ fn summon_overlay(engine: Engine, state: Arc<Mutex<AppState>>) {
 
 // ── Tray ──────────────────────────────────────────────────────────────────────
 
-/// Time for the panel of a Linux desktop to start, if Quill starts at login.
-const TRAY_PATIENCE: std::time::Duration = std::time::Duration::from_secs(3);
-
-/// Say how to reach and quit Quill on a desktop that shows no icon for it.
-fn tell_if_no_tray(
-    tray: &Option<TrayService>,
+/// Say how to reach and quit Quill on a Linux desktop that shows no icon for it.
+/// A panel may still be starting, so keep looking for a while, and take the
+/// message back when it comes.
+fn look_for_tray(
+    tray: Rc<RefCell<Option<TrayService>>>,
     workspace: slint::Weak<ui::WorkspaceWindow>,
-    engine: &Engine,
+    engine: Engine,
 ) {
-    if tray.as_ref().is_some_and(TrayService::is_shown) {
-        return;
-    }
-    let Some(message) = launch::notice(false) else {
-        return;
+    const INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+    let started = std::time::Instant::now();
+    let mut told = None;
+    let mut is_decided = false;
+    let timer = Rc::new(slint::Timer::default());
+    let running = Rc::clone(&timer);
+    let mut look = move || {
+        if tray.borrow().as_ref().is_some_and(TrayService::is_shown) {
+            tracing::info!("the tray icon is shown");
+            crate::platform::window::enable_quit_shortcut(false);
+            if let Some(message) = told.take() {
+                take_back(&workspace, message);
+                // The other half of it may still be true.
+                if let Some(message) = launch::notice(true) {
+                    warn(&engine, message);
+                }
+            }
+            running.stop();
+            return;
+        }
+        let waited = started.elapsed();
+        if let Some(tells) = launch::tells_no_tray(waited).filter(|_| !is_decided) {
+            is_decided = true;
+            tracing::info!(tells, "this desktop has no tray");
+            crate::platform::window::enable_quit_shortcut(true);
+            if let Some(message) = launch::notice(false).filter(|_| tells) {
+                summon_workspace(workspace.clone(), None);
+                warn(&engine, message.clone());
+                told = Some(message);
+            }
+        }
+        // Without an icon, a panel would not help.
+        if is_decided && (waited >= launch::TRAY_LOOK_AGAIN || tray.borrow().is_none()) {
+            running.stop();
+        }
     };
-    tracing::info!("this desktop has no tray");
-    crate::platform::window::enable_quit_shortcut();
-    summon_workspace(workspace, None);
-    warn(engine, message);
+    look();
+    timer.start(slint::TimerMode::Repeated, INTERVAL, look);
+}
+
+/// Close `message`, if it is still there.
+fn take_back(workspace: &slint::Weak<ui::WorkspaceWindow>, message: String) {
+    tracing::info!("the message is taken back");
+    let _ = workspace.upgrade_in_event_loop(move |window| {
+        let bridge = window.global::<ui::WorkspaceBridge>();
+        if bridge.get_toast().message == message.as_str() {
+            bridge.invoke_dismiss_toast();
+        }
+    });
 }
 
 /// A message in the window that stays until the user closes it.

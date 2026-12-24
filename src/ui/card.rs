@@ -422,12 +422,21 @@ impl Card {
                 self.phase = Phase::Ready;
                 self.status = "Stopped".into();
             }
-            UiEvent::ReplaceFailed { message, page, .. } => {
+            UiEvent::ReplaceFailed {
+                message,
+                page,
+                is_unsure,
+                ..
+            } => {
                 self.phase = Phase::Finished;
                 self.replacing = false;
                 self.show_notice(Notice {
-                    kind: ToastKind::Error,
-                    title: "Your text was not replaced".into(),
+                    kind: if *is_unsure {
+                        ToastKind::Warning
+                    } else {
+                        ToastKind::Error
+                    },
+                    title: crate::engine::replace_title(*is_unsure).into(),
                     detail: capitalised(message),
                     page: *page,
                 });
@@ -1028,6 +1037,7 @@ mod tests {
             result: "result".into(),
             message: "the app has quit".into(),
             page: None,
+            is_unsure: false,
         });
         assert_eq!(c2.phase, Phase::Finished);
         let notice = c2.notice.clone().unwrap();
@@ -1035,6 +1045,16 @@ mod tests {
         assert_eq!(notice.detail, "The app has quit");
         assert!(!notice.fades());
         assert!(c2.start_replace().is_some());
+
+        c2.apply(&UiEvent::ReplaceFailed {
+            result: "result".into(),
+            message: "the app has not taken the text yet".into(),
+            page: None,
+            is_unsure: true,
+        });
+        let notice = c2.notice.clone().unwrap();
+        assert_eq!(notice.title, "Check your text", "it may still arrive");
+        assert!(!notice.fades());
     }
 
     #[test]

@@ -12,15 +12,14 @@ use anyhow::{Context, Result};
 use x11rb::protocol::xproto::Window;
 
 use super::keys::{self, Shortcut};
-use super::rules::{NO_PASTING, NO_READING, PASTE_LIMIT};
-use super::server::{Server, Work, IS_CLOSING, LATE_COPY_WINDOW};
+use super::rules::{NO_PASTING, NO_READING};
+use super::server::{Server, Work, IS_CLOSING};
 use super::session::{for_user, plain, require_x11};
 use super::{apps, server};
-use crate::core::clipboard::{mute_for, DEFAULT_MUTE_MS};
 use crate::state::FocusSnapshot;
 
-/// Longest wait for a capture that is still running when Quill ends. A paste
-/// stops waiting then.
+/// Longest wait for the clipboard thread when Quill ends. It may be in the
+/// middle of a capture, and gives an app a second to take a pasted text.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 
 enum Thread {
@@ -110,15 +109,20 @@ fn capture() -> Result<Option<String>> {
         tracing::debug!("a terminal: no Ctrl+C");
         return run(move |server| server.selected_in_terminal(target));
     }
-    // Also a copy that arrives late must not look like one of the user.
-    mute_for(LATE_COPY_WINDOW.as_millis() as u64 + DEFAULT_MUTE_MS);
-    run(move |server| server.capture(target, move || press(Shortcut::Copy, target)))
+    let copy = move || {
+        check(target)?;
+        keys::send(Shortcut::Copy)
+    };
+    run(move |server| server.capture(target, copy))
 }
 
-fn press(shortcut: Shortcut, target: Window) -> Result<()> {
+/// Whether keys may be pressed now, and go to `target`.
+fn check(target: Window) -> Result<()> {
     keys::wait_until_released()?;
-    apps::check_in_front(target)?;
-    keys::send(shortcut)
+    if IS_CLOSING.load(Ordering::Acquire) {
+        return Err(plain("Quill is quitting"));
+    }
+    apps::check_in_front(target)
 }
 
 /// Bring `target` back to the front and paste `text` there, and nowhere else.
@@ -137,11 +141,12 @@ fn paste(text: String, target: Option<FocusSnapshot>, settle: Duration) -> Resul
     };
     apps::bring_to_front(target)?;
     std::thread::sleep(settle);
-    // For the time until the old content is back, however long the app takes.
-    mute_for(PASTE_LIMIT.as_millis() as u64 + DEFAULT_MUTE_MS);
-    run(move |server| server.paste(&text, target, move || press(shortcut, target)))?;
-    mute_for(DEFAULT_MUTE_MS);
-    Ok(())
+    // Before the clipboard is touched.
+    check(target)?;
+    run(move |server| {
+        let keys = move || keys::send(shortcut);
+        server.paste(&text, target, move || check(target), keys)
+    })
 }
 
 /// Put the user's content back now, and refuse everything from now on.

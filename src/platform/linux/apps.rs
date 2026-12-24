@@ -49,7 +49,7 @@ pub fn window_of(target: Option<FocusSnapshot>) -> Result<Window> {
     Ok(window)
 }
 
-fn gone() -> anyhow::Error {
+pub fn gone() -> anyhow::Error {
     plain("the window you were using is closed. Press Copy and paste the text yourself")
 }
 

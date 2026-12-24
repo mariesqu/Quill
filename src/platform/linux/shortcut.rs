@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use anyhow::{Context, Result};
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::Error;
+use rustix::event::{poll, PollFd, PollFlags, Timespec};
 use x11rb::connection::Connection;
 use x11rb::errors::ReplyError;
 use x11rb::protocol::xproto::{
@@ -22,11 +23,12 @@ use x11rb::rust_connection::RustConnection;
 
 use super::keys::{read_keys, SHORTCUT_KEY};
 use super::rules::{
-    find_key_with, is_kept_by_the_server, Key, Session, KEPT_BY_THE_SERVER, NO_SHORTCUT,
+    find_key_with, is_kept_by_the_server, shortcut_retry, Key, Session, KEPT_BY_THE_SERVER,
+    NO_SHORTCUT,
 };
 use super::session;
 use super::x11::x11;
-use crate::platform::hotkey::Registrar;
+use crate::platform::hotkey::{refusal, Registrar};
 
 type Handler = Box<dyn Fn() + Send + Sync>;
 
@@ -36,6 +38,14 @@ static HANDLER: OnceLock<Handler> = OnceLock::new();
 /// handler counts.
 pub fn on_press(handler: impl Fn() + Send + Sync + 'static) {
     let _ = HANDLER.set(Box::new(handler));
+}
+
+static LOST: OnceLock<Box<dyn Fn(String) + Send + Sync>> = OnceLock::new();
+
+/// Call `handler` with a message for the user when a keyboard change has taken
+/// the shortcut away. Only the first handler counts.
+pub fn on_lost(handler: impl Fn(String) + Send + Sync + 'static) {
+    let _ = LOST.set(Box::new(handler));
 }
 
 /// Outside X11 every shortcut is refused, with the reason.
@@ -59,7 +69,10 @@ impl Registrar for Refuse {
 
 struct Grab {
     hotkey: HotKey,
-    keycode: u8,
+    /// `None` while another app has it, after a keyboard change.
+    keycode: Option<u8>,
+    /// How often it could not be taken since then.
+    failures: u32,
 }
 
 struct Shared {
@@ -114,7 +127,11 @@ impl Registrar for Grabs {
         let keycode = keycode(hotkey)?;
         self.0.grab(hotkey, keycode)?;
         tracing::debug!(%hotkey, keycode, "shortcut reserved");
-        grabs.push(Grab { hotkey, keycode });
+        grabs.push(Grab {
+            hotkey,
+            keycode: Some(keycode),
+            failures: 0,
+        });
         Ok(())
     }
 
@@ -187,8 +204,11 @@ impl Shared {
     }
 
     fn release(&self, grab: &Grab) -> Result<()> {
+        let Some(keycode) = grab.keycode else {
+            return Ok(());
+        };
         for modifiers in combinations(grab.hotkey) {
-            let request = self.conn.ungrab_key(grab.keycode, self.root, modifiers)?;
+            let request = self.conn.ungrab_key(keycode, self.root, modifiers)?;
             request.check()?;
         }
         Ok(())
@@ -197,11 +217,15 @@ impl Shared {
     fn listen(&self) -> Result<()> {
         let mut released = None;
         loop {
-            match self.conn.wait_for_event()? {
+            let Some(event) = self.next_event()? else {
+                self.grab_again();
+                continue;
+            };
+            match event {
                 Event::KeyPress(e) => {
                     let held = only_modifiers(u16::from(e.state));
                     let is_ours = self.grabs.lock().unwrap().iter().any(|grab| {
-                        grab.keycode == e.detail && combinations(grab.hotkey).contains(&held)
+                        grab.keycode == Some(e.detail) && combinations(grab.hotkey).contains(&held)
                     });
                     let is_repeat = is_repeat(released, (e.detail, e.time));
                     if !is_repeat {
@@ -223,18 +247,62 @@ impl Shared {
         }
     }
 
+    /// `None` when it is time to try again for a shortcut that was lost.
+    fn next_event(&self) -> Result<Option<Event>> {
+        let grabs = self.grabs.lock().unwrap();
+        let lost = grabs.iter().filter(|grab| grab.keycode.is_none());
+        let retry = lost.map(|grab| shortcut_retry(grab.failures).1).min();
+        drop(grabs);
+        let Some(retry) = retry else {
+            return Ok(Some(self.conn.wait_for_event()?));
+        };
+        if let Some(event) = self.conn.poll_for_event()? {
+            return Ok(Some(event));
+        }
+        self.conn.flush()?;
+        let left = Timespec {
+            tv_sec: retry.as_secs() as _,
+            tv_nsec: 0,
+        };
+        let mut source = [PollFd::new(self.conn.stream(), PollFlags::IN)];
+        match poll(&mut source, Some(&left)) {
+            Ok(_) | Err(rustix::io::Errno::INTR) => {}
+            Err(e) => return Err(e.into()),
+        }
+        Ok(self.conn.poll_for_event()?)
+    }
+
     fn grab_again(&self) {
+        let mut messages = Vec::new();
         for grab in self.grabs.lock().unwrap().iter_mut() {
-            let Ok(keycode) = keycode(grab.hotkey) else {
-                continue;
-            };
-            if keycode == grab.keycode {
+            let found = keycode(grab.hotkey);
+            if grab.keycode.is_some() && found.as_ref().ok() == grab.keycode.as_ref() {
                 continue;
             }
+            // The old key types something else now.
             let _ = self.release(grab);
-            grab.keycode = keycode;
-            if let Err(e) = self.grab(grab.hotkey, keycode) {
-                tracing::warn!("the shortcut is taken on the new keyboard: {e}");
+            grab.keycode = None;
+            let taken = found.and_then(|code| self.grab(grab.hotkey, code).map(|()| code));
+            match taken {
+                Ok(code) => {
+                    tracing::info!(code, "the shortcut has moved with the keyboard");
+                    grab.keycode = Some(code);
+                    grab.failures = 0;
+                }
+                Err(e) => {
+                    grab.failures += 1;
+                    if shortcut_retry(grab.failures).0 {
+                        messages.push(refusal(&e));
+                    }
+                }
+            }
+        }
+        for why in messages {
+            tracing::warn!("the shortcut is lost: {why}");
+            if let Some(handler) = LOST.get() {
+                handler(format!(
+                    "The shortcut does not work on this keyboard. {why}"
+                ));
             }
         }
     }

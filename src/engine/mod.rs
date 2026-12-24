@@ -27,6 +27,7 @@ use tokio::sync::mpsc;
 
 use crate::platform::context::AppContext;
 use crate::platform::permission::{open_page, page_of};
+use crate::platform::replace::Unsure;
 use crate::platform::traits::{ContextProbe, TextCapture, TextReplace};
 use crate::providers::{build_provider, Provider};
 use crate::state::app_state::{Operation, ToastKind};
@@ -479,10 +480,12 @@ impl Engine {
                                 result: text,
                                 message: format!("{e:#}"),
                                 page: page_of(&e),
+                                is_unsure: e.is::<Unsure>(),
                             }
                         } else {
+                            let what = replace_title(e.is::<Unsure>());
                             crate::state::UiEvent::Error {
-                                message: format!("Your text was not replaced: {e:#}"),
+                                message: format!("{what}: {e:#}"),
                             }
                         });
                     }
@@ -564,6 +567,15 @@ impl Engine {
                 }
             }
         }
+    }
+}
+
+/// What to say about a Replace that did not go as usual.
+pub fn replace_title(is_unsure: bool) -> &'static str {
+    if is_unsure {
+        "Check your text"
+    } else {
+        "Your text was not replaced"
     }
 }
 

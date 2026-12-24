@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use rustix::event::{poll, PollFd, PollFlags, Timespec};
 use x11rb::connection::{Connection, RequestConnection as _};
+use x11rb::cookie::VoidCookie;
 use x11rb::protocol::xfixes::{ConnectionExt as _, SelectionEventMask};
 use x11rb::protocol::xinput::{ConnectionExt as _, EventMask as InputMask, XIEventMask};
 use x11rb::protocol::xproto::{
@@ -34,9 +35,12 @@ use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 use x11rb::{CURRENT_TIME, NONE};
 
-use super::rules::{self, Client, Copied, Copy, Paste, Worth};
+use super::apps::gone;
+use super::rules::{self, Client, Copied, Copy, Fetch, Paste, Restore, Worth};
 use super::session::plain;
 use super::x11::x11;
+use crate::core::clipboard::{mute_default, mute_for, DEFAULT_MUTE_MS};
+use crate::platform::replace::Unsure;
 
 // A capture takes no longer than on macOS, however slow the app is.
 
@@ -46,7 +50,7 @@ const COPY_TIMEOUT: Duration = Duration::from_millis(250);
 /// Longest time to read what the app has copied, from the Ctrl+C on.
 const READ_TIMEOUT: Duration = Duration::from_secs(1);
 /// How long after Ctrl+C a copy may still arrive and be undone.
-pub const LATE_COPY_WINDOW: Duration = Duration::from_secs(2);
+const LATE_COPY_WINDOW: Duration = Duration::from_secs(2);
 /// Longest wait for one answer of the owner of a selection.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(1);
 /// Longest time to save the clipboard before a capture, when a user waits for
@@ -57,8 +61,11 @@ const SAVE_FOR_PASTE: Duration = Duration::from_secs(3);
 const SPARE_TIMEOUT: Duration = Duration::from_millis(500);
 /// Longest wait to put a text on a clipboard that keeps changing.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(2);
-/// An app that has not fetched the next part of a long text by then is gone.
+/// An app that has not fetched the next part of a long content by then does not
+/// want it any more, unless Quill has pasted it there.
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(10);
+/// Time for an app to take the pasted text when Quill ends.
+const CLOSE_GRACE: Duration = Duration::from_secs(1);
 /// Longest wait for a clipboard manager to take over when Quill ends.
 const HANDOVER_TIMEOUT: Duration = Duration::from_secs(1);
 /// Clipboard managers read a new content at once. A text is only pasted after
@@ -145,20 +152,46 @@ struct ExpectedCopy {
     target: Client,
     content: Content,
     changes: u64,
+    /// `content` is Quill's own text, which an app may still paste.
+    lent: Option<Lent>,
 }
 
-/// Quill is about to end, so a paste must not wait any longer.
+/// Quill is about to end. No new paste begins, and a running one is left to
+/// [`Server::close`].
 pub static IS_CLOSING: AtomicBool = AtomicBool::new(false);
 
 /// Quill's text is on the clipboard instead of the user's content.
+///
+/// A Ctrl+V cannot be taken back. It waits for an app that hangs, and then
+/// inserts what is on the clipboard at that time. So the user's content only
+/// comes back when none of the targets can paste any more.
 struct Lent {
+    /// The user's.
     content: Content,
-    target: Client,
-    /// When the target has asked for the text last.
-    asked: Option<Instant>,
-    /// Since when nobody waits for the target any more, so that the content can
-    /// come back.
-    done: Option<Instant>,
+    targets: Vec<Target>,
+}
+
+/// An app that Quill has sent a Ctrl+V.
+#[derive(Clone, Copy)]
+struct Target {
+    window: Window,
+    client: Client,
+    /// When it has asked for the text, first and last.
+    asked: Option<(Instant, Instant)>,
+    is_gone: bool,
+}
+
+impl Target {
+    fn fetch(&self) -> Fetch {
+        match self.asked {
+            _ if self.is_gone => Fetch::Gone,
+            None => Fetch::Waiting,
+            Some((first, last)) => Fetch::Asked {
+                first: first.elapsed(),
+                last: last.elapsed(),
+            },
+        }
+    }
 }
 
 enum Answer {
@@ -335,8 +368,11 @@ impl Server {
                 // Quill may have become the owner since.
                 if self.owner(self.atoms.CLIPBOARD)? != self.window {
                     self.serving = None;
-                    if self.lent.take().is_some() {
-                        tracing::debug!("newer clipboard content stays");
+                    match (self.lent.take(), &mut self.expected) {
+                        // Probably only for a moment.
+                        (Some(lent), Some(expected)) => expected.lent = Some(lent),
+                        (Some(_), None) => tracing::debug!("newer clipboard content stays"),
+                        (None, _) => {}
                     }
                 }
                 self.changes += 1;
@@ -344,6 +380,13 @@ impl Server {
                     owner: e.owner,
                     time: e.selection_timestamp,
                 });
+            }
+            Event::DestroyNotify(e) => {
+                let expected = self.expected.as_mut().and_then(|e| e.lent.as_mut());
+                let lent = self.lent.iter_mut().chain(expected);
+                for target in lent.flat_map(|lent| &mut lent.targets) {
+                    target.is_gone |= target.window == e.window;
+                }
             }
             Event::XinputRawKeyPress(e) => self.saw_input(e.sourceid),
             Event::XinputRawButtonPress(e) => self.saw_input(e.sourceid),
@@ -385,8 +428,12 @@ impl Server {
     /// Do what is due, and return when there is something to do next.
     fn tend(&mut self) -> Result<Option<Instant>> {
         let now = Instant::now();
-        let is_alive = |t: &Transfer| now.duration_since(t.last) < TRANSFER_TIMEOUT;
-        self.transfers.retain(is_alive);
+        let targets = self.lent.iter().flat_map(|lent| &lent.targets);
+        let awaited: Vec<Client> = targets.map(|target| target.client).collect();
+        self.transfers.retain(|t| {
+            now.duration_since(t.last) < TRANSFER_TIMEOUT
+                || awaited.iter().any(|target| target.is_same(&t.reader))
+        });
 
         if let Some(expected) = &self.expected {
             let change = self
@@ -398,19 +445,41 @@ impl Server {
                 self.expect_nothing()?;
             }
         }
-        if let Some((asked, done)) = self.lent.as_ref().and_then(|l| Some((l.asked, l.done?))) {
-            let since_done = now.duration_since(done);
-            // It has not asked at all, and nobody waits for it any more.
-            let since_asked = asked.map_or(Duration::MAX, |asked| now.duration_since(asked));
-            // A long text that is still on its way arrives in any case.
-            match rules::restore_in(since_asked, since_done) {
-                Some(wait) => return Ok(Some(now + wait)),
-                None => self.give_back()?,
+        let restore = match self.restore() {
+            Some(Restore::Now) => {
+                self.give_back()?;
+                None
             }
-        }
+            Some(Restore::In(left)) => Some(now + left),
+            Some(Restore::Unknown) | None => None,
+        };
         let late = self.expected.as_ref().map(|expected| expected.until);
         let stalled = self.transfers.iter().map(|t| t.last + TRANSFER_TIMEOUT);
-        Ok(stalled.chain(late).min())
+        // One that is over already belongs to a target, and has no end.
+        let stalled = stalled.filter(|end| *end > now);
+        Ok(stalled.chain(late).chain(restore).min())
+    }
+
+    /// When the user's content may come back, if Quill has it.
+    fn restore(&self) -> Option<Restore> {
+        let lent = self.lent.as_ref()?;
+        Some(rules::restore(lent.targets.iter().map(Target::fetch)))
+    }
+
+    /// Give the user's content back as soon as that is safe, but wait for that
+    /// no longer than `timeout`.
+    fn settle(&mut self, timeout: Duration) -> Result<()> {
+        const POLL_INTERVAL: Duration = Duration::from_millis(20);
+        let until = Instant::now() + timeout;
+        loop {
+            self.receive_all()?;
+            match self.restore() {
+                None => return Ok(()),
+                Some(Restore::Now) => return self.give_back(),
+                Some(_) if Instant::now() >= until => return Ok(()),
+                Some(_) => self.wait(Some(Instant::now() + POLL_INTERVAL))?,
+            }
+        }
     }
 
     fn undo_late_copy(&mut self, change: Change) -> Result<()> {
@@ -425,12 +494,20 @@ impl Server {
         match rules::whose_copy(&owner, &expected.target, user_acted) {
             Copy::Ours => {
                 tracing::debug!("undoing a late copy");
-                self.put_back(content, change.time)?;
+                self.undo_copy(content, change.time)?;
             }
             Copy::Theirs => {
                 tracing::debug!("newer clipboard content stays");
                 self.expect_nothing()?;
             }
+        }
+        Ok(())
+    }
+
+    /// Put back what was there before a copy that Quill has asked for.
+    fn undo_copy(&mut self, content: Content, time: Timestamp) -> Result<()> {
+        if self.put_back(content, time)? {
+            self.lent = self.expected.as_mut().and_then(|e| e.lent.take());
         }
         Ok(())
     }
@@ -505,6 +582,8 @@ impl Server {
         };
         let since = self.serving.as_ref().map(|serving| serving.since);
         if let Some(since) = since {
+            // Not a text that the user has copied just now.
+            mute_default();
             // A new time, so that others notice the new content.
             self.put_back(lent.content, since.wrapping_add(1).max(1))?;
         }
@@ -748,10 +827,16 @@ impl Server {
         target: Window,
         copy: impl FnOnce() -> Result<()>,
     ) -> Result<Option<String>> {
-        self.give_back()?;
         self.expect_nothing()?;
+        self.settle(rules::PASTE_QUIET)?;
         let target = x11()?.client_of(target);
-        let saved = self.save(SAVE_FOR_CAPTURE)?;
+        let mut saved = self.save(SAVE_FOR_CAPTURE)?;
+        if let (Some(_), Some(serving)) = (&self.lent, &self.serving) {
+            // An app may still paste Quill's text, so that one comes back.
+            saved.content = Rc::clone(&serving.content);
+        }
+        // Also a copy that arrives late must not look like one of the user.
+        mute_for(LATE_COPY_WINDOW.as_millis() as u64 + DEFAULT_MUTE_MS);
         self.watch_user(true)?;
         let sent = copy();
         // Also after an error: the keys may have arrived.
@@ -760,6 +845,7 @@ impl Server {
             target,
             content: Rc::clone(&saved.content),
             changes: saved.changes,
+            lent: None,
         });
         sent?;
 
@@ -789,7 +875,7 @@ impl Server {
                 continue; // the app has written again
             }
             if rules::whose_copy(&owner, &target, self.user_acted) == Copy::Ours {
-                self.put_back(saved.content, change.time)?;
+                self.undo_copy(saved.content, change.time)?;
                 if let Some(expected) = &mut self.expected {
                     expected.changes = seen;
                 }
@@ -806,22 +892,33 @@ impl Server {
 
     // ── Pasting ───────────────────────────────────────────────────────────
 
-    /// Put `text` on the clipboard, run `paste`, and return when the app of
-    /// `target` has fetched the text.
+    /// Put `text` on the clipboard, press the `keys`, and return when the app of
+    /// `window` has fetched the text. `check` is asked right before the keys: if
+    /// it fails, everything is as before.
+    ///
+    /// An [`Unsure`] error means that the text may have arrived, or may still
+    /// arrive. It is on the clipboard then.
     pub fn paste(
         &mut self,
         text: &str,
-        target: Window,
-        paste: impl FnOnce() -> Result<()>,
+        window: Window,
+        check: impl FnOnce() -> Result<()>,
+        keys: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
         self.expect_nothing()?;
-        let target = x11()?.client_of(target);
+        let target = x11()?.client_of(window);
+        // To be told when it is gone.
+        let watched = self.watch(window)?.check();
+        if watched.is_err() {
+            return Err(gone());
+        }
         let text: Content = Rc::new(self.formats_of(text));
         let started = Instant::now();
-        let saved = loop {
+        let (saved, before) = loop {
             let saved = self.save(SAVE_FOR_PASTE)?;
+            let before = self.serving.clone();
             if self.own(Rc::clone(&text), saved.time)? {
-                break saved;
+                break (saved, before);
             }
             if started.elapsed() >= BUSY_TIMEOUT {
                 return Err(plain(
@@ -829,11 +926,21 @@ impl Server {
                 ));
             }
         };
+        mute_default();
+        // An app that still waits for an earlier text gets this one.
+        let earlier = self.lent.take().map(|lent| lent.targets);
+        let mut targets = earlier.clone().unwrap_or_default();
+        targets.retain(|target| target.fetch() == Fetch::Waiting);
+        let must_stay = !targets.is_empty();
+        targets.push(Target {
+            window,
+            client: target,
+            asked: None,
+            is_gone: false,
+        });
         self.lent = Some(Lent {
             content: saved.content,
-            target,
-            asked: None,
-            done: None,
+            targets,
         });
         // Not endlessly: some managers ask again and again.
         for _ in 0..10 {
@@ -843,10 +950,34 @@ impl Server {
                 break;
             }
         }
-        self.readers.clear();
-        if let Err(e) = paste() {
-            self.give_back()?;
+        let managers = std::mem::take(&mut self.readers);
+        if let Err(e) = check() {
+            match (before, earlier) {
+                (Some(before), Some(mut targets)) if must_stay => {
+                    for target in &mut targets {
+                        target.is_gone |= !x11()?.exists(target.window)?;
+                    }
+                    self.receive_all()?;
+                    if let Some(lent) = self.lent.take() {
+                        let content = lent.content;
+                        self.own(before.content, saved.time)?;
+                        self.lent = Some(Lent { content, targets });
+                    }
+                }
+                _ => self.give_back()?,
+            }
             return Err(e);
+        }
+        // An app that watches the clipboard has read the text already. It will
+        // read it again for the Ctrl+V, and only that counts.
+        self.receive_all()?;
+        self.readers.clear();
+        if let Some(target) = self.lent.as_mut().and_then(|lent| lent.targets.last_mut()) {
+            target.asked = None;
+        }
+        if let Err(e) = keys() {
+            // Some of them may have arrived.
+            tracing::warn!("Ctrl+V: {e:#}");
         }
 
         // When the target has taken the last part of a long text so far.
@@ -859,7 +990,12 @@ impl Server {
         };
         let result = |server: &Self| {
             let is_reading = last_part(server).is_some();
-            rules::paste_result(&server.readers, &target, std::process::id(), is_reading)
+            let (readers, own_pid) = (&server.readers, std::process::id());
+            rules::paste_result(readers, &managers, &target, own_pid, is_reading)
+        };
+        let is_gone = |server: &Self| {
+            let mut targets = server.lent.iter().flat_map(|lent| &lent.targets);
+            targets.any(|target| target.window == window && target.is_gone)
         };
         let started = Instant::now();
         while let Some(left) = rules::paste_wait(
@@ -869,6 +1005,7 @@ impl Server {
             let is_over = self.wait_for(left, |server| {
                 let is_over = result(server) == Paste::Taken
                     || server.lent.is_none()
+                    || is_gone(server)
                     || IS_CLOSING.load(Ordering::Acquire);
                 is_over.then_some(())
             })?;
@@ -878,30 +1015,36 @@ impl Server {
         }
         let result = result(self);
         tracing::debug!(?result, readers = ?self.readers, "paste");
-        let is_lost = self.lent.is_none();
-        if let Some(lent) = &mut self.lent {
-            // The rest is done by `tend`.
-            lent.done = Some(Instant::now());
-        }
+        // The rest is done by `tend`.
+        let unsure = |message: &str| Err(Unsure(message.into()).into());
         match result {
             Paste::Taken => Ok(()),
-            _ if is_lost => Err(plain(
-                "another app used the clipboard at the same moment. \
-                 Check your text before you try again",
-            )),
-            Paste::Unfinished => Err(plain(
-                "the app is slow and has not taken all of the text yet. \
-                 Check your text before you try again",
-            )),
-            Paste::Unknown => {
-                tracing::info!("somebody has read the pasted text, but not the app itself");
-                Ok(())
-            }
-            Paste::Ignored => Err(plain(
-                "the app did not take the text. Click into its text and try again, \
-                 or press Copy and paste it yourself",
-            )),
+            _ if self.lent.is_none() => unsure(
+                "something else was copied at the same moment, \
+                 and the app may have inserted that",
+            ),
+            _ if is_gone(self) => Err(gone()),
+            Paste::Unfinished => unsure(
+                "the app is slow and is still taking the text. \
+                 Wait until it is there",
+            ),
+            Paste::Unknown => unsure(
+                "Quill cannot tell whether the app has taken the text. \
+                 If it is not there, paste it yourself: it is on the clipboard",
+            ),
+            Paste::NotTaken => unsure(
+                "the app has not taken the text yet. If it hangs, the text may still arrive. \
+                 If not, paste it yourself: it is on the clipboard",
+            ),
         }
+    }
+
+    /// Be told when `window` is gone, and when an app has taken a part of a long
+    /// content from there.
+    fn watch(&self, window: Window) -> Result<VoidCookie<'_, RustConnection>> {
+        let events = EventMask::PROPERTY_CHANGE | EventMask::STRUCTURE_NOTIFY;
+        let events = ChangeWindowAttributesAux::new().event_mask(events);
+        Ok(self.conn.change_window_attributes(window, &events)?)
     }
 
     fn formats_of(&self, text: &str) -> Vec<Format> {
@@ -1030,8 +1173,7 @@ impl Server {
         }
         // Too long for one answer. The app deletes the property when it is
         // ready for the next part, and Quill has to be told about that.
-        let events = ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE);
-        self.conn.change_window_attributes(to, &events)?;
+        self.watch(to)?;
         let length = u32::try_from(format.data.len()).unwrap_or(u32::MAX);
         let kind = atoms.INCR;
         self.conn
@@ -1056,8 +1198,12 @@ impl Server {
             return Ok(());
         };
         let reader = x11()?.client_of(window);
-        if reader.is_same(&lent.target) {
-            lent.asked = Some(Instant::now());
+        let now = Instant::now();
+        for target in &mut lent.targets {
+            if target.client.is_same(&reader) {
+                let first = target.asked.map_or(now, |(first, _)| first);
+                target.asked = Some((first, now));
+            }
         }
         // A manager may ask again and again.
         if !self.readers.contains(&reader) {
@@ -1105,7 +1251,7 @@ impl Server {
 
     /// Put the user's content back and end the thread. When Quill ends, what it
     /// has on the clipboard would be gone, so a clipboard manager gets it, if
-    /// there is one.
+    /// there is one. But not while an app may still paste: it would insert that.
     pub fn close(&mut self) -> Result<()> {
         let result = self.hand_over();
         self.is_closed = true;
@@ -1113,7 +1259,11 @@ impl Server {
     }
 
     fn hand_over(&mut self) -> Result<()> {
-        self.give_back()?;
+        self.settle(CLOSE_GRACE)?;
+        if self.lent.is_some() {
+            tracing::warn!("an app may still paste, so the old clipboard content is dropped");
+            return Ok(());
+        }
         let manager = self.atoms.CLIPBOARD_MANAGER;
         if self.serving.is_none() {
             return Ok(());
@@ -1127,11 +1277,15 @@ impl Server {
         self.answers.clear();
         self.conn
             .convert_selection(self.window, manager, target, property, CURRENT_TIME)?;
-        let is_kept = self.wait_for(HANDOVER_TIMEOUT, |server| {
-            let mut answers = server.answers.iter();
-            answers.find(|a| a.selection == manager).map(|_| ())
+        let answer = self.wait_for(HANDOVER_TIMEOUT, |server| {
+            let answer = server.answers.iter().find(|a| a.selection == manager)?;
+            Some(answer.property)
         })?;
-        tracing::info!(is_kept = is_kept.is_some(), "clipboard handed over");
+        match answer {
+            Some(NONE) => tracing::warn!("the clipboard manager does not keep the clipboard"),
+            Some(_) => tracing::info!("the clipboard manager keeps the clipboard"),
+            None => tracing::warn!("the clipboard manager does not answer"),
+        }
         Ok(())
     }
 }

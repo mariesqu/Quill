@@ -42,6 +42,42 @@ pub const KEPT_BY_THE_SERVER: &str =
 pub const NO_READING: &str = "this needs an X11 session. Copy the text and paste it here";
 pub const NO_PASTING: &str = "this needs an X11 session. Press Copy and paste the text yourself";
 
+/// Time for the panel to start before anything is said about it. After that it
+/// is looked for as long as `launch::TRAY_LOOK_AGAIN`, and the message goes when
+/// it comes.
+const TRAY_PATIENCE: Duration = Duration::from_secs(3);
+
+/// Whether to tell the user that this desktop shows no icon. `None`: wait.
+///
+/// Who has started Quill by hand waits for something to happen. At login a
+/// window would only be in the way, every day.
+pub fn no_tray(waited: Duration, at_login: bool) -> Option<bool> {
+    if at_login {
+        return Some(false);
+    }
+    (waited >= TRAY_PATIENCE).then_some(true)
+}
+
+/// Whether the desktop has started Quill at login. `has_autostart_id`:
+/// `DESKTOP_AUTOSTART_ID` is set, as GNOME, MATE and Cinnamon do. `cgroup`: of
+/// this process, which systemd names after the autostart entry. `parent`: the
+/// name of the program that has started this one, with at most 15 characters.
+pub fn is_start_at_login(has_autostart_id: bool, cgroup: &str, parent: &str) -> bool {
+    const SESSIONS: [&str; 8] = [
+        "cinnamon-sessio",
+        "gnome-session",
+        "ksmserver",
+        "lxqt-session",
+        "lxsession",
+        "mate-session",
+        "plasma_session",
+        "xfce4-session",
+    ];
+    has_autostart_id
+        || cgroup.contains("@autostart.service")
+        || SESSIONS.iter().any(|session| parent.starts_with(session))
+}
+
 /// An error in words for the user. Every other one is technical.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Plain(pub String);
@@ -91,35 +127,46 @@ pub fn whose_copy(owner: &Client, target: &Client, user_acted: bool) -> Copy {
     }
 }
 
-/// How a paste has ended.
+/// What is known about a paste.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Paste {
     Taken,
     /// The target has begun to read a long text and has not finished.
     Unfinished,
-    /// Somebody has read the text, but maybe a clipboard manager.
+    /// A program has read the text that cannot be told apart from the target.
     Unknown,
-    Ignored,
+    /// The target has not read it. Maybe it does not want to, or it hangs.
+    NotTaken,
 }
 
-/// `readers`: who has read the text since the Ctrl+V. `is_reading`: a long text
-/// is on its way to the target.
-pub fn paste_result(readers: &[Client], target: &Client, own_pid: u32, is_reading: bool) -> Paste {
+/// `readers`: who has read the text since the Ctrl+V. `managers`: who had read
+/// it before, as clipboard managers do. `is_reading`: a long text is on its way
+/// to the target.
+pub fn paste_result(
+    readers: &[Client],
+    managers: &[Client],
+    target: &Client,
+    own_pid: u32,
+    is_reading: bool,
+) -> Paste {
+    let is_manager = |reader: &Client| {
+        reader.pid == Some(own_pid) || managers.iter().any(|manager| manager.is_same(reader))
+    };
     if readers.iter().any(|reader| reader.is_same(target)) {
         Paste::Taken
     } else if is_reading {
         Paste::Unfinished
-    } else if readers.iter().any(|reader| reader.pid != Some(own_pid)) {
-        Paste::Unknown
+    } else if readers.iter().all(is_manager) {
+        Paste::NotTaken
     } else {
-        Paste::Ignored
+        Paste::Unknown
     }
 }
 
 /// Longest wait for the target to ask for the text, or for its next part.
 const PASTE_ANSWER: Duration = Duration::from_secs(3);
 /// Longest wait for a text that is on its way. A capture has to wait as well.
-pub const PASTE_LIMIT: Duration = Duration::from_secs(10);
+const PASTE_LIMIT: Duration = Duration::from_secs(10);
 
 /// How much longer to wait for the target to take the text. `None` if it is
 /// time to give up. `since_part`: the target has taken a part of a long text
@@ -133,17 +180,49 @@ pub fn paste_wait(since_paste: Duration, since_part: Option<Duration>) -> Option
 /// Time without a request of the target until it has all it wants of the pasted
 /// text. Apps ask several times, for several formats.
 pub const PASTE_QUIET: Duration = Duration::from_millis(300);
-/// The old content comes back by then, even if the target keeps asking: some
-/// apps look at the clipboard all the time.
+/// The old content comes back this long after the first request, even if the
+/// target keeps asking: some apps look at the clipboard all the time.
 pub const PASTE_LONGEST: Duration = Duration::from_secs(2);
 
-/// How long to wait until the old content can come back. `None` if it can now.
+/// What an app has done since Quill has sent it a Ctrl+V.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fetch {
+    /// Nothing. The Ctrl+V may still be waiting for it, however long it hangs.
+    Waiting,
+    /// It has read the text. The times since the first and the last request.
+    Asked { first: Duration, last: Duration },
+    /// Its window is gone, and what was sent there with it.
+    Gone,
+}
+
+/// When the user's own content may be on the clipboard again.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Restore {
+    Now,
+    In(Duration),
+    /// An app may still paste, and would get it. That could be a password.
+    Unknown,
+}
+
 /// Requests of other apps do not count. A clipboard manager that looks often
 /// would keep the user's content away for good.
-pub fn restore_in(since_target_asked: Duration, since_paste: Duration) -> Option<Duration> {
-    let quiet = PASTE_QUIET.saturating_sub(since_target_asked);
-    let left = quiet.min(PASTE_LONGEST.saturating_sub(since_paste));
-    (!left.is_zero()).then_some(left)
+pub fn restore(targets: impl IntoIterator<Item = Fetch>) -> Restore {
+    let mut left = Duration::ZERO;
+    for target in targets {
+        match target {
+            Fetch::Waiting => return Restore::Unknown,
+            Fetch::Gone => {}
+            Fetch::Asked { first, last } => {
+                let quiet = PASTE_QUIET.saturating_sub(last);
+                left = left.max(quiet.min(PASTE_LONGEST.saturating_sub(first)));
+            }
+        }
+    }
+    if left.is_zero() {
+        Restore::Now
+    } else {
+        Restore::In(left)
+    }
 }
 
 /// Terminals whose names do not have "term" in them.
@@ -334,6 +413,13 @@ pub fn is_kept_by_the_server(key: &Key, control: bool, alt: bool, shift: bool) -
     control && alt && !shift && key.groups.iter().flatten().any(is_command)
 }
 
+/// After a keyboard change, a shortcut may be taken on its new key. Whether to
+/// tell the user after so many `failures`, and when to try again.
+pub fn shortcut_retry(failures: u32) -> (bool, Duration) {
+    let next = Duration::from_secs(if failures == 1 { 1 } else { 10 });
+    (failures == 2, next)
+}
+
 /// Whether one of `codes` is down in the bit map of the X server.
 pub fn any_down(keymap: &[u8; 32], codes: impl IntoIterator<Item = u8>) -> bool {
     codes
@@ -452,11 +538,15 @@ mod tests {
     fn a_text_that_nobody_reads_was_not_pasted() {
         let manager = client(0x0400_0000, Some(80));
         let quill = client(0x0500_0000, Some(1));
-        let result = |readers: &[Client], is_reading| paste_result(readers, &EDITOR, 1, is_reading);
+        let unknown = client(0x0600_0000, Some(81));
+        let result = |readers: &[Client], is_reading| {
+            paste_result(readers, &[manager], &EDITOR, 1, is_reading)
+        };
         assert_eq!(result(&[manager, EDITOR], false), Paste::Taken);
-        assert_eq!(result(&[quill, manager], false), Paste::Unknown);
-        assert_eq!(result(&[quill], false), Paste::Ignored);
-        assert_eq!(result(&[], false), Paste::Ignored);
+        // It reads everything that is copied, so that says nothing.
+        assert_eq!(result(&[quill, manager], false), Paste::NotTaken);
+        assert_eq!(result(&[], false), Paste::NotTaken);
+        assert_eq!(result(&[manager, unknown], false), Paste::Unknown);
         // A long text is on its way. A manager may have it already.
         assert_eq!(result(&[manager], true), Paste::Unfinished);
         assert_eq!(result(&[EDITOR], true), Paste::Taken, "it asks once more");
@@ -481,12 +571,63 @@ mod tests {
     #[test]
     fn the_old_content_waits_until_the_target_asks_no_more() {
         let ms = Duration::from_millis;
-        assert_eq!(restore_in(ms(0), ms(0)), Some(PASTE_QUIET));
-        assert_eq!(restore_in(ms(299), ms(299)), Some(ms(1)));
-        assert_eq!(restore_in(ms(300), ms(300)), None);
+        let asked = |first, last| Fetch::Asked {
+            first: ms(first),
+            last: ms(last),
+        };
+        assert_eq!(restore([asked(0, 0)]), Restore::In(PASTE_QUIET));
+        assert_eq!(restore([asked(299, 299)]), Restore::In(ms(1)));
+        assert_eq!(restore([asked(300, 300)]), Restore::Now);
         // It asks again and again.
-        assert_eq!(restore_in(ms(0), ms(1900)), Some(ms(100)));
-        assert_eq!(restore_in(ms(0), PASTE_LONGEST), None);
+        assert_eq!(restore([asked(1900, 0)]), Restore::In(ms(100)));
+        assert_eq!(restore([asked(2000, 0)]), Restore::Now);
+    }
+
+    #[test]
+    fn an_app_that_may_still_paste_never_gets_the_old_content() {
+        let long_ago = Duration::from_secs(3600);
+        let done = Fetch::Asked {
+            first: long_ago,
+            last: long_ago,
+        };
+        assert_eq!(restore([Fetch::Waiting]), Restore::Unknown);
+        // Not even when a later paste into another app went well.
+        assert_eq!(restore([Fetch::Waiting, done]), Restore::Unknown);
+        assert_eq!(restore([done, Fetch::Gone]), Restore::Now);
+        assert_eq!(restore([Fetch::Gone]), Restore::Now);
+    }
+
+    #[test]
+    fn a_missing_tray_is_told_only_to_who_has_started_quill() {
+        let seconds = Duration::from_secs;
+        assert_eq!(no_tray(seconds(1), false), None, "the panel may be slow");
+        assert_eq!(no_tray(seconds(3), false), Some(true));
+        assert_eq!(no_tray(seconds(1), true), Some(false));
+    }
+
+    #[test]
+    fn a_start_at_login_is_known_by_what_has_started_quill() {
+        let by_menu = "0::/user.slice/user@1000.service/app.slice/app-quill-4711.scope";
+        let by_login = "0::/user.slice/user@1000.service/app.slice/app-quill@autostart.service";
+        assert!(!is_start_at_login(false, by_menu, "systemd"));
+        assert!(is_start_at_login(true, by_menu, "systemd"));
+        assert!(is_start_at_login(false, by_login, "systemd"));
+        // As long as /proc shows it.
+        for parent in ["xfce4-session", "gnome-session-b", "cinnamon-sessio"] {
+            assert!(is_start_at_login(false, "", parent), "{parent}");
+        }
+        for parent in ["bash", "xfce4-panel", "dbus-run-sessio", ""] {
+            assert!(!is_start_at_login(false, "", parent), "{parent}");
+        }
+    }
+
+    #[test]
+    fn a_lost_shortcut_is_told_once_and_tried_again() {
+        // The keyboard may be about to change once more.
+        assert_eq!(shortcut_retry(1), (false, Duration::from_secs(1)));
+        assert!(shortcut_retry(2).0);
+        assert!(!shortcut_retry(3).0);
+        assert_eq!(shortcut_retry(3).1, Duration::from_secs(10));
     }
 
     #[test]
