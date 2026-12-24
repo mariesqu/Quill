@@ -24,7 +24,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - The command palette and its shortcut are gone; the card has one list with all actions. `hotkey_palette` in `user.yaml` does nothing any more.
 - Results of the workspace are copied, not pasted.
-- On Windows, Quill sleeps while nothing happens. The hidden pencil woke it about 60 times a second.
+- On Windows, Quill is nearly asleep while nothing happens. The hidden pencil woke it about 60 times a second; now it is once every two seconds.
+- On Windows, Quill never reads a password field.
 - The Windows installer closes a running Quill, brings the C++ runtime that Quill needs, and shows Quill's licence instead of a sample text.
 
 ### Fixed
@@ -34,6 +35,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - A failed Replace or an unreadable selection was not reported.
 - Replace dropped the spaces around the selected text.
 - Long answers slowed the window down.
+- On Windows, the pencil never came in Notepad and other simple text fields, and in some others it came with nothing selected.
 - With the Claude CLI, a text that starts with `-` or is very long failed.
 
 ## [1.0.0] — 2026-04-17

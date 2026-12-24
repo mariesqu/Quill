@@ -5,7 +5,6 @@
 //! task.
 
 use std::cell::RefCell;
-use std::sync::mpsc::Sender;
 
 use anyhow::{anyhow, Context, Result};
 use windows::Win32::Foundation::{BOOL, RECT, RPC_E_CHANGED_MODE};
@@ -17,16 +16,13 @@ use windows::Win32::System::Ole::{
     SafeArrayGetVartype, SafeArrayUnaccessData,
 };
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationEventHandler,
-    IUIAutomationFocusChangedEventHandler, IUIAutomationTextPattern, IUIAutomationTextRange,
-    TreeScope_Subtree, UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_TextPatternId,
-    UIA_Text_TextSelectionChangedEventId,
+    CUIAutomation8, IUIAutomation, IUIAutomationElement, IUIAutomationTextPattern,
+    IUIAutomationTextRange, TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start,
+    UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_TextPatternId,
 };
 
-use super::caret::FocusEvent;
 use super::selection::{CaretQuery, FocusedControl};
 use super::traits::ScreenRect;
-use super::uia_handler;
 
 pub struct Uia {
     automation: IUIAutomation,
@@ -58,9 +54,11 @@ impl Uia {
             }
         }
 
+        // Not the older `CUIAutomation`: for the simple text fields of Windows, as
+        // in Notepad, it says that they have no text.
         let automation: IUIAutomation = unsafe {
-            CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
-                .context("CoCreateInstance(CUIAutomation)")?
+            CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)
+                .context("CoCreateInstance(CUIAutomation8)")?
         };
 
         Ok(Self { automation })
@@ -79,6 +77,9 @@ impl Uia {
     /// element doesn't support the Text pattern or nothing is selected.
     pub fn selected_text(&self) -> Result<Option<String>> {
         let element = self.focused_element()?;
+        if is_password(&element) {
+            return Ok(None);
+        }
         let Some(pattern) = get_text_pattern(&element)? else {
             return Ok(None);
         };
@@ -137,25 +138,33 @@ impl Uia {
         }))
     }
 
-    /// Combined lookup for the pencil-controller hot path: check whether
-    /// `element` is editable, and return a rect the pencil can anchor to.
-    /// Prefers the caret/selection rect (so the pencil appears next to where the
-    /// user is actually typing) and falls back to the full element bounding rect
-    /// when the caret rect is unavailable (control doesn't support the Text
-    /// pattern, or `GetBoundingRectangles` returned empty for a collapsed caret).
-    fn caret_or_element_bounds(&self, element: &IUIAutomationElement) -> Result<FocusedControl> {
-        let editable = self.is_editable_text(element).unwrap_or(false);
+    /// Combined lookup for the pencil-controller hot path: fetch the
+    /// focused element ONCE, check editability, and return a rect the
+    /// pencil can anchor to. Prefers the caret/selection rect (so the
+    /// pencil appears next to where the user is actually typing) and
+    /// falls back to the full element bounding rect when the caret rect
+    /// is unavailable (control doesn't support the Text pattern, or
+    /// `GetBoundingRectangles` returned empty for a collapsed caret).
+    ///
+    /// Returns `Ok(None)` if no element is focused.
+    pub fn editable_caret_or_element_bounds(&self) -> CaretQuery {
+        let element = match self.focused_element() {
+            Ok(e) => e,
+            Err(_) => return Ok(None),
+        };
+        let editable = self.is_editable_text(&element).unwrap_or(false);
 
         // Only bother with the caret lookup when the control is actually
         // editable. For non-editable focus events the pencil is hidden
-        // anyway — no point paying the extra COM cost.
-        if editable {
-            if let Ok(Some(caret)) = selection_bounds_for(element) {
-                return Ok(FocusedControl {
+        // anyway — no point paying the extra COM cost. Some controls have a
+        // rectangle for the caret too, so that is no sign of a selection.
+        if editable && has_selection(&element).unwrap_or(false) {
+            if let Ok(Some(caret)) = selection_bounds_for(&element) {
+                return Ok(Some(FocusedControl {
                     rect: caret,
                     editable: true,
                     has_selection: true,
-                });
+                }));
             }
         }
 
@@ -164,7 +173,7 @@ impl Uia {
                 .CurrentBoundingRectangle()
                 .context("CurrentBoundingRectangle")?
         };
-        Ok(FocusedControl {
+        Ok(Some(FocusedControl {
             rect: ScreenRect {
                 left: rect.left,
                 top: rect.top,
@@ -173,11 +182,11 @@ impl Uia {
             },
             editable,
             has_selection: false,
-        })
+        }))
     }
 
     /// Return `true` if `element` is an editable text control (Edit or
-    /// Document), is enabled, and supports the UIA Text pattern.
+    /// Document), is enabled, has no password, and supports the UIA Text pattern.
     pub fn is_editable_text(&self, element: &IUIAutomationElement) -> Result<bool> {
         let control_type = unsafe { element.CurrentControlType().context("CurrentControlType")? };
         let is_edit_or_doc =
@@ -205,7 +214,7 @@ impl Uia {
             return Ok(false);
         }
         let enabled: BOOL = unsafe { element.CurrentIsEnabled().context("CurrentIsEnabled")? };
-        if !enabled.as_bool() {
+        if !enabled.as_bool() || is_password(element) {
             return Ok(false);
         }
         let pattern = get_text_pattern(element)?;
@@ -213,129 +222,36 @@ impl Uia {
     }
 }
 
-/// The control with the focus, and word of every change of its selection. See
-/// [`super::selection::FocusedText`], which the other systems have as well.
-///
-/// Use it on one thread that has no window: UI Automation demands that of
-/// whoever wants to be told about events.
-pub struct FocusedText {
-    events: Sender<FocusEvent>,
-    /// Some apps tell only UI Automation about the focus.
-    focus: Option<IUIAutomationFocusChangedEventHandler>,
-    /// The control of the last `look`, if text can be typed there.
-    editable: Option<IUIAutomationElement>,
-    followed: Option<(IUIAutomationElement, IUIAutomationEventHandler)>,
+/// Whether `element` is a field for a password, or nobody knows. Quill never
+/// reads one.
+fn is_password(element: &IUIAutomationElement) -> bool {
+    // SAFETY: an element of UI Automation.
+    unsafe { element.CurrentIsPassword() }.map_or(true, |is_password| is_password.as_bool())
 }
 
-impl FocusedText {
-    pub fn new(events: Sender<FocusEvent>) -> Self {
-        Self {
-            events,
-            focus: None,
-            editable: None,
-            followed: None,
+/// Whether anything is selected in `element`. A caret alone is a selection
+/// without a length.
+fn has_selection(element: &IUIAutomationElement) -> Result<bool> {
+    let Some(pattern) = get_text_pattern(element)? else {
+        return Ok(false);
+    };
+    let (start, end) = (TextPatternRangeEndpoint_Start, TextPatternRangeEndpoint_End);
+    // SAFETY: plain calls with objects of UI Automation.
+    unsafe {
+        let ranges = pattern.GetSelection().context("GetSelection")?;
+        for n in 0..ranges.Length().context("ranges.Length")? {
+            let range = ranges.GetElement(n).context("ranges.GetElement")?;
+            let length = range.CompareEndpoints(start, &range, end);
+            if length.context("range.CompareEndpoints")? != 0 {
+                return Ok(true);
+            }
         }
     }
-
-    pub fn look(&mut self) -> Option<CaretQuery> {
-        // `Uia::with` lazily initialises COM + IUIAutomation on the calling
-        // thread's first call.
-        Uia::with(|uia| {
-            self.editable = None;
-            let Ok(element) = uia.focused_element() else {
-                return Ok(None);
-            };
-            let control = uia.caret_or_element_bounds(&element)?;
-            self.editable = control.editable.then_some(element);
-            Ok(Some(control))
-        })
-        .ok()
-    }
-
-    pub fn follow(&mut self) {
-        let _ = Uia::with(|uia| {
-            if self.focus.is_none() {
-                self.focus = self.follow_focus(uia);
-            }
-            let is_followed = match (&self.followed, &self.editable) {
-                // SAFETY: both are elements of UI Automation.
-                (Some((old, _)), Some(new)) => unsafe { uia.automation.CompareElements(old, new) }
-                    .is_ok_and(|is_same| is_same.as_bool()),
-                (None, None) => true,
-                _ => false,
-            };
-            if !is_followed {
-                self.unfollow(uia);
-                self.followed = self.follow_selection(uia);
-            }
-        });
-    }
-
-    fn follow_focus(&self, uia: &Uia) -> Option<IUIAutomationFocusChangedEventHandler> {
-        let events = self.events.clone();
-        let handler = uia_handler::for_focus(move || {
-            let _ = events.send(FocusEvent::FocusChanged);
-        });
-        // SAFETY: the handler may be called on any thread.
-        let added = unsafe { uia.automation.AddFocusChangedEventHandler(None, &handler) };
-        added
-            .inspect_err(|e| tracing::debug!("the focus is not followed: {e}"))
-            .is_ok()
-            .then_some(handler)
-    }
-
-    fn follow_selection(
-        &self,
-        uia: &Uia,
-    ) -> Option<(IUIAutomationElement, IUIAutomationEventHandler)> {
-        let element = self.editable.clone()?;
-        let events = self.events.clone();
-        let handler = uia_handler::for_events(move || {
-            let _ = events.send(FocusEvent::SelectionChanged);
-        });
-        // In a document, a part of it may tell.
-        let (event, scope) = (UIA_Text_TextSelectionChangedEventId, TreeScope_Subtree);
-        // SAFETY: the handler may be called on any thread.
-        let added = unsafe {
-            uia.automation
-                .AddAutomationEventHandler(event, &element, scope, None, &handler)
-        };
-        added
-            .inspect_err(|e| tracing::debug!("the selection is not followed: {e}"))
-            .is_ok()
-            .then_some((element, handler))
-    }
-
-    fn unfollow(&mut self, uia: &Uia) {
-        if let Some((element, handler)) = self.followed.take() {
-            let event = UIA_Text_TextSelectionChangedEventId;
-            // SAFETY: with what `follow_selection` has added. Fails if the
-            // control is gone, and then there is nothing to do.
-            let _ = unsafe {
-                uia.automation
-                    .RemoveAutomationEventHandler(event, &element, &handler)
-            };
-        }
-    }
-}
-
-impl Drop for FocusedText {
-    fn drop(&mut self) {
-        if self.focus.is_none() && self.followed.is_none() {
-            return;
-        }
-        let _ = Uia::with(|uia| {
-            self.unfollow(uia);
-            if let Some(handler) = self.focus.take() {
-                // SAFETY: `follow_focus` has added it.
-                let _ = unsafe { uia.automation.RemoveFocusChangedEventHandler(&handler) };
-            }
-        });
-    }
+    Ok(false)
 }
 
 /// Shared implementation for `selection_bounds` / the caret path in
-/// `caret_or_element_bounds` — computes the union of all
+/// `editable_caret_or_element_bounds` — computes the union of all
 /// selection-range bounding rectangles for `element`. Returns `Ok(None)` when
 /// the element lacks the Text pattern, the selection is empty, or all ranges
 /// produced zero rectangles (collapsed caret in providers that don't emit a
@@ -400,16 +316,13 @@ fn get_text_pattern(element: &IUIAutomationElement) -> Result<Option<IUIAutomati
         Err(e) => {
             use windows::Win32::Foundation::E_NOINTERFACE;
             // If the element simply doesn't implement the pattern, return None.
-            // For any other error, propagate it so the caller knows something
-            // unexpected happened.
-            if e.code() == E_NOINTERFACE {
+            // UI Automation says that with success and a null pointer, which
+            // `windows` turns into an error with the code of success.
+            if e.code() == E_NOINTERFACE || e.code().is_ok() {
                 Ok(None)
             } else {
-                // Some hosts return S_OK with a null pointer when the pattern is
-                // unsupported — but GetCurrentPatternAs will fail to from_abi a
-                // null, producing a different HRESULT.  Treat any failure as
-                // "pattern not available" since the UIA spec permits multiple
-                // success/failure paths for absent patterns.
+                // Something unexpected, such as an app that has just ended. There
+                // is no text to work with either way.
                 tracing::debug!("GetCurrentPatternAs failed ({e}); treating as no text pattern");
                 Ok(None)
             }

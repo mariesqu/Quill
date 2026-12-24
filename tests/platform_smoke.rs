@@ -109,155 +109,8 @@ fn caret_hook_service_starts_and_stops() {
     service.stop();
 }
 
-/// The pencil and the real UI Automation, with a text field of another program.
-/// It takes the focus for a few seconds.
 #[cfg(windows)]
-mod pencil {
-    use std::path::PathBuf;
-    use std::process::{Child, Command};
-    use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-    use std::time::{Duration, Instant};
-
-    use quill::platform::context;
-    use quill::ui::pencil_controller::{PencilCmd, PencilController};
-
-    /// Longest wait for the other program. Only a failure takes that long.
-    const LIMIT: Duration = Duration::from_secs(60);
-    /// The same for the pencil.
-    const PENCIL_LIMIT: Duration = Duration::from_secs(5);
-
-    /// Selects everything or nothing in its text field, as a file says.
-    const SCRIPT: &str = r#"
-Add-Type -AssemblyName System.Windows.Forms
-$form = New-Object System.Windows.Forms.Form
-$form.Text = 'Quill smoke'
-$form.TopMost = $true
-$box = New-Object System.Windows.Forms.TextBox
-$box.Multiline = $true
-$box.Dock = 'Fill'
-$box.Text = 'Hello smoke'
-$form.Controls.Add($box)
-$script:last = 'none'
-$timer = New-Object System.Windows.Forms.Timer
-$timer.Interval = 50
-$timer.Add_Tick({
-    if (-not $box.Focused) { $form.Activate(); [void]$box.Focus() }
-    $now = [string](Get-Content -LiteralPath $env:QUILL_SMOKE_SELECT -ErrorAction SilentlyContinue)
-    if ($now -ne $script:last -and ($now -eq 'all' -or $now -eq 'none')) {
-        $script:last = $now
-        if ($now -eq 'all') { $box.SelectAll() } else { $box.Select(0, 0) }
-    }
-})
-$form.Add_Shown({ $box.Select(0, 0); $timer.Start() })
-[void]$form.ShowDialog()
-"#;
-
-    struct TextField {
-        program: Child,
-        dir: PathBuf,
-    }
-
-    impl TextField {
-        fn open() -> Self {
-            let dir = std::env::temp_dir().join(format!("quill-pencil-{}", std::process::id()));
-            std::fs::create_dir_all(&dir).unwrap();
-            let script = dir.join("field.ps1");
-            std::fs::write(&script, SCRIPT).unwrap();
-            let program = Command::new("powershell.exe")
-                .args(["-NoProfile", "-STA", "-ExecutionPolicy", "Bypass", "-File"])
-                .arg(&script)
-                .env("QUILL_SMOKE_SELECT", dir.join("select"))
-                .spawn()
-                .expect("start powershell");
-            let mut field = Self { program, dir };
-            let started = Instant::now();
-            loop {
-                let app = context::get_active_context().app;
-                if app.contains("powershell") {
-                    return field;
-                }
-                let ended = field.program.try_wait().unwrap();
-                assert!(
-                    ended.is_none() && started.elapsed() < LIMIT,
-                    "the text field is not in front, but {app:?}; ended: {ended:?}"
-                );
-                std::thread::sleep(Duration::from_millis(50));
-            }
-        }
-
-        fn select(&self, what: &str) {
-            std::fs::write(self.dir.join("select"), what).unwrap();
-        }
-
-        fn end(&mut self) {
-            let _ = self.program.kill();
-            let _ = self.program.wait();
-        }
-    }
-
-    impl Drop for TextField {
-        fn drop(&mut self) {
-            self.end();
-            let _ = std::fs::remove_dir_all(&self.dir);
-        }
-    }
-
-    /// Wait until the pencil is there, or until it is hidden.
-    fn expect(cmds: &Receiver<PencilCmd>, is_there: bool, why: &str) {
-        let started = Instant::now();
-        while let Some(left) = PENCIL_LIMIT.checked_sub(started.elapsed()) {
-            match cmds.recv_timeout(left) {
-                Ok(cmd) if matches!(cmd, PencilCmd::ShowAt { .. }) == is_there => {
-                    eprintln!("{why}: {cmd:?} after {:?}", started.elapsed());
-                    return;
-                }
-                Ok(_) => {}
-                Err(RecvTimeoutError::Timeout) => break,
-                Err(e) => panic!("{why}: {e}"),
-            }
-        }
-        panic!("{why}: expected the pencil to be there: {is_there}");
-    }
-
-    #[test]
-    fn the_pencil_follows_a_selection_and_sleeps_while_nothing_happens() {
-        let _ = tracing_subscriber::fmt()
-            .with_env_filter("quill=debug")
-            .with_ansi(false)
-            .with_writer(std::io::stderr)
-            .try_init();
-        let mut field = TextField::open();
-        let (tx, cmds) = mpsc::channel();
-        let controller = PencilController::start_with(move |cmd| tx.send(cmd).is_ok());
-        let mut controller = controller.unwrap().expect("Windows has a pencil");
-        expect(&cmds, false, "nothing is selected");
-
-        // Asking every 120 ms would be 25 times.
-        let count = |controller: &PencilController| {
-            let before = controller.looks();
-            std::thread::sleep(Duration::from_secs(3));
-            controller.looks() - before
-        };
-        std::thread::sleep(Duration::from_secs(1));
-        let looks = count(&controller);
-        eprintln!("{looks} looks in 3 idle seconds");
-        assert!(looks < 10, "{looks} looks while nothing happens");
-
-        // Only an event can wake it up now.
-        field.select("all");
-        expect(&cmds, true, "the text is selected");
-        field.select("none");
-        expect(&cmds, false, "the selection is gone");
-        field.select("all");
-        expect(&cmds, true, "the text is selected again");
-        field.end();
-        expect(&cmds, false, "the app has ended");
-
-        let started = Instant::now();
-        controller.stop();
-        assert!(started.elapsed() < Duration::from_secs(5), "it hangs");
-    }
-}
+mod pencil;
 
 #[cfg(windows)]
 #[test]
@@ -742,7 +595,7 @@ mod linux {
     use x11rb::connection::Connection;
     use x11rb::protocol::xkb::{self, ConnectionExt as _};
     use x11rb::protocol::xproto::{
-        Atom, AtomEnum, ConnectionExt as _, CreateWindowAux, GrabMode, ModMask, Window,
+        Atom, AtomEnum, ConnectionExt as _, CreateWindowAux, GrabMode, MapState, ModMask, Window,
         WindowClass, BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT, KEY_PRESS_EVENT, KEY_RELEASE_EVENT,
         MOTION_NOTIFY_EVENT,
     };
@@ -829,7 +682,7 @@ mod linux {
             active
                 .first()
                 .copied()
-                .filter(|window| self.exists(*window))
+                .filter(|window| self.is_visible(*window))
         }
 
         /// Whether the app of `window` has made `other` as well.
@@ -846,6 +699,14 @@ mod linux {
                 AtomEnum::CARDINAL.into(),
             );
             pid.first().copied()
+        }
+
+        /// A closed window that is still named may have given its number to a
+        /// hidden one of another app.
+        fn is_visible(&self, window: Window) -> bool {
+            let request = self.conn.get_window_attributes(window).unwrap();
+            let attributes = request.reply();
+            attributes.is_ok_and(|a| a.map_state == MapState::VIEWABLE)
         }
 
         fn exists(&self, window: Window) -> bool {
@@ -1218,6 +1079,49 @@ mod linux {
         replace::restore_and_paste(" two", Some(target())).expect("second paste");
         expect_clipboard(&mut clipboard, "newer");
         editor.expect_document("One two");
+    }
+
+    /// Openbox still names a window after it was closed, and the X server may have
+    /// given its number to a hidden window of another app by then.
+    #[test]
+    fn a_hidden_window_is_not_the_active_one() {
+        use x11rb::protocol::xproto::PropMode;
+
+        let _editor = Editor::mousepad(&mut Clipboard::new().unwrap());
+        let desktop = desktop();
+        let in_front = desktop.active_window().expect("the editor is in front");
+        let hidden = desktop.conn.generate_id().unwrap();
+        let class = WindowClass::INPUT_OUTPUT;
+        let values = CreateWindowAux::new();
+        let root = desktop.root;
+        let made = desktop
+            .conn
+            .create_window(0, hidden, root, 0, 0, 1, 1, 0, class, 0, &values);
+        made.unwrap().check().unwrap();
+        let name = |window: Window| {
+            let atom = desktop.conn.intern_atom(false, b"_NET_ACTIVE_WINDOW");
+            let atom = atom.unwrap().reply().unwrap().atom;
+            let (kind, data) = (AtomEnum::WINDOW, window.to_ne_bytes());
+            let done =
+                desktop
+                    .conn
+                    .change_property(PropMode::REPLACE, root, atom, kind, 32, 1, &data);
+            done.unwrap().check().unwrap();
+        };
+
+        name(hidden);
+        let (snapshot, app) = (focus::snapshot(), context::get_active_context().app);
+        // For the next test. The window manager does it only when it changes.
+        name(in_front);
+        desktop
+            .conn
+            .destroy_window(hidden)
+            .unwrap()
+            .check()
+            .unwrap();
+        assert!(snapshot.is_none(), "{snapshot:?}");
+        assert_eq!(app, "");
+        assert!(focus::snapshot().is_some(), "the editor is still in front");
     }
 
     #[test]

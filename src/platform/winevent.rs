@@ -11,6 +11,7 @@ use anyhow::{Context, Result};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetMessageW, PeekMessageW, PostThreadMessageW, TranslateMessage,
     EVENT_OBJECT_CONTENTSCROLLED, EVENT_OBJECT_FOCUS, EVENT_OBJECT_TEXTSELECTIONCHANGED,
@@ -46,6 +47,18 @@ fn classify(event: u32) -> FocusEvent {
         EVENT_SYSTEM_FOREGROUND | EVENT_OBJECT_FOCUS => FocusEvent::FocusChanged,
         _ => FocusEvent::SelectionChanged,
     }
+}
+
+/// The time of the last input, in milliseconds since Windows has started.
+pub(super) fn last_input() -> Option<u32> {
+    let mut info = LASTINPUTINFO {
+        cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+        dwTime: 0,
+    };
+    // SAFETY: a local value that says its size.
+    unsafe { GetLastInputInfo(&mut info) }
+        .as_bool()
+        .then_some(info.dwTime)
 }
 
 /// The thread, as long as this value exists.

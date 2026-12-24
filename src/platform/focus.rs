@@ -10,6 +10,15 @@ pub fn snapshot() -> Option<FocusSnapshot> {
     imp::snapshot()
 }
 
+/// Whether a window of Quill has the foreground. Only the pencil asks, which no
+/// other system than Windows has.
+pub fn is_quill_in_front() -> bool {
+    #[cfg(windows)]
+    return imp::is_quill_in_front();
+    #[cfg(not(windows))]
+    false
+}
+
 /// Restore foreground to a previously snapshotted window. Called right before
 /// `Replace`'s Ctrl+V simulation so the paste lands in the original app.
 ///
@@ -31,8 +40,8 @@ mod imp {
     use anyhow::{bail, Result};
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::WindowsAndMessaging::{
-        BringWindowToTop, GetForegroundWindow, IsWindow, SetForegroundWindow, ShowWindow,
-        SW_RESTORE,
+        BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, IsWindow,
+        SetForegroundWindow, ShowWindow, SW_RESTORE,
     };
 
     use crate::state::FocusSnapshot;
@@ -45,6 +54,13 @@ mod imp {
         Some(FocusSnapshot {
             window: hwnd.0 as isize,
         })
+    }
+
+    pub fn is_quill_in_front() -> bool {
+        let mut pid = 0;
+        // SAFETY: without a window, the number stays 0.
+        unsafe { GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid)) };
+        pid == std::process::id()
     }
 
     /// Windows' `SetForegroundWindow` is gated by UIPI: it only succeeds when
