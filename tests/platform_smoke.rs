@@ -742,7 +742,7 @@ mod linux {
     use x11rb::connection::Connection;
     use x11rb::protocol::xkb::{self, ConnectionExt as _};
     use x11rb::protocol::xproto::{
-        Atom, AtomEnum, ConnectionExt as _, CreateWindowAux, GrabMode, ModMask, Window,
+        Atom, AtomEnum, ConnectionExt as _, CreateWindowAux, GrabMode, MapState, ModMask, Window,
         WindowClass, BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT, KEY_PRESS_EVENT, KEY_RELEASE_EVENT,
         MOTION_NOTIFY_EVENT,
     };
@@ -829,7 +829,7 @@ mod linux {
             active
                 .first()
                 .copied()
-                .filter(|window| self.exists(*window))
+                .filter(|window| self.is_visible(*window))
         }
 
         /// Whether the app of `window` has made `other` as well.
@@ -846,6 +846,14 @@ mod linux {
                 AtomEnum::CARDINAL.into(),
             );
             pid.first().copied()
+        }
+
+        /// A closed window that is still named may have given its number to a
+        /// hidden one of another app.
+        fn is_visible(&self, window: Window) -> bool {
+            let request = self.conn.get_window_attributes(window).unwrap();
+            let attributes = request.reply();
+            attributes.is_ok_and(|a| a.map_state == MapState::VIEWABLE)
         }
 
         fn exists(&self, window: Window) -> bool {
