@@ -89,6 +89,31 @@ impl FirstCopy {
     }
 }
 
+/// Fails if Quill cannot show a window here, with a message that says what to
+/// do. Only Linux can be without a desktop.
+pub fn check_desktop() -> anyhow::Result<()> {
+    #[cfg(target_os = "linux")]
+    super::linux::session::check_desktop()?;
+    Ok(())
+}
+
+/// What the user has to know about this desktop when Quill starts, if there is
+/// something that Quill cannot do. Only Linux has such desktops.
+pub fn notice(has_tray: bool) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        use super::linux::{rules, session};
+        let tray = (!has_tray).then_some(rules::NO_TRAY);
+        let parts: Vec<_> = session::notice().into_iter().chain(tray).collect();
+        (!parts.is_empty()).then(|| parts.join(" "))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = has_tray;
+        None
+    }
+}
+
 /// Call `handler` when the user opens Quill while it runs, as far as macOS
 /// tells. Call this on the main thread once the event loop runs.
 pub fn on_reopen(_handler: impl Fn() + 'static) {

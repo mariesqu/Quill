@@ -4,9 +4,8 @@ use anyhow::Result;
 
 use crate::state::FocusSnapshot;
 
-/// Snapshot the current foreground window, or `None` if this system has no
-/// backend for it yet or Quill itself is in front on macOS. Cheap; callable
-/// from any thread.
+/// Snapshot the current foreground window. `None` if it is not known, or if
+/// Quill itself is in front on macOS and Linux. Cheap; callable from any thread.
 pub fn snapshot() -> Option<FocusSnapshot> {
     imp::snapshot()
 }
@@ -15,11 +14,11 @@ pub fn snapshot() -> Option<FocusSnapshot> {
 /// `Replace`'s Ctrl+V simulation so the paste lands in the original app.
 ///
 /// `Err` means the original window may not have the foreground, so the paste
-/// may land elsewhere. On macOS the next paste then refuses to run.
+/// may land elsewhere. On macOS and Linux the next paste then refuses to run.
 ///
-/// May block for up to a second on macOS, so call it from a blocking thread;
+/// May block for up to a second there, so call it from a blocking thread;
 /// `replace::restore_and_paste` does this and the paste in one call.
-#[allow(dead_code)] // on macOS only the smoke tests, once `restore_and_paste` is used
+#[allow(dead_code)] // except on Windows only the smoke tests use it
 pub fn restore(snapshot: FocusSnapshot) -> Result<()> {
     imp::restore(snapshot)
 }
@@ -105,17 +104,22 @@ mod imp {
     }
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+/// The snapshot holds an X11 window and its process.
+#[cfg(target_os = "linux")]
 mod imp {
-    use super::*;
+    use anyhow::Result;
+
+    use crate::platform::linux::apps;
+    use crate::state::FocusSnapshot;
 
     pub fn snapshot() -> Option<FocusSnapshot> {
-        None
+        apps::snapshot().unwrap_or_else(|e| {
+            tracing::debug!("active window unavailable: {e:#}");
+            None
+        })
     }
 
-    pub fn restore(_snapshot: FocusSnapshot) -> Result<()> {
-        Err(crate::platform::unsupported(
-            "restoring the previous window",
-        ))
+    pub fn restore(snapshot: FocusSnapshot) -> Result<()> {
+        apps::bring_to_front(apps::window_of(Some(snapshot))?)
     }
 }

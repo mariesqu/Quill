@@ -53,6 +53,9 @@ fn classify_menu(event: &MenuEvent) -> Option<TrayEvent> {
 
 pub struct TrayService {
     _icon: TrayIcon,
+    /// The icon answers the desktop only while this runs.
+    #[cfg(target_os = "linux")]
+    _pump: slint::Timer,
 }
 
 impl TrayService {
@@ -75,8 +78,11 @@ impl TrayService {
     }
 
     /// Build the tray icon and menu. `icon_bytes` is typically the embedded
-    /// `TRAY_ICON_PNG` from this module — see the const below.
+    /// `TRAY_ICON_PNG` from this module — see the const below. On Linux this
+    /// fails if the libraries for it are missing.
     pub fn new(icon_bytes: &[u8]) -> Result<Self> {
+        #[cfg(target_os = "linux")]
+        let pump = super::linux::tray::start()?;
         let menu = Menu::new();
         for (item, id, label) in MENU {
             if item == TrayMenu::Quit {
@@ -96,7 +102,20 @@ impl TrayService {
             .build()
             .context("build TrayIconBuilder")?;
 
-        Ok(Self { _icon: tray })
+        Ok(Self {
+            _icon: tray,
+            #[cfg(target_os = "linux")]
+            _pump: pump,
+        })
+    }
+
+    /// Whether the desktop shows the icon. Some on Linux have no place for it,
+    /// or only once their panel has started. May take half a second there.
+    pub fn is_shown(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        return super::linux::tray::has_place();
+        #[cfg(not(target_os = "linux"))]
+        true
     }
 
     /// Drain and classify the events nobody has handled. Only for tests: the

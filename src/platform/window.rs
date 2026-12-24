@@ -2,7 +2,7 @@
 //!
 //! Every function needs the native window, which winit creates lazily: call
 //! them only after the event loop has spun and `show()` has been called. They
-//! return `Err` before that, and on systems without a backend.
+//! return `Err` before that.
 
 use anyhow::Result;
 use slint::Window;
@@ -27,9 +27,10 @@ pub fn bring_to_front(window: &Window, raise: Raise) -> Result<()> {
 }
 
 /// Give a window that was just shown the keyboard. Windows does this as part
-/// of `show()`; on macOS the app has to be activated too.
+/// of `show()`; on macOS the app has to be activated too, and on Linux the
+/// window manager has to be asked.
 pub fn focus_for_typing(_window: &Window) -> Result<()> {
-    #[cfg(target_os = "macos")]
+    #[cfg(not(windows))]
     imp::bring_to_front(_window, Raise::Show)?;
     Ok(())
 }
@@ -42,12 +43,22 @@ pub fn init_event_loop() -> Result<()> {
     Ok(())
 }
 
-/// Follow a new window's native events. Only macOS needs it: to give the
-/// focus back when Quill's last window closes and, for the overlay
-/// (`is_reference`), to keep `platform::screen`'s scale current.
+/// Follow a new window's native events. macOS needs it to give the focus back
+/// when Quill's last window closes and, for the overlay (`is_reference`), to
+/// keep `platform::screen`'s scale current. Linux needs it to end drags, and
+/// for [`enable_quit_shortcut`].
 pub fn install_hooks(_window: &Window, _is_reference: bool) {
     #[cfg(target_os = "macos")]
     imp::install_hooks(_window, _is_reference);
+    #[cfg(target_os = "linux")]
+    imp::install_hooks(_window);
+}
+
+/// Let Ctrl+Q quit Quill from its windows, for a Linux desktop without a tray
+/// and so without the menu that quits. Does nothing elsewhere.
+pub fn enable_quit_shortcut() {
+    #[cfg(target_os = "linux")]
+    imp::enable_quit_shortcut();
 }
 
 /// Start moving a frameless window with the mouse button currently held.
@@ -153,23 +164,5 @@ mod imp {
 #[cfg(target_os = "macos")]
 use crate::platform::macos::windows as imp;
 
-#[cfg(not(any(windows, target_os = "macos")))]
-mod imp {
-    use anyhow::Result;
-    use slint::Window;
-
-    use super::Raise;
-    use crate::platform::unsupported;
-
-    pub fn enable_shadow(_window: &Window) -> Result<()> {
-        Err(unsupported("the native window shadow"))
-    }
-
-    pub fn bring_to_front(_window: &Window, _raise: Raise) -> Result<()> {
-        Err(unsupported("bringing a window to the front"))
-    }
-
-    pub fn begin_drag(_window: &Window) -> Result<()> {
-        Err(unsupported("dragging a frameless window"))
-    }
-}
+#[cfg(target_os = "linux")]
+use crate::platform::linux::windows as imp;

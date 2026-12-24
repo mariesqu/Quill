@@ -549,3 +549,644 @@ mod macos {
         assert!(clipboard() == before, "the clipboard was not put back");
     }
 }
+
+/// Checks against a real X server, a window manager and real apps. They press
+/// keys and use the clipboard, so run them on a screen of their own:
+///
+/// ```bash
+/// dbus-run-session -- xvfb-run -a -s "-screen 0 1280x800x24" bash -c \
+///   'openbox & cargo test --test platform_smoke --features smoke -- --test-threads=1'
+/// ```
+///
+/// They need mousepad, featherpad, xterm and setxkbmap. Two editors, because
+/// one with GTK loses its selection when another app takes PRIMARY.
+#[cfg(target_os = "linux")]
+mod linux {
+    use std::path::{Path, PathBuf};
+    use std::process::{Child, Command, Stdio};
+    use std::sync::{mpsc, OnceLock};
+    use std::time::{Duration, Instant};
+
+    use arboard::{Clipboard, GetExtLinux, ImageData, LinuxClipboardKind, SetExtLinux};
+    use quill::platform::hotkey::{self, HotkeyService};
+    use quill::platform::{capture, context, focus, replace, screen};
+    use quill::state::FocusSnapshot;
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xkb::{self, ConnectionExt as _};
+    use x11rb::protocol::xproto::{
+        Atom, AtomEnum, ConnectionExt as _, ModMask, Window, KEY_PRESS_EVENT, KEY_RELEASE_EVENT,
+    };
+    use x11rb::protocol::xtest::ConnectionExt as _;
+    use x11rb::rust_connection::RustConnection;
+
+    const CONTROL: u32 = 0xffe3;
+    const SHIFT: u32 = 0xffe1;
+    const ALT: u32 = 0xffe9;
+    const F10: u32 = 0xffc7;
+    const RIGHT: u32 = 0xff53;
+    const SPACE: u32 = 0x20;
+
+    /// Longest wait for anything. Only a failure takes that long.
+    const LIMIT: Duration = Duration::from_secs(30);
+
+    fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+        let started = Instant::now();
+        while !done() {
+            assert!(started.elapsed() < LIMIT, "waited too long for: {what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Do `act` until it has the wanted effect: an app that has just started
+    /// may not listen yet.
+    fn repeat_until(what: &str, mut act: impl FnMut(), mut done: impl FnMut() -> bool) {
+        let started = Instant::now();
+        loop {
+            act();
+            let acted = Instant::now();
+            while acted.elapsed() < Duration::from_secs(1) {
+                if done() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(started.elapsed() < LIMIT, "waited too long for: {what}");
+        }
+    }
+
+    /// The test's own connection to the X server.
+    struct Desktop {
+        conn: RustConnection,
+        root: Window,
+    }
+
+    fn desktop() -> &'static Desktop {
+        static DESKTOP: OnceLock<Desktop> = OnceLock::new();
+        DESKTOP.get_or_init(|| {
+            let (conn, screen) = x11rb::connect(None).expect("an X server; see `mod linux`");
+            let root = conn.setup().roots[screen].root;
+            let desktop = Desktop { conn, root };
+            wait_until("a window manager", || {
+                let window = AtomEnum::WINDOW.into();
+                !desktop
+                    .numbers(root, "_NET_SUPPORTING_WM_CHECK", window)
+                    .is_empty()
+            });
+            desktop
+        })
+    }
+
+    impl Desktop {
+        fn numbers(&self, window: Window, property: &str, kind: Atom) -> Vec<u32> {
+            let atom = self.conn.intern_atom(false, property.as_bytes()).unwrap();
+            let atom = atom.reply().unwrap().atom;
+            let request = self.conn.get_property(false, window, atom, kind, 0, 64);
+            // The window may be gone.
+            let Ok(reply) = request.unwrap().reply() else {
+                return Vec::new();
+            };
+            reply.value32().map(Iterator::collect).unwrap_or_default()
+        }
+
+        fn active_window(&self) -> Option<Window> {
+            let window = AtomEnum::WINDOW.into();
+            let active = self.numbers(self.root, "_NET_ACTIVE_WINDOW", window);
+            active.first().copied().filter(|window| *window != 0)
+        }
+
+        /// What the app says itself.
+        fn active_pid(&self) -> Option<u32> {
+            let pid = self.numbers(
+                self.active_window()?,
+                "_NET_WM_PID",
+                AtomEnum::CARDINAL.into(),
+            );
+            pid.first().copied()
+        }
+
+        fn exists(&self, window: Window) -> bool {
+            let request = self.conn.get_window_attributes(window).unwrap();
+            request.reply().is_ok()
+        }
+
+        fn owner(&self, selection: &str) -> Window {
+            let atom = self.conn.intern_atom(false, selection.as_bytes()).unwrap();
+            let atom = atom.reply().unwrap().atom;
+            let owner = self.conn.get_selection_owner(atom).unwrap();
+            owner.reply().unwrap().owner
+        }
+
+        fn keycode(&self, symbol: u32) -> u8 {
+            let setup = self.conn.setup();
+            let (first, last) = (setup.min_keycode, setup.max_keycode);
+            let map = self.conn.get_keyboard_mapping(first, last - first + 1);
+            let map = map.unwrap().reply().unwrap();
+            let keys = map.keysyms.chunks(map.keysyms_per_keycode.into());
+            let mut keys = keys.zip(first..=last);
+            let key = keys.find(|(symbols, _)| symbols.first() == Some(&symbol));
+            key.unwrap_or_else(|| panic!("no key {symbol:#x}")).1
+        }
+
+        /// Press the keys one after the other, and release them.
+        fn press(&self, symbols: &[u32]) {
+            let codes: Vec<u8> = symbols.iter().map(|symbol| self.keycode(*symbol)).collect();
+            let send = |kind, code| {
+                let request = self
+                    .conn
+                    .xtest_fake_input(kind, code, 0, self.root, 0, 0, 0);
+                request.unwrap().check().unwrap();
+            };
+            for code in &codes {
+                send(KEY_PRESS_EVENT, *code);
+            }
+            for code in codes.iter().rev() {
+                send(KEY_RELEASE_EVENT, *code);
+            }
+        }
+
+        fn layout(&self) -> u8 {
+            let keyboard = u16::from(xkb::ID::USE_CORE_KBD);
+            let state = self.conn.xkb_get_state(keyboard).unwrap();
+            state.reply().unwrap().group.into()
+        }
+
+        fn lock_layout(&self, layout: u8) {
+            let keyboard = u16::from(xkb::ID::USE_CORE_KBD);
+            let none = ModMask::from(0u16);
+            let layout = xkb::Group::from(layout);
+            let request = self
+                .conn
+                .xkb_latch_lock_state(keyboard, none, none, true, layout, none, false, 0);
+            request.unwrap().check().unwrap();
+        }
+    }
+
+    fn letter(letter: char) -> u32 {
+        letter.into()
+    }
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("quill-{name}-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A program, ended when dropped.
+    struct App(Child);
+
+    impl App {
+        fn start(command: &mut Command, home: &Path) -> Self {
+            let program = command.get_program().to_owned();
+            let child = command
+                .env("HOME", home)
+                .env("XDG_CONFIG_HOME", home.join("config"))
+                .env("GSETTINGS_BACKEND", "memory")
+                .env("NO_AT_BRIDGE", "1")
+                .spawn();
+            Self(child.unwrap_or_else(|e| panic!("start {program:?}: {e}")))
+        }
+
+        fn end(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    impl Drop for App {
+        fn drop(&mut self) {
+            self.end();
+        }
+    }
+
+    const TEXT: &str = "Hello smoke";
+
+    /// An editor in front, with all of [`TEXT`] selected.
+    struct Editor {
+        app: App,
+        dir: TempDir,
+        window: Window,
+    }
+
+    impl Editor {
+        /// GTK.
+        fn mousepad(clipboard: &mut Clipboard) -> Self {
+            Self::open("mousepad", "--disable-server", clipboard)
+        }
+
+        /// Qt.
+        fn featherpad(clipboard: &mut Clipboard) -> Self {
+            Self::open("featherpad", "--standalone", clipboard)
+        }
+
+        fn open(program: &str, alone: &str, clipboard: &mut Clipboard) -> Self {
+            let desktop = desktop();
+            let dir = TempDir::new(program);
+            let document = dir.0.join("smoke.txt");
+            std::fs::write(&document, TEXT).unwrap();
+            let mut command = Command::new(program);
+            command.arg(alone).arg(&document);
+            let app = App::start(&mut command, &dir.0);
+            wait_until(&format!("the window of {program}"), || {
+                let name = context::get_active_context().app;
+                name.contains(program)
+            });
+            let window = desktop.active_window().expect("it was there just now");
+            let editor = Self { app, dir, window };
+            editor.select_all(clipboard, TEXT);
+            editor
+        }
+
+        fn select_all(&self, clipboard: &mut Clipboard, text: &str) {
+            repeat_until(
+                &format!("all of {text:?} is selected"),
+                || desktop().press(&[CONTROL, letter('a')]),
+                || primary(clipboard).as_deref() == Some(text),
+            );
+        }
+
+        /// Ctrl+S until the document has this text.
+        fn expect_document(&self, text: &str) {
+            let document = self.dir.0.join("smoke.txt");
+            let start: String = text.chars().take(40).collect();
+            repeat_until(
+                &format!("the document says {start:?}"),
+                || desktop().press(&[CONTROL, letter('s')]),
+                || std::fs::read_to_string(&document).is_ok_and(|now| now.trim_end() == text),
+            );
+        }
+    }
+
+    fn target() -> FocusSnapshot {
+        focus::snapshot().expect("an app is in front")
+    }
+
+    fn primary(clipboard: &mut Clipboard) -> Option<String> {
+        let primary = clipboard.get().clipboard(LinuxClipboardKind::Primary);
+        primary.text().ok()
+    }
+
+    /// The old content comes back a moment after a paste.
+    fn expect_clipboard(clipboard: &mut Clipboard, text: &str) {
+        let what = format!("{text:?} is on the clipboard");
+        wait_until(&what, || clipboard.get_text().ok().as_deref() == Some(text));
+    }
+
+    fn captured() -> String {
+        let captured = capture::capture_selection_blocking();
+        assert_eq!(captured.failure, None);
+        captured.text
+    }
+
+    #[test]
+    fn the_selection_is_read_without_touching_the_clipboard() {
+        let mut clipboard = Clipboard::new().unwrap();
+        clipboard.set_text("old").unwrap();
+        let _editor = Editor::mousepad(&mut clipboard);
+        let owner = desktop().owner("CLIPBOARD");
+        assert_eq!(captured(), TEXT);
+        assert_eq!(desktop().owner("CLIPBOARD"), owner, "it was borrowed");
+        assert_eq!(clipboard.get_text().unwrap(), "old");
+    }
+
+    #[test]
+    fn ctrl_c_is_used_when_primary_belongs_to_another_app() {
+        let mut clipboard = Clipboard::new().unwrap();
+        clipboard.set_text("old").unwrap();
+        let _editor = Editor::featherpad(&mut clipboard);
+        let take_primary = |clipboard: &mut Clipboard| {
+            let primary = clipboard.set().clipboard(LinuxClipboardKind::Primary);
+            primary.text("of another app").unwrap();
+        };
+        take_primary(&mut clipboard);
+        assert_eq!(captured(), TEXT);
+        // It is back when the capture returns.
+        assert_eq!(clipboard.get_text().unwrap(), "old");
+
+        // Nothing is selected.
+        desktop().press(&[RIGHT]);
+        take_primary(&mut clipboard);
+        assert_eq!(captured(), "");
+        assert_eq!(clipboard.get_text().unwrap(), "old");
+    }
+
+    #[test]
+    fn a_text_is_replaced_and_the_old_clipboard_comes_back() {
+        let mut clipboard = Clipboard::new().unwrap();
+        clipboard.set_text("old").unwrap();
+        let editor = Editor::mousepad(&mut clipboard);
+        replace::restore_and_paste("Pasted by Quill", Some(target())).expect("paste");
+        expect_clipboard(&mut clipboard, "old");
+        editor.expect_document("Pasted by Quill");
+
+        // Longer than one answer of the X server, and not only Latin letters.
+        let long = "Größe → 12 €.\n".repeat(20_000);
+        let long = long.trim_end();
+        editor.select_all(&mut clipboard, "Pasted by Quill");
+        replace::restore_and_paste(long, Some(target())).expect("paste a long text");
+        expect_clipboard(&mut clipboard, "old");
+        editor.expect_document(long);
+    }
+
+    #[test]
+    fn an_image_on_the_clipboard_survives() {
+        let mut clipboard = Clipboard::new().unwrap();
+        let pixels: Vec<u8> = (0..4 * 4 * 4u8).map(|n| n | 0x80).collect();
+        let image = ImageData {
+            width: 4,
+            height: 4,
+            bytes: pixels.clone().into(),
+        };
+        let editor = Editor::mousepad(&mut clipboard);
+        clipboard.set_image(image).unwrap();
+        // As the X server has it, which may differ from `pixels` in nothing.
+        let before = clipboard.get_image().unwrap().bytes.into_owned();
+        assert_eq!(before, pixels);
+        replace::restore_and_paste("Pasted by Quill", Some(target())).expect("paste");
+        wait_until("the image is back", || {
+            let image = clipboard.get_image();
+            image.is_ok_and(|image| *image.bytes == before[..])
+        });
+        editor.expect_document("Pasted by Quill");
+    }
+
+    #[test]
+    fn what_the_user_copies_meanwhile_stays() {
+        let mut clipboard = Clipboard::new().unwrap();
+        clipboard.set_text("old").unwrap();
+        let editor = Editor::mousepad(&mut clipboard);
+        replace::restore_and_paste("One", Some(target())).expect("first paste");
+        // Before the old content is back.
+        clipboard.set_text("newer").unwrap();
+        // The second paste brings back what it finds. That would be "old" if
+        // the first one had put it over the new content.
+        replace::restore_and_paste(" two", Some(target())).expect("second paste");
+        expect_clipboard(&mut clipboard, "newer");
+        editor.expect_document("One two");
+    }
+
+    #[test]
+    fn nothing_is_pasted_when_the_window_is_gone() {
+        let mut clipboard = Clipboard::new().unwrap();
+        clipboard.set_text("old").unwrap();
+        let mut editor = Editor::mousepad(&mut clipboard);
+        let target = target();
+        editor.app.end();
+        wait_until("the window is gone", || !desktop().exists(editor.window));
+        let owner = desktop().owner("CLIPBOARD");
+        let error = replace::restore_and_paste("Nowhere", Some(target)).unwrap_err();
+        assert!(error.to_string().contains("is closed"), "{error}");
+        let error = replace::restore_and_paste("Nowhere", None).unwrap_err();
+        assert!(error.to_string().contains("does not know"), "{error}");
+        assert_eq!(desktop().owner("CLIPBOARD"), owner);
+        assert_eq!(clipboard.get_text().unwrap(), "old");
+    }
+
+    /// xterm does not know Ctrl+Shift+V, so it stands for an app that ignores
+    /// a paste as well.
+    #[test]
+    fn a_terminal_never_gets_ctrl_c() {
+        let mut clipboard = Clipboard::new().unwrap();
+        clipboard.set_text("old").unwrap();
+        let dir = TempDir::new("xterm");
+        let (ready, typed) = (dir.0.join("ready"), dir.0.join("typed"));
+        // Every key arrives as it is, also Ctrl+C.
+        let script = format!(
+            "stty raw -echo; echo > '{}'; exec cat > '{}'",
+            ready.display(),
+            typed.display()
+        );
+        let mut command = Command::new("xterm");
+        command.args(["-e", "sh", "-c", &script]);
+        let _xterm = App::start(&mut command, &dir.0);
+        wait_until("xterm", || {
+            ready.exists() && context::get_active_context().app.contains("xterm")
+        });
+        assert_eq!(captured(), "", "nothing is selected");
+        // What Quill has pressed would come first.
+        repeat_until(
+            "a key arrives in xterm",
+            || desktop().press(&[letter('q')]),
+            || std::fs::read(&typed).is_ok_and(|typed| !typed.is_empty()),
+        );
+        assert_eq!(std::fs::read(&typed).unwrap()[0], b'q');
+
+        let error = replace::restore_and_paste("ignored", Some(target())).unwrap_err();
+        assert!(error.to_string().contains("did not take"), "{error}");
+        expect_clipboard(&mut clipboard, "old");
+    }
+
+    /// English and Russian, back to English when dropped.
+    struct Layouts;
+
+    impl Layouts {
+        fn set(layouts: &str) {
+            let done = Command::new("setxkbmap")
+                .args(["-layout", layouts])
+                .status();
+            assert!(done.expect("start setxkbmap").success());
+        }
+
+        fn english_and_russian() -> Self {
+            let keyboard = desktop().conn.xkb_use_extension(1, 0).unwrap();
+            assert!(keyboard.reply().unwrap().supported);
+            Self::set("us,ru");
+            Self
+        }
+    }
+
+    impl Drop for Layouts {
+        fn drop(&mut self) {
+            desktop().lock_layout(0);
+            Self::set("us");
+        }
+    }
+
+    #[test]
+    fn copy_and_paste_work_while_the_keyboard_is_russian() {
+        let mut clipboard = Clipboard::new().unwrap();
+        clipboard.set_text("old").unwrap();
+        let layouts = Layouts::english_and_russian();
+        let editor = Editor::featherpad(&mut clipboard);
+        let primary = clipboard.set().clipboard(LinuxClipboardKind::Primary);
+        primary.text("of another app").unwrap();
+        desktop().lock_layout(1);
+        assert_eq!(captured(), TEXT);
+        replace::restore_and_paste("Pasted by Quill", Some(target())).expect("paste");
+        assert_eq!(desktop().layout(), 1, "it is Russian again");
+        drop(layouts);
+        editor.expect_document("Pasted by Quill");
+    }
+
+    #[test]
+    fn a_window_comes_back_to_the_front_before_a_paste() {
+        let mut clipboard = Clipboard::new().unwrap();
+        let editor = Editor::mousepad(&mut clipboard);
+        let target = target();
+        let _other = Editor::featherpad(&mut clipboard);
+        assert_ne!(desktop().active_window(), Some(editor.window));
+        replace::restore_and_paste("Pasted by Quill", Some(target)).expect("paste");
+        assert_eq!(desktop().active_window(), Some(editor.window));
+        editor.expect_document("Pasted by Quill");
+
+        let area = screen::work_area_for_foreground().expect("a work area");
+        assert!(area.width() > 0 && area.height() > 0, "{area:?}");
+        assert!(screen::cursor_position().is_some());
+    }
+
+    #[test]
+    fn the_shortcut_is_received_and_a_taken_one_is_noticed() {
+        desktop();
+        let (tx, pressed) = mpsc::channel();
+        hotkey::on_press(move || {
+            let _ = tx.send(());
+        });
+        let mut service = HotkeyService::new().unwrap();
+        service.register("Ctrl+Alt+F10").unwrap();
+        for n in 1..=3 {
+            desktop().press(&[CONTROL, ALT, F10]);
+            let received = pressed.recv_timeout(LIMIT);
+            received.unwrap_or_else(|e| panic!("press {n} was not received: {e}"));
+            // As a finger does. Without a pause it is the repeat of a held key.
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(pressed.try_recv().is_err(), "once per press");
+
+        let mut other = HotkeyService::new().unwrap();
+        let error = other.register("Ctrl+Alt+F10").unwrap_err();
+        assert_eq!(error, "Another app uses it. Choose another one.");
+        service.unregister();
+        other.register("Ctrl+Alt+F10").expect("it is free again");
+    }
+
+    // ── Quill itself ────────────────────────────────────────────────────────
+
+    /// A home directory in which Quill can be used and is not new.
+    fn quill_home(name: &str) -> TempDir {
+        let home = TempDir::new(name);
+        let config = home.0.join(".quill/config");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(config.join("user.yaml"), "provider: ollama\n").unwrap();
+        std::fs::write(config.join("welcomed"), "").unwrap();
+        home
+    }
+
+    fn quill(home: &TempDir) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_quill"));
+        command.current_dir(&home.0);
+        command
+    }
+
+    fn log(home: &TempDir) -> String {
+        std::fs::read_dir(home.0.join(".quill"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("quill.log"))
+            .map(|e| std::fs::read_to_string(e.path()).unwrap_or_default())
+            .collect()
+    }
+
+    /// Wait for a line in Quill's log. Shows the log if Quill ends before.
+    fn wait_for_log(quill: &mut App, home: &TempDir, line: &str) {
+        let started = Instant::now();
+        while !log(home).contains(line) {
+            let ended = quill.0.try_wait().unwrap();
+            assert!(
+                ended.is_none() && started.elapsed() < LIMIT,
+                "no {line:?} in the log; ended: {ended:?}\n{}",
+                log(home)
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn quill_works_on_a_desktop_without_a_tray() {
+        let mut clipboard = Clipboard::new().unwrap();
+        desktop();
+        let home = quill_home("boot");
+        let mut quill_app = App::start(&mut quill(&home), &home.0);
+        let pid = Some(quill_app.0.id());
+        wait_for_log(&mut quill_app, &home, "overlay hotkey registered");
+        // The window that says how to reach Quill.
+        wait_for_log(&mut quill_app, &home, "open Quill again");
+        wait_until("the workspace is in front", || {
+            desktop().active_pid() == pid
+        });
+
+        // The shortcut in another app opens the card with the text.
+        let editor = Editor::mousepad(&mut clipboard);
+        desktop().press(&[CONTROL, SHIFT, SPACE]);
+        let length = format!("captured_len={}", TEXT.len());
+        wait_for_log(&mut quill_app, &home, &length);
+        wait_until("the card is in front", || desktop().active_pid() == pid);
+        drop(editor);
+
+        // Quill is started again, which shows the workspace.
+        let mut second = App::start(&mut quill(&home), &home.0);
+        wait_until("the second copy ends", || {
+            second.0.try_wait().unwrap().is_some()
+        });
+        assert!(second.0.wait().unwrap().success());
+        wait_for_log(&mut quill_app, &home, "Quill was started again");
+
+        repeat_until(
+            "Ctrl+Q ends Quill",
+            || {
+                if desktop().active_pid() == pid {
+                    desktop().press(&[CONTROL, letter('q')]);
+                }
+            },
+            || quill_app.0.try_wait().unwrap().is_some(),
+        );
+        let status = quill_app.0.wait().unwrap();
+        assert!(status.success(), "{status}\n{}", log(&home));
+        assert!(log(&home).contains("clipboard closed"), "{}", log(&home));
+    }
+
+    #[test]
+    fn quill_says_what_it_cannot_do_on_wayland() {
+        desktop();
+        let home = quill_home("wayland");
+        let mut command = quill(&home);
+        // The X server is there for old apps only.
+        command.env("XDG_SESSION_TYPE", "wayland");
+        let mut quill_app = App::start(&mut command, &home.0);
+        wait_for_log(&mut quill_app, &home, "choose an X11 (Xorg) session");
+        let pid = Some(quill_app.0.id());
+        wait_until("the workspace is in front", || {
+            desktop().active_pid() == pid
+        });
+        assert!(!log(&home).contains("overlay hotkey registered"));
+    }
+
+    #[test]
+    fn quill_ends_with_a_message_where_no_desktop_is() {
+        // None at all, and one that does not answer.
+        for display in [None, Some(":4242")] {
+            let home = quill_home("no-display");
+            let mut command = quill(&home);
+            command.env_remove("DISPLAY").env_remove("WAYLAND_DISPLAY");
+            command.envs(display.map(|display| ("DISPLAY", display)));
+            command.stderr(Stdio::piped());
+            let mut quill_app = App::start(&mut command, &home.0);
+            wait_until("Quill ends", || quill_app.0.try_wait().unwrap().is_some());
+            // A crash has a signal instead of a code.
+            assert_eq!(quill_app.0.wait().unwrap().code(), Some(1), "{display:?}");
+            let mut stderr = quill_app.0.stderr.take().unwrap();
+            let said = std::io::read_to_string(&mut stderr).unwrap();
+            assert!(said.contains("needs a graphical desktop"), "{said}");
+            assert!(!said.contains("panicked"), "{said}");
+        }
+    }
+}

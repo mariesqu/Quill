@@ -1,7 +1,7 @@
-//! Simulated copy / paste keystrokes. macOS uses `platform::macos::keys`
-//! instead and compiles only the key sequence, for its tests.
+//! Simulated copy / paste keystrokes on Windows. The other systems have their
+//! own `keys`, and compile only the key sequence here, for its tests.
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
 pub(crate) use system::{simulate_copy, simulate_paste};
 
 /// One key event of a shortcut with Control.
@@ -32,7 +32,7 @@ fn send_shortcut<T>(
     with_control(|step| send(connection, step))
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
 mod system {
     use std::sync::{LazyLock, Mutex};
 

@@ -140,48 +140,12 @@ fn detect_active_app() -> String {
 
 #[cfg(target_os = "linux")]
 fn detect_active_app() -> String {
-    // Mirror the Windows strategy: resolve to the PROCESS NAME, never the
-    // window title. A Firefox tab titled "How to use Outlook — Firefox" would
-    // otherwise false-match both `outlook` and `firefox` in APP_MAP.
-    //
-    // 1. Ask xdotool for the active window's pid.
-    // 2. Read /proc/<pid>/comm for the process image name (stable, short).
-    // 3. Only if /proc isn't available, fall back to xdotool window name.
-    let pid_out = std::process::Command::new("xdotool")
-        .args(["getactivewindow", "getwindowpid"])
-        .output();
-    if let Ok(pid_result) = pid_out {
-        let pid_str = String::from_utf8_lossy(&pid_result.stdout)
-            .trim()
-            .to_string();
-        if let Ok(pid) = pid_str.parse::<u32>() {
-            let comm_path = format!("/proc/{pid}/comm");
-            if let Ok(name) = std::fs::read_to_string(&comm_path) {
-                let trimmed = name.trim();
-                if !trimmed.is_empty() {
-                    return trimmed.to_string();
-                }
-            }
-        }
-    }
-
-    // Last-resort fallback: xdotool's window name. Better than nothing if
-    // /proc is unavailable (e.g. flatpak sandbox).
-    let name_out = std::process::Command::new("xdotool")
-        .args(["getactivewindow", "getwindowname"])
-        .output();
-    if let Ok(o) = name_out {
-        let name = String::from_utf8_lossy(&o.stdout).trim().to_string();
-        if !name.is_empty() {
-            return name;
-        }
-    }
-    String::new()
-}
-
-#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
-fn detect_active_app() -> String {
-    String::new()
+    // The name of the app, never the title of the window: a tab "How to use
+    // Outlook" would match two entries of APP_MAP.
+    crate::platform::linux::apps::active_name().unwrap_or_else(|e| {
+        tracing::debug!("active app unavailable: {e:#}");
+        String::new()
+    })
 }
 
 // ---------------------------------------------------------------------------
