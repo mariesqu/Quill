@@ -14,6 +14,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Added
 
 - **macOS:** selection, replacing, menu bar, permission guidance, and `scripts/macos/bundle.sh` to build `Quill.app`.
+- **Linux with X11:** selection, replacing, tray and shortcut. On Wayland only the window works, and Quill says so.
 - **Fix Grammar shows every change.** Each one can be undone before replacing.
 - A new, quieter design in light and dark, with larger and more legible type. The history can be searched, and the voice has its own page.
 - Saved settings count at once, without a restart. Opening Quill again shows its window.

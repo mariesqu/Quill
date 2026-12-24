@@ -29,7 +29,7 @@ You can also run two actions in one go (**Fix → Formal**, **Fix → Translate*
 3. **Choose an action.** The answer appears as it is written.
 4. **Press Replace** to put it in place of your text, or Copy to use it somewhere else.
 
-Your text stays as it is until you press Replace. Quill waits in the menu bar (Mac) or next to the clock (Windows). Closing its window doesn't end it; choose **Quit Quill** in the feather menu for that.
+Your text stays as it is until you press Replace. Quill waits in the menu bar (Mac) or next to the clock (Windows and Linux). Closing its window doesn't end it; choose **Quit Quill** in the feather menu for that.
 
 ## The workspace
 
@@ -50,9 +50,12 @@ Open Quill again, or choose **Open workspace** in the feather menu, for a full w
 |---|---|
 | **macOS** 12 or later | Works, tried by hand on macOS 27. No download yet: [build it](#build-and-run) |
 | **Windows** 10 and 11 | The [1.0.0 installer](https://github.com/mariesqu/Quill/releases/latest) has the earlier design. The version described here passes the automatic tests, but has not been tried by hand yet: [build it](#build-and-run) |
-| **Linux** | Not usable yet. It can't read the selected text or paste the result |
+| **Linux** with X11 | Works in automatic tests with real editors, but has not been tried by hand on a full desktop yet: [build it](#build-and-run) |
+| **Linux** with Wayland | Only the window works: paste a text there and copy the result. The shortcut, reading and pasting need X11 |
 
 **On a Mac,** the first press of the shortcut makes macOS ask for permission, because Quill has to read the selected text and paste the result. Turn on Quill under **System Settings > Privacy & Security > Accessibility**. macOS 27 calls that page **Device Control and Data Access**.
+
+**On Linux,** Wayland keeps apps from reading and typing in other apps' windows. Ubuntu and Fedora use it by default, and some systems no longer offer X11. Quill tells you when it starts. On a desktop without a tray, `Ctrl+Q` in a Quill window quits. A terminal inside an editor, such as the one in VS Code, can't be told apart from the editor: the shortcut presses `Ctrl+C` there, which can stop a running program.
 
 ## Choose your AI
 
@@ -81,7 +84,13 @@ Quill is one Rust program with a [Slint](https://slint.dev) interface. There is 
 
 ### Build and run
 
-You need [Rust](https://rustup.rs) 1.95 or later, and the Xcode Command Line Tools (macOS) or the Microsoft C++ Build Tools (Windows).
+You need [Rust](https://rustup.rs) 1.95 or later, and the Xcode Command Line Tools (macOS), the Microsoft C++ Build Tools (Windows), or these packages (Ubuntu and Debian):
+
+```bash
+sudo apt install build-essential pkg-config libgtk-3-dev libayatana-appindicator3-dev libssl-dev libfontconfig1-dev libfreetype-dev
+```
+
+Then:
 
 ```bash
 git clone https://github.com/mariesqu/Quill
@@ -92,6 +101,7 @@ scripts/macos/bundle.sh
 open target/macos/Quill.app
 
 # Windows: builds target\release\quill.exe
+# Linux: builds target/release/quill
 cargo build --release
 ```
 
@@ -123,6 +133,7 @@ GitHub runs these on Windows, macOS and Linux for every pull request.
 | Card | `Esc` | Stop the answer, or close the card |
 | Workspace | `Ctrl+Enter` | Run |
 | Workspace | `Esc` | Close the window; Quill keeps running |
+| Linux without a tray | `Ctrl+Q` | Quit Quill |
 
 ### Find your way
 

@@ -32,7 +32,7 @@ pub const NO_DISPLAY: &str = "Quill needs a graphical desktop, and there is none
      Start it from your desktop, not from a text console or over SSH.";
 /// Shown when Quill starts.
 pub const ON_WAYLAND: &str = "This is a Wayland session, where Quill cannot see the shortcut, \
-     read selected text or paste. For that, log out and choose an X11 (Xorg) session. \
+     read selected text or paste. For that, log out and choose an X11 (Xorg) session, if your system has one. \
      Here you can paste a text into Write and copy the result.";
 pub const NO_TRAY: &str = "This desktop shows no Quill icon. To see this window again, open \
      Quill again. To quit, press Ctrl+Q here.";

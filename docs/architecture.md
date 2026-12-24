@@ -36,16 +36,16 @@ One Rust program. The interface, the logic and the system calls share one proces
 
 ## What each system uses
 
-| | macOS (`src/platform/macos/`) | Windows |
-|---|---|---|
-| Reading the selection | Accessibility API, otherwise a simulated Cmd+C | UI Automation, otherwise a simulated Ctrl+C |
-| Pasting | Clipboard and Cmd+V | Clipboard and Ctrl+V |
-| Permission | Accessibility | none |
-| Pencil next to the text field | no, showing it would take the keyboard away | yes |
+| | macOS (`src/platform/macos/`) | Windows | Linux, X11 (`src/platform/linux/`) |
+|---|---|---|---|
+| Reading the selection | Accessibility API, otherwise a simulated Cmd+C | UI Automation, otherwise a simulated Ctrl+C | Simulated Ctrl+C; in a terminal the PRIMARY selection |
+| Pasting | Clipboard and Cmd+V | Clipboard and Ctrl+V | Clipboard and Ctrl+V; in a terminal Ctrl+Shift+V |
+| Permission | Accessibility | none | none |
+| Pencil next to the text field | no, showing it would take the keyboard away | yes | no |
 
 If macOS or Windows can't read the selection directly (often in browsers and Electron apps), Quill copies it and puts the clipboard back afterwards.
 
-On **Linux** the parts for selection, focus and window placement return "not supported yet". The code is compiled and tested there, so that it stays possible.
+On **Linux** one thread owns the connection to the X server and the clipboard, because the clipboard there belongs to a running program and not to the system. The PRIMARY selection is not used outside terminals: an app can keep an old one, and Replace would then overwrite the wrong text. On Wayland none of this is possible, and Quill says so. `src/platform/linux/rules.rs` has the decisions, which are tested on every system.
 
 ## Threads
 
