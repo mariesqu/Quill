@@ -111,7 +111,7 @@ fn capture() -> Result<Option<String>> {
     }
     let copy = move || {
         check(target)?;
-        keys::send(Shortcut::Copy)
+        keys::send(Shortcut::Copy).map_err(|failed| failed.error)
     };
     run(move |server| server.capture(target, copy))
 }

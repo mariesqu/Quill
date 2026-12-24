@@ -20,7 +20,6 @@ use crate::core::config::load_config;
 use crate::core::modes::load_modes;
 use crate::engine::Engine;
 use crate::platform::capture::Capture;
-use crate::platform::caret::{CaretHookService, FocusEvent};
 use crate::platform::context::Context as ContextImpl;
 use crate::platform::hotkey::{self, HotkeyService};
 use crate::platform::launch;
@@ -137,7 +136,7 @@ fn main() -> Result<()> {
         let workspace = workspace.as_weak();
         let engine = engine.clone();
         hotkey::on_lost(move |message| {
-            summon_workspace(workspace.clone(), Some("settings".into()));
+            summon_workspace(workspace.clone(), &engine, Some("settings".into()));
             warn(&engine, message);
         });
     }
@@ -146,9 +145,10 @@ fn main() -> Result<()> {
     // run failed.
     {
         let workspace = workspace.as_weak();
+        let engine = engine.clone();
         overlay
             .global::<ui::CardBridge>()
-            .on_open_workspace(move |tab| summon_workspace(workspace.clone(), Some(tab)));
+            .on_open_workspace(move |tab| summon_workspace(workspace.clone(), &engine, Some(tab)));
     }
 
     // Pre-load history so the History tab is populated on first open.
@@ -194,19 +194,12 @@ fn main() -> Result<()> {
     // focuses an editable text control. Clicking it triggers the same flow
     // as the global hotkey.
     let pencil = pencil_window::build()?;
-    let (caret_tx, caret_rx) = std::sync::mpsc::channel::<FocusEvent>();
-    let _caret_service = CaretHookService::start(caret_tx).context("start caret hook service")?;
-    // Without focus events the pencil can never appear, so don't start the
-    // worker thread and timer that would poll for it.
-    let (_pencil_controller, _pencil_proximity_timer) = if _caret_service.is_some() {
-        (
-            Some(PencilController::start(&pencil, caret_rx)),
-            Some(pencil_window::install_proximity_toggle(&pencil)),
-        )
-    } else {
+    // It follows the selections of the user with threads of its own, which sleep
+    // while nothing happens.
+    let pencil_controller = PencilController::start(&pencil).context("start caret hook service")?;
+    if pencil_controller.is_none() {
         tracing::info!("pencil indicator disabled: no caret tracking on this system yet");
-        (None, None)
-    };
+    }
 
     // Pencil click → trigger the same flow as the hotkey. We capture the
     // foreground window here on the Slint main thread BEFORE hopping to
@@ -278,9 +271,10 @@ fn main() -> Result<()> {
     // Opening Quill again shows the workspace.
     let second_starts = {
         let workspace = workspace.as_weak();
+        let engine = engine.clone();
         first_copy.on_second(&rt_handle, move || {
             tracing::info!("Quill was started again");
-            summon_workspace(workspace.clone(), None);
+            summon_workspace(workspace.clone(), &engine, None);
         })
     };
 
@@ -293,18 +287,17 @@ fn main() -> Result<()> {
         let is_usable = crate::core::config::config_is_usable(&config);
         let tray = Rc::clone(&_tray);
         slint::Timer::single_shot(std::time::Duration::ZERO, move || {
-            let again = workspace.clone();
+            let again = (workspace.clone(), engine.clone());
             launch::on_reopen(move || {
                 tracing::info!("Quill was opened again");
-                summon_workspace(again.clone(), None);
+                summon_workspace(again.0.clone(), &again.1, None);
             });
 
             let at_login = launch::started_at_login();
             let can_be_used = is_usable && shortcuts.borrow().current().is_some();
             let is_new = engine.welcome_is_due();
             let mut tab = workspace_window::tab_at_start(at_login, can_be_used, is_new);
-            // Not about the tray: a panel may be starting together with Quill.
-            let notice = launch::notice(true).filter(|_| !at_login);
+            let notice = launch::notice_at_start(at_login);
             if notice.is_some() && is_usable {
                 tab = Some("write");
             }
@@ -313,7 +306,7 @@ fn main() -> Result<()> {
                 if can_be_used {
                     engine.emit(UiEvent::Ready);
                 }
-                summon_workspace(workspace.clone(), Some(tab.into()));
+                summon_workspace(workspace.clone(), &engine, Some(tab.into()));
             }
             // After the window, because a hidden one shows no message.
             if let Some(message) = notice {
@@ -351,33 +344,17 @@ fn main() -> Result<()> {
         return Err(e);
     }
 
-    // Shutdown order matters, and this is the SPECIFIC real bug we fix:
-    //
-    // `_pencil_controller` is a `PencilController` whose worker thread
-    // blocks on `caret_rx.blocking_recv()`. That `rx` only sees `None`
-    // (and thus the thread only exits) once EVERY sender is dropped. The
-    // matching sender is held inside `_caret_service`'s hook thread local.
-    // If `_pencil_controller` drops BEFORE `_caret_service`, its `Drop`
-    // calls `thread.join()` on a worker still parked on `blocking_recv`
-    // with a live sender — join blocks forever and main never returns.
-    //
-    // Natural drop order (reverse declaration) would run
-    // `_pencil_controller` BEFORE `_caret_service`, so we explicitly drop
-    // in the correct order here.
-    //
-    // We also drop the hotkey and `_pencil_proximity_timer` first so no
-    // callback fires during teardown and touches a half-dead window weak.
+    // Shutdown order matters. The hotkey and the pencil's threads end first, so
+    // that no callback fires during teardown and touches a half-dead window weak.
     // Then tray, then the Slint windows (releasing every `slint::Weak` held by tokio
     // tasks), then the tokio runtime.
     //
     // Dropping the runtime stops async tasks at their next await, but waits
     // for blocking ones, such as a history save or a paste. A paste can take a
     // second or two; the clipboard is already back by then, see above.
-    tracing::info!("Quill exit — explicit drop order to avoid caret/pencil join hang");
+    tracing::info!("Quill exit");
     shortcuts.borrow_mut().unregister();
-    drop(_pencil_proximity_timer);
-    drop(_caret_service);
-    drop(_pencil_controller);
+    drop(pencil_controller);
     drop(_tray.take());
     drop(overlay);
     drop(workspace);
@@ -472,11 +449,14 @@ fn new_shortcuts(engine: Engine, rt: tokio::runtime::Handle) -> Result<HotkeySer
 
 /// Bring the workspace on-screen from anywhere, optionally
 /// switching its active tab. Safe to call from any thread — the actual
-/// work is posted onto the Slint event loop.
+/// work is posted onto the Slint event loop. Also says what the user was not
+/// told at login.
 fn summon_workspace(
     workspace_weak: slint::Weak<ui::WorkspaceWindow>,
+    engine: &Engine,
     focus_tab: Option<slint::SharedString>,
 ) {
+    let engine = engine.clone();
     let _ = slint::invoke_from_event_loop(move || {
         let Some(window) = workspace_weak.upgrade() else {
             return;
@@ -487,6 +467,10 @@ fn summon_workspace(
         let _ = window.show();
         crate::ui::workspace_window::reapply_visual_treatment(&window);
         crate::ui::workspace_window::bring_to_front(&window);
+        // After the window, because a hidden one shows no message.
+        if let Some(message) = launch::notice_on_open() {
+            warn(&engine, message);
+        }
     });
 }
 
@@ -497,7 +481,8 @@ fn summon_workspace(
 /// hotkey fires Replace into the wrong app) and emit a ShowOverlay event
 /// with empty text and no anchor. The event pump's existing ShowOverlay
 /// handler centers the overlay, shows it, and broadcasts the clean state
-/// into both windows' AppBridges (not just the overlay's own).
+/// into both windows' AppBridges (not just the overlay's own). What the user
+/// was not told at login follows, for the open card.
 fn summon_overlay(engine: Engine, state: Arc<Mutex<AppState>>) {
     // Align with the hotkey-summon path: wipe the previous capture's
     // per-session state entirely before showing a blank scratch overlay.
@@ -514,6 +499,9 @@ fn summon_overlay(engine: Engine, state: Arc<Mutex<AppState>>) {
         suggestion: None,
         anchor_rect: None,
     });
+    if let Some(message) = launch::notice_on_open() {
+        warn(&engine, message);
+    }
 }
 
 // ── Tray ──────────────────────────────────────────────────────────────────────
@@ -555,7 +543,7 @@ fn look_for_tray(
             tracing::info!(tells, "this desktop has no tray");
             crate::platform::window::enable_quit_shortcut(true);
             if let Some(message) = launch::notice(false).filter(|_| tells) {
-                summon_workspace(workspace.clone(), None);
+                summon_workspace(workspace.clone(), &engine, None);
                 warn(&engine, message.clone());
                 told = Some(message);
             }
@@ -599,7 +587,7 @@ fn build_tray(
         match event {
             // Left-click the tray icon → open the workspace, the most
             // productive surface.
-            TrayEvent::IconClicked => summon_workspace(workspace.clone(), None),
+            TrayEvent::IconClicked => summon_workspace(workspace.clone(), &engine, None),
             TrayEvent::MenuItem(TrayMenu::Quit) => {
                 let _ = slint::invoke_from_event_loop(|| {
                     let _ = slint::quit_event_loop();
@@ -609,10 +597,10 @@ fn build_tray(
                 summon_overlay(engine.clone(), Arc::clone(&state));
             }
             TrayEvent::MenuItem(TrayMenu::Workspace) => {
-                summon_workspace(workspace.clone(), Some("write".into()));
+                summon_workspace(workspace.clone(), &engine, Some("write".into()));
             }
             TrayEvent::MenuItem(TrayMenu::Settings) => {
-                summon_workspace(workspace.clone(), Some("settings".into()));
+                summon_workspace(workspace.clone(), &engine, Some("settings".into()));
             }
         }
     });

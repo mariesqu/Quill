@@ -55,7 +55,7 @@ Open Quill again, or choose **Open workspace** in the feather menu, for a full w
 
 **On a Mac,** the first press of the shortcut makes macOS ask for permission, because Quill has to read the selected text and paste the result. Turn on Quill under **System Settings > Privacy & Security > Accessibility**. macOS 27 calls that page **Device Control and Data Access**.
 
-**On Linux,** Wayland keeps apps from reading and typing in other apps' windows. Ubuntu and Fedora use it by default, and some systems no longer offer X11. Quill tells you when it starts. On a desktop without a tray, `Ctrl+Q` in a Quill window quits. A terminal inside an editor, such as the one in VS Code, can't be told apart from the editor: the shortcut presses `Ctrl+C` there, which can stop a running program.
+**On Linux,** Wayland keeps apps from reading and typing in other apps' windows. Ubuntu and Fedora use it by default, and some systems no longer offer X11. Quill tells you when its window opens. On a desktop without a tray, `Ctrl+Q` in a Quill window quits. A terminal inside an editor, such as the one in VS Code, can't be told apart from the editor: the shortcut presses `Ctrl+C` there, which can stop a running program.
 
 ## Choose your AI
 

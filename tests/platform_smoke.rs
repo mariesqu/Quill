@@ -102,8 +102,161 @@ fn caret_hook_service_starts_and_stops() {
     }
     println!("smoke: caret hook received {received} event(s) in 200ms");
 
+    // It sleeps until there is an event, and `stop` has to wake it up.
+    let started = std::time::Instant::now();
     service.stop();
-    std::thread::sleep(Duration::from_millis(50));
+    assert!(started.elapsed() < Duration::from_secs(2));
+    service.stop();
+}
+
+/// The pencil and the real UI Automation, with a text field of another program.
+/// It takes the focus for a few seconds.
+#[cfg(windows)]
+mod pencil {
+    use std::path::PathBuf;
+    use std::process::{Child, Command};
+    use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+    use std::time::{Duration, Instant};
+
+    use quill::platform::context;
+    use quill::ui::pencil_controller::{PencilCmd, PencilController};
+
+    /// Longest wait for the other program. Only a failure takes that long.
+    const LIMIT: Duration = Duration::from_secs(60);
+    /// The same for the pencil.
+    const PENCIL_LIMIT: Duration = Duration::from_secs(5);
+
+    /// Selects everything or nothing in its text field, as a file says.
+    const SCRIPT: &str = r#"
+Add-Type -AssemblyName System.Windows.Forms
+$form = New-Object System.Windows.Forms.Form
+$form.Text = 'Quill smoke'
+$form.TopMost = $true
+$box = New-Object System.Windows.Forms.TextBox
+$box.Multiline = $true
+$box.Dock = 'Fill'
+$box.Text = 'Hello smoke'
+$form.Controls.Add($box)
+$script:last = 'none'
+$timer = New-Object System.Windows.Forms.Timer
+$timer.Interval = 50
+$timer.Add_Tick({
+    if (-not $box.Focused) { $form.Activate(); [void]$box.Focus() }
+    $now = [string](Get-Content -LiteralPath $env:QUILL_SMOKE_SELECT -ErrorAction SilentlyContinue)
+    if ($now -ne $script:last -and ($now -eq 'all' -or $now -eq 'none')) {
+        $script:last = $now
+        if ($now -eq 'all') { $box.SelectAll() } else { $box.Select(0, 0) }
+    }
+})
+$form.Add_Shown({ $box.Select(0, 0); $timer.Start() })
+[void]$form.ShowDialog()
+"#;
+
+    struct TextField {
+        program: Child,
+        dir: PathBuf,
+    }
+
+    impl TextField {
+        fn open() -> Self {
+            let dir = std::env::temp_dir().join(format!("quill-pencil-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let script = dir.join("field.ps1");
+            std::fs::write(&script, SCRIPT).unwrap();
+            let program = Command::new("powershell.exe")
+                .args(["-NoProfile", "-STA", "-ExecutionPolicy", "Bypass", "-File"])
+                .arg(&script)
+                .env("QUILL_SMOKE_SELECT", dir.join("select"))
+                .spawn()
+                .expect("start powershell");
+            let mut field = Self { program, dir };
+            let started = Instant::now();
+            loop {
+                let app = context::get_active_context().app;
+                if app.contains("powershell") {
+                    return field;
+                }
+                let ended = field.program.try_wait().unwrap();
+                assert!(
+                    ended.is_none() && started.elapsed() < LIMIT,
+                    "the text field is not in front, but {app:?}; ended: {ended:?}"
+                );
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+
+        fn select(&self, what: &str) {
+            std::fs::write(self.dir.join("select"), what).unwrap();
+        }
+
+        fn end(&mut self) {
+            let _ = self.program.kill();
+            let _ = self.program.wait();
+        }
+    }
+
+    impl Drop for TextField {
+        fn drop(&mut self) {
+            self.end();
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// Wait until the pencil is there, or until it is hidden.
+    fn expect(cmds: &Receiver<PencilCmd>, is_there: bool, why: &str) {
+        let started = Instant::now();
+        while let Some(left) = PENCIL_LIMIT.checked_sub(started.elapsed()) {
+            match cmds.recv_timeout(left) {
+                Ok(cmd) if matches!(cmd, PencilCmd::ShowAt { .. }) == is_there => {
+                    eprintln!("{why}: {cmd:?} after {:?}", started.elapsed());
+                    return;
+                }
+                Ok(_) => {}
+                Err(RecvTimeoutError::Timeout) => break,
+                Err(e) => panic!("{why}: {e}"),
+            }
+        }
+        panic!("{why}: expected the pencil to be there: {is_there}");
+    }
+
+    #[test]
+    fn the_pencil_follows_a_selection_and_sleeps_while_nothing_happens() {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter("quill=debug")
+            .with_ansi(false)
+            .with_writer(std::io::stderr)
+            .try_init();
+        let mut field = TextField::open();
+        let (tx, cmds) = mpsc::channel();
+        let controller = PencilController::start_with(move |cmd| tx.send(cmd).is_ok());
+        let mut controller = controller.unwrap().expect("Windows has a pencil");
+        expect(&cmds, false, "nothing is selected");
+
+        // Asking every 120 ms would be 25 times.
+        let count = |controller: &PencilController| {
+            let before = controller.looks();
+            std::thread::sleep(Duration::from_secs(3));
+            controller.looks() - before
+        };
+        std::thread::sleep(Duration::from_secs(1));
+        let looks = count(&controller);
+        eprintln!("{looks} looks in 3 idle seconds");
+        assert!(looks < 10, "{looks} looks while nothing happens");
+
+        // Only an event can wake it up now.
+        field.select("all");
+        expect(&cmds, true, "the text is selected");
+        field.select("none");
+        expect(&cmds, false, "the selection is gone");
+        field.select("all");
+        expect(&cmds, true, "the text is selected again");
+        field.end();
+        expect(&cmds, false, "the app has ended");
+
+        let started = Instant::now();
+        controller.stop();
+        assert!(started.elapsed() < Duration::from_secs(5), "it hangs");
+    }
 }
 
 #[cfg(windows)]
@@ -1195,6 +1348,27 @@ mod linux {
         expect_clipboard(&mut clipboard, "old");
     }
 
+    #[test]
+    fn a_paste_without_a_key_press_gives_the_clipboard_back_at_once() {
+        let mut clipboard = Clipboard::new().unwrap();
+        clipboard.set_text("old").unwrap();
+        let editor = Editor::mousepad(&mut clipboard);
+        let layouts = Layouts::without_control();
+        let started = Instant::now();
+        let error = replace::restore_and_paste("Never pasted", Some(target())).unwrap_err();
+        assert!(!error.is::<Unsure>(), "{error}");
+        assert!(error.to_string().contains("could not press"), "{error}");
+        assert_eq!(clipboard.get_text().unwrap(), "old");
+        // Waiting for the app would take three seconds.
+        assert!(started.elapsed() < Duration::from_secs(2));
+
+        // With the key it works.
+        drop(layouts);
+        replace::restore_and_paste("Pasted by Quill", Some(target())).expect("paste");
+        expect_clipboard(&mut clipboard, "old");
+        editor.expect_document("Pasted by Quill");
+    }
+
     /// Another keyboard layout, back to English when dropped.
     struct Layouts;
 
@@ -1217,6 +1391,16 @@ mod linux {
         fn french() -> Self {
             Self::set("fr");
             Self
+        }
+
+        /// No key is Control any more.
+        fn without_control() -> Self {
+            let layouts = Self;
+            let conn = &desktop().conn;
+            let key = desktop().keycode(CONTROL);
+            let nothing = conn.change_keyboard_mapping(1, key, 1, &[0]).unwrap();
+            nothing.check().unwrap();
+            layouts
         }
     }
 
@@ -1751,6 +1935,38 @@ mod linux {
             desktop().active_pid() == pid
         });
         assert!(!log(&home).contains("overlay hotkey registered"));
+    }
+
+    /// Silent at login, but not when the user opens a window and wonders why the
+    /// shortcut does nothing.
+    #[test]
+    fn a_start_at_login_on_wayland_is_told_when_the_user_opens_a_window() {
+        desktop();
+        let home = quill_home("wayland-login");
+        let mut command = quill(&home);
+        command.env("XDG_SESSION_TYPE", "wayland");
+        command.env("DESKTOP_AUTOSTART_ID", "smoke");
+        let mut quill_app = App::start(&mut command, &home.0);
+        wait_for_log(&mut quill_app, &home, "this desktop has no tray");
+        assert!(log(&home).contains("at_login=true"), "{}", log(&home));
+        assert!(!log(&home).contains("told the user"), "{}", log(&home));
+
+        let open_again = || {
+            let mut second = App::start(&mut quill(&home), &home.0);
+            wait_until("the second copy ends", || {
+                second.0.try_wait().unwrap().is_some()
+            });
+        };
+        open_again();
+        wait_for_log(&mut quill_app, &home, "choose an X11 (Xorg) session");
+        open_again();
+        wait_until("Quill is opened twice", || {
+            log(&home).matches("Quill was started again").count() == 2
+        });
+        // Time for a second message.
+        std::thread::sleep(Duration::from_secs(1));
+        let told = log(&home).matches("told the user").count();
+        assert_eq!(told, 1, "{}", log(&home));
     }
 
     #[test]

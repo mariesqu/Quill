@@ -31,6 +31,8 @@ pub mod traits;
 pub mod tray;
 #[cfg(windows)]
 pub mod uia;
+#[cfg(windows)]
+mod uia_handler;
 pub mod window;
 #[cfg(windows)]
 mod winevent;

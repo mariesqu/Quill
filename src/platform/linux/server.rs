@@ -36,7 +36,7 @@ use x11rb::wrapper::ConnectionExt as _;
 use x11rb::{CURRENT_TIME, NONE};
 
 use super::apps::gone;
-use super::rules::{self, Client, Copied, Copy, Fetch, Paste, Restore, Worth};
+use super::rules::{self, Client, Copied, Copy, Fetch, KeysFailed, Paste, Restore, Worth};
 use super::session::plain;
 use super::x11::x11;
 use crate::core::clipboard::{mute_default, mute_for, DEFAULT_MUTE_MS};
@@ -894,7 +894,7 @@ impl Server {
 
     /// Put `text` on the clipboard, press the `keys`, and return when the app of
     /// `window` has fetched the text. `check` is asked right before the keys: if
-    /// it fails, everything is as before.
+    /// it fails, or if no key could be pressed, everything is as before.
     ///
     /// An [`Unsure`] error means that the text may have arrived, or may still
     /// arrive. It is on the clipboard then.
@@ -903,7 +903,7 @@ impl Server {
         text: &str,
         window: Window,
         check: impl FnOnce() -> Result<()>,
-        keys: impl FnOnce() -> Result<()>,
+        keys: impl FnOnce() -> Result<(), KeysFailed<anyhow::Error>>,
     ) -> Result<()> {
         self.expect_nothing()?;
         let target = x11()?.client_of(window);
@@ -951,21 +951,10 @@ impl Server {
             }
         }
         let managers = std::mem::take(&mut self.readers);
+        // An app that still waits needs the text from before.
+        let before = before.zip(earlier).filter(|_| must_stay);
         if let Err(e) = check() {
-            match (before, earlier) {
-                (Some(before), Some(mut targets)) if must_stay => {
-                    for target in &mut targets {
-                        target.is_gone |= !x11()?.exists(target.window)?;
-                    }
-                    self.receive_all()?;
-                    if let Some(lent) = self.lent.take() {
-                        let content = lent.content;
-                        self.own(before.content, saved.time)?;
-                        self.lent = Some(Lent { content, targets });
-                    }
-                }
-                _ => self.give_back()?,
-            }
+            self.withdraw(before, saved.time)?;
             return Err(e);
         }
         // An app that watches the clipboard has read the text already. It will
@@ -975,9 +964,13 @@ impl Server {
         if let Some(target) = self.lent.as_mut().and_then(|lent| lent.targets.last_mut()) {
             target.asked = None;
         }
-        if let Err(e) = keys() {
-            // Some of them may have arrived.
-            tracing::warn!("Ctrl+V: {e:#}");
+        if let Err(KeysFailed { error, any_pressed }) = keys() {
+            tracing::warn!(any_pressed, "Ctrl+V: {error:#}");
+            if !any_pressed {
+                self.withdraw(before, saved.time)?;
+                return Err(plain(rules::NO_KEYS));
+            }
+            // The app may have got them, so this goes on like a paste.
         }
 
         // When the target has taken the last part of a long text so far.
@@ -1037,6 +1030,25 @@ impl Server {
                  If not, paste it yourself: it is on the clipboard",
             ),
         }
+    }
+
+    /// Take back a text that was not pasted. `before` is what was there instead
+    /// of the user's content since `time`, and the apps that may still paste
+    /// that.
+    fn withdraw(&mut self, before: Option<(Serving, Vec<Target>)>, time: Timestamp) -> Result<()> {
+        let Some((before, mut targets)) = before else {
+            return self.give_back();
+        };
+        for target in &mut targets {
+            target.is_gone |= !x11()?.exists(target.window)?;
+        }
+        self.receive_all()?;
+        if let Some(lent) = self.lent.take() {
+            let content = lent.content;
+            self.own(before.content, time)?;
+            self.lent = Some(Lent { content, targets });
+        }
+        Ok(())
     }
 
     /// Be told when `window` is gone, and when an app has taken a part of a long

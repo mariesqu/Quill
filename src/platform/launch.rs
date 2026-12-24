@@ -12,6 +12,7 @@
 
 use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 /// The first copy may be starting, and not listening yet, or about to end.
@@ -112,6 +113,40 @@ pub fn notice(has_tray: bool) -> Option<String> {
         let _ = has_tray;
         None
     }
+}
+
+/// A message for the user that waits until they look at Quill.
+struct Untold(Mutex<Option<String>>);
+
+impl Untold {
+    /// Returns what to say now. At login that is nothing: a window would only be
+    /// in the way, every day.
+    fn at_start(&self, notice: Option<String>, at_login: bool) -> Option<String> {
+        if at_login {
+            *self.0.lock().unwrap() = notice;
+            return None;
+        }
+        notice
+    }
+
+    /// Returns what to say now, once.
+    fn on_open(&self) -> Option<String> {
+        self.0.lock().unwrap().take()
+    }
+}
+
+static UNTOLD: Untold = Untold(Mutex::new(None));
+
+/// What to tell the user when Quill has started. `at_login`: not by them.
+pub fn notice_at_start(at_login: bool) -> Option<String> {
+    // Not about the tray: a panel may be starting together with Quill.
+    UNTOLD.at_start(notice(true), at_login)
+}
+
+/// What to tell the user who has just opened a window of Quill, because nobody
+/// has told them yet.
+pub fn notice_on_open() -> Option<String> {
+    UNTOLD.on_open()
 }
 
 /// How long to look for a tray that was not there at the start.
@@ -252,6 +287,25 @@ mod tests {
     }
 
     const SHORT: Duration = Duration::from_millis(100);
+
+    #[test]
+    fn what_was_not_said_at_login_is_said_once_when_a_window_opens() {
+        let untold = Untold(Mutex::new(None));
+        let message = || Some("no shortcut here".to_owned());
+        assert_eq!(untold.at_start(message(), true), None, "a silent start");
+        assert_eq!(untold.on_open(), message());
+        assert_eq!(untold.on_open(), None, "not at every window");
+
+        // Whoever starts Quill by hand is told at once.
+        assert_eq!(untold.at_start(message(), false), message());
+        assert_eq!(untold.on_open(), None);
+
+        // Nothing is wrong with this desktop.
+        for at_login in [true, false] {
+            assert_eq!(untold.at_start(None, at_login), None);
+            assert_eq!(untold.on_open(), None);
+        }
+    }
 
     #[test]
     fn a_second_copy_calls_the_first_one_and_ends() {

@@ -40,6 +40,9 @@ pub const NO_SHORTCUT: &str = "The shortcut needs an X11 session.";
 pub const KEPT_BY_THE_SERVER: &str =
     "The system uses it to switch to another screen. Choose another one.";
 pub const NO_READING: &str = "this needs an X11 session. Copy the text and paste it here";
+/// Nothing was pressed, so nothing can arrive.
+pub const NO_KEYS: &str = "Quill could not press the keys for Paste, so the text was not \
+     inserted. Press Copy and paste the text yourself";
 pub const NO_PASTING: &str = "this needs an X11 session. Press Copy and paste the text yourself";
 
 /// Time for the panel to start before anything is said about it. After that it
@@ -60,7 +63,7 @@ pub fn no_tray(waited: Duration, at_login: bool) -> Option<bool> {
 
 /// Whether the desktop has started Quill at login. `has_autostart_id`:
 /// `DESKTOP_AUTOSTART_ID` is set, as GNOME, MATE and Cinnamon do. `cgroup`: of
-/// this process, which systemd names after the autostart entry. `parent`: the
+/// this process; see [`is_own_autostart`]. `parent`: the
 /// name of the program that has started this one, with at most 15 characters.
 pub fn is_start_at_login(has_autostart_id: bool, cgroup: &str, parent: &str) -> bool {
     const SESSIONS: [&str; 8] = [
@@ -74,8 +77,29 @@ pub fn is_start_at_login(has_autostart_id: bool, cgroup: &str, parent: &str) -> 
         "xfce4-session",
     ];
     has_autostart_id
-        || cgroup.contains("@autostart.service")
+        || is_own_autostart(cgroup)
         || SESSIONS.iter().any(|session| parent.starts_with(session))
+}
+
+/// Whether systemd has started Quill at login. It names the unit after the
+/// autostart entry: "app-quill@autostart.service" for "quill.desktop".
+///
+/// What an app starts stays in its unit. So a launcher or a terminal that was
+/// started at login passes its own name on to a Quill that the user has opened
+/// from there.
+fn is_own_autostart(cgroup: &str) -> bool {
+    // systemd writes "-" as "\x2d".
+    let is_quill = |entry: &str| {
+        let entry = entry.replace(r"\x2d", "-");
+        let mut words = entry.split(['.', '-', '_']);
+        words.any(|word| word.eq_ignore_ascii_case("quill"))
+    };
+    let mut units = cgroup.split(['/', '\n']);
+    units.any(|unit| {
+        let entry = unit.strip_prefix("app-");
+        let entry = entry.and_then(|unit| unit.strip_suffix("@autostart.service"));
+        entry.is_some_and(is_quill)
+    })
 }
 
 /// An error in words for the user. Every other one is technical.
@@ -402,6 +426,46 @@ pub fn find_key_with(keys: &[Key], symbol: u32) -> Option<u8> {
     })
 }
 
+/// The keys of a shortcut could not all be pressed.
+#[derive(Debug, PartialEq, Eq)]
+pub struct KeysFailed<E> {
+    pub error: E,
+    /// Some were, and the app may have got them all. Otherwise it has got none.
+    pub any_pressed: bool,
+}
+
+impl<E> KeysFailed<E> {
+    pub fn before_any(error: impl Into<E>) -> Self {
+        Self {
+            error: error.into(),
+            any_pressed: false,
+        }
+    }
+}
+
+/// Press `letter` while `held` are down. They are released even when a key
+/// fails: left held, they would turn everything typed into shortcuts.
+pub fn press_while_held<E>(
+    held: &[u8],
+    letter: u8,
+    mut send: impl FnMut(u8, bool) -> Result<(), E>,
+) -> Result<(), KeysFailed<E>> {
+    let mut result = Ok(());
+    let mut down = Vec::new();
+    for code in held.iter().chain([&letter]) {
+        result = send(*code, true);
+        if result.is_err() {
+            break;
+        }
+        down.push(*code);
+    }
+    let any_pressed = !down.is_empty();
+    for code in down.into_iter().rev() {
+        result = result.and(send(code, false));
+    }
+    result.map_err(|error| KeysFailed { error, any_pressed })
+}
+
 /// Whether the X server keeps this key press for itself, because `key` switches
 /// to another console with it: on nearly every PC that is Ctrl+Alt with F1 to
 /// F12. No app ever gets such a press, not even one that has reserved it. With
@@ -509,6 +573,7 @@ mod tests {
             (NO_TRAY, "open Quill again"),
             (NO_READING, "Copy the text"),
             (NO_PASTING, "Press Copy"),
+            (NO_KEYS, "Press Copy"),
         ] {
             assert!(message.contains(todo), "{message}");
             assert!(!message.contains("  "), "{message}");
@@ -621,6 +686,20 @@ mod tests {
         assert!(!is_start_at_login(false, by_menu, "systemd"));
         assert!(is_start_at_login(true, by_menu, "systemd"));
         assert!(is_start_at_login(false, by_login, "systemd"));
+        let own = |entry| {
+            let unit = format!("0::/user.slice/app.slice/app-{entry}@autostart.service");
+            is_start_at_login(false, &unit, "systemd")
+        };
+        for entry in ["Quill", "io.github.mariesqu.Quill", r"quill\x2dat\x2dlogin"] {
+            assert!(own(entry), "{entry}");
+        }
+        // The user has opened Quill from one of these, which systemd had started
+        // at login.
+        for entry in ["albert", "org.kde.yakuake", r"guake\x2dquillpad", ""] {
+            assert!(!own(entry), "{entry}");
+        }
+        let nested = "1:name=systemd:/a/app-quill@autostart.service/sub\n0::/b";
+        assert!(is_start_at_login(false, nested, ""));
         // As long as /proc shows it.
         for parent in ["xfce4-session", "gnome-session-b", "cinnamon-sessio"] {
             assert!(is_start_at_login(false, "", parent), "{parent}");
@@ -753,6 +832,31 @@ mod tests {
         let plain = key(76, &[&[F10]]);
         assert!(!is_kept_by_the_server(&plain, true, true, false));
         assert!(!is_kept_by_the_server(&key(54, &[&[C]]), true, true, false));
+    }
+
+    #[test]
+    fn every_key_that_went_down_comes_up_again() {
+        let run = |failing: Option<(u8, bool)>| {
+            let mut sent = Vec::new();
+            let result = press_while_held(&[37, 50], 55, |code, down| {
+                if failing == Some((code, down)) {
+                    return Err("refused");
+                }
+                sent.push((code, down));
+                Ok(())
+            });
+            (sent, result.map_err(|e| (e.error, e.any_pressed)))
+        };
+        let (d, u) = (true, false);
+        let all = vec![(37, d), (50, d), (55, d), (55, u), (50, u), (37, u)];
+        assert_eq!(run(None), (all, Ok(())));
+        let no_letter = vec![(37, d), (50, d), (50, u), (37, u)];
+        assert_eq!(run(Some((55, d))), (no_letter, Err(("refused", true))));
+        // All were pressed, so the app has got them.
+        let no_release = vec![(37, d), (50, d), (55, d), (50, u), (37, u)];
+        assert_eq!(run(Some((55, u))), (no_release, Err(("refused", true))));
+        // Nothing was, so nothing can arrive.
+        assert_eq!(run(Some((37, d))), (vec![], Err(("refused", false))));
     }
 
     #[test]
