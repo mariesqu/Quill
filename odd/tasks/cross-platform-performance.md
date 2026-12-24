@@ -123,3 +123,11 @@ Branch: `feat/cross-platform-performance`. Base: `b1af4fa`.
   1. If sending Ctrl+V fails before any key was pressed, nothing can arrive: give the clipboard back at once and tell the real reason. Only a partial send is uncertain.
   2. Any `@autostart.service` in the cgroup counts as a start at login, so Quill started by hand from an autostarted launcher or terminal stays silent. Only Quill's own unit may count.
   3. At a start at login on Wayland nobody is told that the shortcut does not work. Stay silent at login, but say it when the user first opens a Quill window.
+- **L60** Release decisions for T16:
+  1. Version 1.1.0. A tag `v1.1.0` builds everything and creates a **draft** release; publishing it is a click of the user. A manual run builds the same files without a release.
+  2. Windows: the MSI, as before.
+  3. macOS: one `Quill.app` for Apple chips and Intel in a DMG with a link to Applications, with the plume as its icon. Built on `macos-26-intel`, because Apple-chip machines are rarely free. Signed ad hoc, not notarised, unless the user has an Apple developer account: macOS warns at the first start, so the notes say what to do.
+  4. Linux: a `.deb` and a `.tar.gz`, x86-64, built on the oldest Ubuntu that GitHub offers and that works, so that they run on older systems too. With a menu entry and icon.
+  5. SHA-256 sums of all files.
+  6. Every download is installed and started on GitHub before it is attached.
+  7. Release notes: plain words, the OpenAI key warning first, what is new, how to install on each system, what is not tried by hand, Linux as "early, X11 only".
