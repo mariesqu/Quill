@@ -572,11 +572,12 @@ mod macos {
 /// and shows the last lines of Quill's log.
 #[cfg(target_os = "linux")]
 mod linux {
+    use std::collections::BTreeMap;
     use std::error::Error;
     use std::fmt::Write as _;
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command, Stdio};
-    use std::sync::{mpsc, Mutex, OnceLock};
+    use std::sync::{mpsc, Mutex, OnceLock, PoisonError};
     use std::time::{Duration, Instant};
 
     use arboard::{Clipboard, GetExtLinux, ImageData, LinuxClipboardKind, SetExtLinux};
@@ -642,6 +643,9 @@ mod linux {
             explain_failures();
             let (conn, screen) = x11rb::connect(None).expect("an X server; see `mod linux`");
             let root = conn.setup().roots[screen].root;
+            // The X server refuses every other XKB request before this one.
+            let keyboard = conn.xkb_use_extension(1, 0).unwrap();
+            assert!(keyboard.reply().unwrap().supported, "no XKB");
             let desktop = Desktop { conn, root };
             wait_until("a window manager", || {
                 let window = AtomEnum::WINDOW.into();
@@ -756,13 +760,17 @@ mod linux {
         }
 
         fn lock_layout(&self, layout: u8) {
+            self.try_lock_layout(layout).unwrap();
+        }
+
+        fn try_lock_layout(&self, layout: u8) -> Result<(), Box<dyn Error>> {
             let keyboard = u16::from(xkb::ID::USE_CORE_KBD);
             let none = ModMask::from(0u16);
             let layout = xkb::Group::from(layout);
             let request = self
                 .conn
-                .xkb_latch_lock_state(keyboard, none, none, true, layout, none, false, 0);
-            request.unwrap().check().unwrap();
+                .xkb_latch_lock_state(keyboard, none, none, true, layout, none, false, 0)?;
+            Ok(request.check()?)
         }
     }
 
@@ -1187,20 +1195,21 @@ mod linux {
         expect_clipboard(&mut clipboard, "old");
     }
 
-    /// English and Russian, back to English when dropped.
+    /// Another keyboard layout, back to English when dropped.
     struct Layouts;
 
     impl Layouts {
         fn set(layouts: &str) {
-            let done = Command::new("setxkbmap")
-                .args(["-layout", layouts])
-                .status();
-            assert!(done.expect("start setxkbmap").success());
+            assert!(Self::is_set(layouts), "setxkbmap -layout {layouts}");
+        }
+
+        fn is_set(layouts: &str) -> bool {
+            let mut command = Command::new("setxkbmap");
+            let done = command.args(["-layout", layouts]).status();
+            done.is_ok_and(|status| status.success())
         }
 
         fn english_and_russian() -> Self {
-            let keyboard = desktop().conn.xkb_use_extension(1, 0).unwrap();
-            assert!(keyboard.reply().unwrap().supported);
             Self::set("us,ru");
             Self
         }
@@ -1212,9 +1221,14 @@ mod linux {
     }
 
     impl Drop for Layouts {
+        /// Also when a test has failed. The other tests need the keyboard.
         fn drop(&mut self) {
-            desktop().lock_layout(0);
-            Self::set("us");
+            let is_first = desktop().try_lock_layout(0);
+            let is_english = Self::is_set("us");
+            if !std::thread::panicking() {
+                is_first.expect("the first layout");
+                assert!(is_english, "setxkbmap -layout us");
+            }
         }
     }
 
@@ -1252,7 +1266,8 @@ mod linux {
         assert!(screen::cursor_position().is_some());
     }
 
-    /// Every press of a shortcut in this process. There is one handler for all.
+    /// Every press of a shortcut in this process from now on. There is one handler
+    /// for all.
     fn presses() -> std::sync::MutexGuard<'static, mpsc::Receiver<()>> {
         static PRESSES: OnceLock<Mutex<mpsc::Receiver<()>>> = OnceLock::new();
         let presses = PRESSES.get_or_init(|| {
@@ -1262,7 +1277,10 @@ mod linux {
             });
             Mutex::new(presses)
         });
-        presses.lock().unwrap()
+        // A test that has failed with it does not matter to the next one.
+        let presses = presses.lock().unwrap_or_else(PoisonError::into_inner);
+        while presses.try_recv().is_ok() {}
+        presses
     }
 
     /// On a French keyboard, Q is where A is on an English one.
@@ -1302,7 +1320,6 @@ mod linux {
     fn the_shortcut_is_received_and_a_taken_one_is_noticed() {
         desktop();
         let pressed = presses();
-        while pressed.try_recv().is_ok() {}
         let mut service = HotkeyService::new().unwrap();
         service.register("Ctrl+Alt+K").unwrap();
         for n in 1..=3 {
@@ -1593,25 +1610,47 @@ mod linux {
         assert!(log(&home).contains("clipboard closed"), "{}", log(&home));
     }
 
-    /// How often the threads of `pid` have waited for something so far: the ones
-    /// that would have to look for GTK's events, and all.
-    fn wake_ups(pid: u32) -> [u64; 2] {
-        let mut count = [0, 0];
+    /// How often every thread of `pid` has waited for something so far, by its
+    /// number and name.
+    fn waits(pid: u32) -> BTreeMap<(String, String), u64> {
         let tasks = std::fs::read_dir(format!("/proc/{pid}/task")).unwrap();
-        for task in tasks.flatten() {
-            let read = |name| std::fs::read_to_string(task.path().join(name)).unwrap_or_default();
-            let status = read("status");
-            let line = status.lines().find_map(|line| {
-                let number = line.strip_prefix("voluntary_ctxt_switches:")?;
-                number.trim().parse::<u64>().ok()
-            });
-            let is_main = task.file_name().to_string_lossy() == pid.to_string();
-            if is_main || read("comm").trim() == "quill-gtk" {
-                count[0] += line.unwrap_or(0);
+        let waits = tasks.flatten().filter_map(|task| {
+            let read = |name| std::fs::read_to_string(task.path().join(name)).ok();
+            let status = read("status")?;
+            let count = status
+                .lines()
+                .find_map(|line| line.strip_prefix("voluntary_ctxt_switches:"))?;
+            let id = task.file_name().to_string_lossy().into_owned();
+            let name = read("comm")?.trim().to_owned();
+            Some(((id, name), count.trim().parse().ok()?))
+        });
+        waits.collect()
+    }
+
+    /// Count for one second how often the threads of `pid` wake up, and print it
+    /// for each. Returns the sum of the main thread, which has the windows, and
+    /// the one of GTK.
+    fn wake_ups_in_a_second(pid: u32, what: &str) -> u64 {
+        let before = waits(pid);
+        // Not a wait for something, but the time that is measured.
+        std::thread::sleep(Duration::from_secs(1));
+        let mut ours = 0;
+        let mut line = format!("{what}:");
+        for ((id, name), count) in waits(pid) {
+            let key = (id, name);
+            // A new thread starts at zero.
+            let count = count - before.get(&key).copied().unwrap_or(0);
+            let (id, name) = key;
+            if id == pid.to_string() || name == "quill-gtk" {
+                ours += count;
             }
-            count[1] += line.unwrap_or(0);
+            if count > 0 {
+                let _ = write!(line, " {name}/{id}={count}");
+            }
         }
-        count
+        // Not `eprintln`, which only a failed test shows.
+        let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("{line}\n"));
+        ours
     }
 
     /// Every day a window about the missing tray would be a nuisance.
@@ -1626,21 +1665,21 @@ mod linux {
         wait_for_log(&mut quill_app, &home, "this desktop has no tray");
         assert!(log(&home).contains("at_login=true"), "{}", log(&home));
 
-        // Not a wait for something, but the time that is measured.
+        // At the start Quill makes its windows, although it shows none, and with
+        // them the graphics. That is over when a second is as quiet as every one
+        // has to be from then on.
         const SECONDS: u64 = 5;
-        let before = wake_ups(quill_app.0.id());
-        std::thread::sleep(Duration::from_secs(SECONDS));
-        let after = wake_ups(quill_app.0.id());
-        let [ours, all] = [0, 1].map(|n| after[n] - before[n]);
-        // Not `eprintln`, which only a failed test shows.
-        let _ = std::io::Write::write_fmt(
-            &mut std::io::stderr(),
-            format_args!(
-                "idle for {SECONDS} s: {ours} wake-ups for the windows and GTK, {all} in all\n"
-            ),
-        );
         // Looking for GTK's events 20 times a second would be 100.
-        assert!(ours < 50, "{ours} wake-ups while nothing happens");
+        const MOST: u64 = 50;
+        let pid = quill_app.0.id();
+        let started = Instant::now();
+        while wake_ups_in_a_second(pid, "starting") >= MOST / SECONDS {
+            assert!(started.elapsed() < LIMIT, "Quill does not come to rest");
+        }
+        let ours: u64 = (0..SECONDS)
+            .map(|_| wake_ups_in_a_second(pid, "idle"))
+            .sum();
+        assert!(ours < MOST, "{ours} wake-ups while nothing happens");
 
         assert!(!log(&home).contains("told the user"), "{}", log(&home));
         assert_ne!(desktop().active_pid(), Some(quill_app.0.id()));

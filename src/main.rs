@@ -527,12 +527,14 @@ fn look_for_tray(
     engine: Engine,
 ) {
     const INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+    // Every look asks the desktop, which wakes up other programs too.
+    const LATER_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
     let started = std::time::Instant::now();
     let mut told = None;
     let mut is_decided = false;
     let timer = Rc::new(slint::Timer::default());
     let running = Rc::clone(&timer);
-    let mut look = move || {
+    let look = move || {
         if tray.borrow().as_ref().is_some_and(TrayService::is_shown) {
             tracing::info!("the tray icon is shown");
             crate::platform::window::enable_quit_shortcut(false);
@@ -549,6 +551,7 @@ fn look_for_tray(
         let waited = started.elapsed();
         if let Some(tells) = launch::tells_no_tray(waited).filter(|_| !is_decided) {
             is_decided = true;
+            running.set_interval(LATER_INTERVAL);
             tracing::info!(tells, "this desktop has no tray");
             crate::platform::window::enable_quit_shortcut(true);
             if let Some(message) = launch::notice(false).filter(|_| tells) {
@@ -562,7 +565,6 @@ fn look_for_tray(
             running.stop();
         }
     };
-    look();
     timer.start(slint::TimerMode::Repeated, INTERVAL, look);
 }
 

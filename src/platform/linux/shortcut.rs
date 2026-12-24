@@ -7,6 +7,7 @@
 
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
 
 use anyhow::{Context, Result};
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
@@ -23,8 +24,8 @@ use x11rb::rust_connection::RustConnection;
 
 use super::keys::{read_keys, SHORTCUT_KEY};
 use super::rules::{
-    find_key_with, is_kept_by_the_server, shortcut_retry, Key, Session, KEPT_BY_THE_SERVER,
-    NO_SHORTCUT,
+    find_key_with, is_kept_by_the_server, shortcut_failed, shortcut_retry, Key, Session,
+    KEPT_BY_THE_SERVER, NO_SHORTCUT,
 };
 use super::session;
 use super::x11::x11;
@@ -218,7 +219,7 @@ impl Shared {
         let mut released = None;
         loop {
             let Some(event) = self.next_event()? else {
-                self.grab_again();
+                self.grab_again(false);
                 continue;
             };
             match event {
@@ -240,7 +241,7 @@ impl Shared {
                 }
                 Event::KeyRelease(e) => released = Some((e.detail, e.time)),
                 // Another keyboard or layout may have the key elsewhere.
-                Event::MappingNotify(_) => self.grab_again(),
+                Event::MappingNotify(_) => self.grab_again(true),
                 Event::ClientMessage(e) if e.window == self.window => return Ok(()),
                 _ => {}
             }
@@ -251,28 +252,34 @@ impl Shared {
     fn next_event(&self) -> Result<Option<Event>> {
         let grabs = self.grabs.lock().unwrap();
         let lost = grabs.iter().filter(|grab| grab.keycode.is_none());
-        let retry = lost.map(|grab| shortcut_retry(grab.failures).1).min();
+        let retry = lost.map(|grab| shortcut_retry(grab.failures)).min();
         drop(grabs);
         let Some(retry) = retry else {
             return Ok(Some(self.conn.wait_for_event()?));
         };
-        if let Some(event) = self.conn.poll_for_event()? {
-            return Ok(Some(event));
+        let until = Instant::now() + retry;
+        loop {
+            if let Some(event) = self.conn.poll_for_event()? {
+                return Ok(Some(event));
+            }
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(None);
+            }
+            self.conn.flush()?;
+            let left = Timespec {
+                tv_sec: left.as_secs() as _,
+                tv_nsec: left.subsec_nanos() as _,
+            };
+            let mut source = [PollFd::new(self.conn.stream(), PollFlags::IN)];
+            match poll(&mut source, Some(&left)) {
+                Ok(_) | Err(rustix::io::Errno::INTR) => {}
+                Err(e) => return Err(e.into()),
+            }
         }
-        self.conn.flush()?;
-        let left = Timespec {
-            tv_sec: retry.as_secs() as _,
-            tv_nsec: 0,
-        };
-        let mut source = [PollFd::new(self.conn.stream(), PollFlags::IN)];
-        match poll(&mut source, Some(&left)) {
-            Ok(_) | Err(rustix::io::Errno::INTR) => {}
-            Err(e) => return Err(e.into()),
-        }
-        Ok(self.conn.poll_for_event()?)
     }
 
-    fn grab_again(&self) {
+    fn grab_again(&self, keyboard_has_changed: bool) {
         let mut messages = Vec::new();
         for grab in self.grabs.lock().unwrap().iter_mut() {
             let found = keycode(grab.hotkey);
@@ -290,8 +297,9 @@ impl Shared {
                     grab.failures = 0;
                 }
                 Err(e) => {
-                    grab.failures += 1;
-                    if shortcut_retry(grab.failures).0 {
+                    let (failures, tells) = shortcut_failed(grab.failures, keyboard_has_changed);
+                    grab.failures = failures;
+                    if tells {
                         messages.push(refusal(&e));
                     }
                 }

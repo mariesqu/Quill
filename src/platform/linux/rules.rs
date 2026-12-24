@@ -413,11 +413,20 @@ pub fn is_kept_by_the_server(key: &Key, control: bool, alt: bool, shift: bool) -
     control && alt && !shift && key.groups.iter().flatten().any(is_command)
 }
 
-/// After a keyboard change, a shortcut may be taken on its new key. Whether to
-/// tell the user after so many `failures`, and when to try again.
-pub fn shortcut_retry(failures: u32) -> (bool, Duration) {
-    let next = Duration::from_secs(if failures == 1 { 1 } else { 10 });
-    (failures == 2, next)
+/// After a keyboard change, a shortcut may be taken on its new key. When to try
+/// again after so many `failures`.
+pub fn shortcut_retry(failures: u32) -> Duration {
+    Duration::from_secs(if failures <= 1 { 1 } else { 10 })
+}
+
+/// The shortcut could not be taken once more after so many `failures`. How many
+/// there are now, and whether to tell the user. One keyboard change comes as
+/// several messages of the X server, which count as one failure together.
+pub fn shortcut_failed(failures: u32, keyboard_has_changed: bool) -> (u32, bool) {
+    if keyboard_has_changed {
+        return (failures.max(1), false);
+    }
+    (failures + 1, failures == 1)
 }
 
 /// Whether one of `codes` is down in the bit map of the X server.
@@ -623,11 +632,16 @@ mod tests {
 
     #[test]
     fn a_lost_shortcut_is_told_once_and_tried_again() {
-        // The keyboard may be about to change once more.
-        assert_eq!(shortcut_retry(1), (false, Duration::from_secs(1)));
-        assert!(shortcut_retry(2).0);
-        assert!(!shortcut_retry(3).0);
-        assert_eq!(shortcut_retry(3).1, Duration::from_secs(10));
+        // Three messages about one change, which may not be over yet.
+        for failures in [0, 1, 1] {
+            assert_eq!(shortcut_failed(failures, true), (1, false));
+        }
+        assert_eq!(shortcut_retry(1), Duration::from_secs(1));
+        assert_eq!(shortcut_failed(1, false), (2, true));
+        assert_eq!(shortcut_retry(2), Duration::from_secs(10));
+        assert_eq!(shortcut_failed(2, false), (3, false));
+        // The next change does not bring it back either.
+        assert_eq!(shortcut_failed(2, true), (2, false));
     }
 
     #[test]
