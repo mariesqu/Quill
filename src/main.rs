@@ -22,7 +22,7 @@ use crate::engine::Engine;
 use crate::platform::capture::Capture;
 use crate::platform::caret::{CaretHookService, FocusEvent};
 use crate::platform::context::Context as ContextImpl;
-use crate::platform::hotkey::{is_pressed, HotkeyService};
+use crate::platform::hotkey::{self, HotkeyService};
 use crate::platform::launch;
 use crate::platform::replace::Replace;
 use crate::platform::traits::{ContextProbe, TextCapture, TextReplace};
@@ -37,6 +37,7 @@ fn main() -> Result<()> {
     init_tracing();
     tracing::info!("Quill boot");
 
+    launch::check_desktop().inspect_err(|e| tracing::error!("{e}"))?;
     let Some(first_copy) = launch::first_copy(&quill_dir()) else {
         tracing::info!("Quill is running already; it was asked to show itself");
         return Ok(());
@@ -132,6 +133,14 @@ fn main() -> Result<()> {
         tracing::info!("overlay hotkey registered: {shortcut}");
     }
     bridge::spawn_event_pump(&workspace, &overlay, card, event_rx, &rt_handle);
+    {
+        let workspace = workspace.as_weak();
+        let engine = engine.clone();
+        hotkey::on_lost(move |message| {
+            summon_workspace(workspace.clone(), Some("settings".into()));
+            warn(&engine, message);
+        });
+    }
 
     // "Open workspace" in the card's action menu, and "Open settings" when a
     // run failed.
@@ -255,6 +264,12 @@ fn main() -> Result<()> {
                     let _ = slint::quit_event_loop();
                 }
             });
+        } else if cfg!(target_os = "linux") {
+            // Many desktops have no tray, and Quill works without one.
+            match build() {
+                Ok(tray) => *slot.borrow_mut() = Some(tray),
+                Err(e) => tracing::warn!("no tray icon: {e:#}"),
+            }
         } else {
             *slot.borrow_mut() = Some(build()?);
         }
@@ -276,6 +291,7 @@ fn main() -> Result<()> {
         let shortcuts = Rc::clone(&shortcuts);
         let workspace = workspace.as_weak();
         let is_usable = crate::core::config::config_is_usable(&config);
+        let tray = Rc::clone(&_tray);
         slint::Timer::single_shot(std::time::Duration::ZERO, move || {
             let again = workspace.clone();
             launch::on_reopen(move || {
@@ -286,13 +302,25 @@ fn main() -> Result<()> {
             let at_login = launch::started_at_login();
             let can_be_used = is_usable && shortcuts.borrow().current().is_some();
             let is_new = engine.welcome_is_due();
-            let tab = workspace_window::tab_at_start(at_login, can_be_used, is_new);
+            let mut tab = workspace_window::tab_at_start(at_login, can_be_used, is_new);
+            // Not about the tray: a panel may be starting together with Quill.
+            let notice = launch::notice(true).filter(|_| !at_login);
+            if notice.is_some() && is_usable {
+                tab = Some("write");
+            }
             tracing::info!(at_login, can_be_used, is_new, ?tab, "started");
             if let Some(tab) = tab {
                 if can_be_used {
                     engine.emit(UiEvent::Ready);
                 }
-                summon_workspace(workspace, Some(tab.into()));
+                summon_workspace(workspace.clone(), Some(tab.into()));
+            }
+            // After the window, because a hidden one shows no message.
+            if let Some(message) = notice {
+                warn(&engine, message);
+            }
+            if cfg!(target_os = "linux") {
+                look_for_tray(tray, workspace, engine);
             }
         });
     }
@@ -429,22 +457,14 @@ fn init_tracing() {
 /// makes a hidden window, and its messages are only dispatched while the thread
 /// that made it pumps them. macOS has the same rule.
 fn new_shortcuts(engine: Engine, rt: tokio::runtime::Handle) -> Result<HotkeyService> {
-    use global_hotkey::GlobalHotKeyEvent;
-
     // There is one shortcut, or for a moment two while a new one is saved, so
-    // every press is for the card. The handler is called from the native
-    // callback; nothing polls while Quill is idle.
-    GlobalHotKeyEvent::set_event_handler(Some(move |event: GlobalHotKeyEvent| {
-        let pressed = is_pressed(&event);
-        tracing::debug!(?event, pressed, "hotkey event received");
-        if !pressed {
-            return;
-        }
+    // every press is for the card.
+    hotkey::on_press(move || {
         let engine = engine.clone();
         rt.spawn(async move {
             crate::engine::hotkey_flow::handle_hotkey(engine).await;
         });
-    }));
+    });
     HotkeyService::new().context("HotkeyService::new")
 }
 
@@ -497,6 +517,74 @@ fn summon_overlay(engine: Engine, state: Arc<Mutex<AppState>>) {
 }
 
 // ── Tray ──────────────────────────────────────────────────────────────────────
+
+/// Say how to reach and quit Quill on a Linux desktop that shows no icon for it.
+/// A panel may still be starting, so keep looking for a while, and take the
+/// message back when it comes.
+fn look_for_tray(
+    tray: Rc<RefCell<Option<TrayService>>>,
+    workspace: slint::Weak<ui::WorkspaceWindow>,
+    engine: Engine,
+) {
+    const INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+    // Every look asks the desktop, which wakes up other programs too.
+    const LATER_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+    let started = std::time::Instant::now();
+    let mut told = None;
+    let mut is_decided = false;
+    let timer = Rc::new(slint::Timer::default());
+    let running = Rc::clone(&timer);
+    let look = move || {
+        if tray.borrow().as_ref().is_some_and(TrayService::is_shown) {
+            tracing::info!("the tray icon is shown");
+            crate::platform::window::enable_quit_shortcut(false);
+            if let Some(message) = told.take() {
+                take_back(&workspace, message);
+                // The other half of it may still be true.
+                if let Some(message) = launch::notice(true) {
+                    warn(&engine, message);
+                }
+            }
+            running.stop();
+            return;
+        }
+        let waited = started.elapsed();
+        if let Some(tells) = launch::tells_no_tray(waited).filter(|_| !is_decided) {
+            is_decided = true;
+            running.set_interval(LATER_INTERVAL);
+            tracing::info!(tells, "this desktop has no tray");
+            crate::platform::window::enable_quit_shortcut(true);
+            if let Some(message) = launch::notice(false).filter(|_| tells) {
+                summon_workspace(workspace.clone(), None);
+                warn(&engine, message.clone());
+                told = Some(message);
+            }
+        }
+        // Without an icon, a panel would not help.
+        if is_decided && (waited >= launch::TRAY_LOOK_AGAIN || tray.borrow().is_none()) {
+            running.stop();
+        }
+    };
+    timer.start(slint::TimerMode::Repeated, INTERVAL, look);
+}
+
+/// Close `message`, if it is still there.
+fn take_back(workspace: &slint::Weak<ui::WorkspaceWindow>, message: String) {
+    tracing::info!("the message is taken back");
+    let _ = workspace.upgrade_in_event_loop(move |window| {
+        let bridge = window.global::<ui::WorkspaceBridge>();
+        if bridge.get_toast().message == message.as_str() {
+            bridge.invoke_dismiss_toast();
+        }
+    });
+}
+
+/// A message in the window that stays until the user closes it.
+fn warn(engine: &Engine, message: String) {
+    tracing::info!("told the user: {message}");
+    let kind = crate::state::ToastKind::Warning;
+    engine.emit(UiEvent::Toast { kind, message });
+}
 
 /// Build the tray icon and connect its events. `tray_icon::TrayIcon` (held
 /// inside `TrayService`) is `!Send` and must stay on the event-loop thread;

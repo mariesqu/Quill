@@ -34,7 +34,17 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libgtk-3-dev libayatana-appindicator3-dev \
-            libxdo-dev libssl-dev libfontconfig1-dev libfreetype-dev
+            libssl-dev libfontconfig1-dev libfreetype-dev
+
+      # A virtual screen, a window manager, two editors, a terminal, and what
+      # Quill's windows load at run time.
+      - name: Install what the smoke tests use
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get install -y xvfb xauth openbox dbus-daemon dbus-x11 \
+            mousepad featherpad xterm xfonts-base x11-xkb-utils \
+            libxkbcommon-x11-0 libx11-xcb1 libxcursor1 libxi6 \
+            libegl1 libgl1 libgl1-mesa-dri
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
@@ -56,6 +66,20 @@ jobs:
       - name: Smoke tests on the real system
         if: runner.os == 'Windows'
         run: cargo test --locked --test platform_smoke --features smoke -- --test-threads=1
+
+      - name: Smoke tests on a virtual screen
+        if: runner.os == 'Linux'
+        timeout-minutes: 30
+        run: |
+          cargo test --locked --test platform_smoke --features smoke --no-run
+          dbus-run-session -- xvfb-run --auto-servernum --server-args="-screen 0 1280x800x24" \
+            bash -c '
+              openbox &
+              manager=$!
+              cargo test --locked --test platform_smoke --features smoke -- --test-threads=1
+              result=$?
+              kill $manager
+              exit $result'
 
       - name: Release build
         if: runner.os == 'Windows'

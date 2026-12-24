@@ -581,7 +581,7 @@ async fn failed_replace_returns_the_result_with_the_reason() {
             &events[..],
             [
                 UiEvent::DismissOverlay,
-                UiEvent::ReplaceFailed { result, message, page: None },
+                UiEvent::ReplaceFailed { result, message, page: None, is_unsure: false },
             ] if result == "Hola mundo" && message == "the app you were using has quit"
         ),
         "{events:?}"

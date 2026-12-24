@@ -1,17 +1,44 @@
-//! The global shortcut, through the `global-hotkey` crate.
+//! The global shortcut, through the `global-hotkey` crate, or on Linux through
+//! `platform::linux::shortcut`.
 //!
 //! Create the [`HotkeyService`] on the thread that runs the event loop: Windows
 //! and macOS deliver the presses there. They go to the handler given to
-//! `GlobalHotKeyEvent::set_event_handler`, see `main.rs`.
+//! [`on_press`].
 
+#[cfg(not(target_os = "linux"))]
 use std::sync::Arc;
 
 use anyhow::{anyhow, Context, Result};
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
-use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
+#[cfg(not(target_os = "linux"))]
+use global_hotkey::GlobalHotKeyManager;
+use global_hotkey::{GlobalHotKeyEvent, HotKeyState};
+
+/// Call `handler` for every press of a registered shortcut. It is called from a
+/// native callback or another thread, and nothing polls while Quill is idle.
+/// Call this once, before the first shortcut is registered.
+pub fn on_press(handler: impl Fn() + Send + Sync + 'static) {
+    #[cfg(target_os = "linux")]
+    super::linux::shortcut::on_press(handler);
+    #[cfg(not(target_os = "linux"))]
+    GlobalHotKeyEvent::set_event_handler(Some(move |event: GlobalHotKeyEvent| {
+        let pressed = is_pressed(&event);
+        tracing::debug!(?event, pressed, "hotkey event received");
+        if pressed {
+            handler();
+        }
+    }));
+}
+
+/// Call `handler` with a message for the user when the shortcut has stopped to
+/// work, as after a keyboard change on Linux. The other systems do not tell.
+pub fn on_lost(_handler: impl Fn(String) + Send + Sync + 'static) {
+    #[cfg(target_os = "linux")]
+    super::linux::shortcut::on_lost(_handler);
+}
 
 /// A new manager per service, as each owns its hidden message window.
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
 fn manager() -> global_hotkey::Result<Arc<GlobalHotKeyManager>> {
     GlobalHotKeyManager::new().map(Arc::new)
 }
@@ -38,6 +65,7 @@ pub trait Registrar {
     fn unregister(&self, hotkey: HotKey) -> global_hotkey::Result<()>;
 }
 
+#[cfg(not(target_os = "linux"))]
 impl Registrar for Arc<GlobalHotKeyManager> {
     fn register(&self, hotkey: HotKey) -> global_hotkey::Result<()> {
         GlobalHotKeyManager::register(self, hotkey)
@@ -62,8 +90,11 @@ pub struct HotkeyService {
 
 impl HotkeyService {
     pub fn new() -> Result<Self> {
-        let manager = manager().context("create GlobalHotKeyManager")?;
-        Ok(Self::with(Box::new(manager)))
+        #[cfg(target_os = "linux")]
+        let registrar = super::linux::shortcut::registrar().context("watch for the shortcut")?;
+        #[cfg(not(target_os = "linux"))]
+        let registrar = Box::new(manager().context("create GlobalHotKeyManager")?);
+        Ok(Self::with(registrar))
     }
 
     pub(crate) fn with(registrar: Box<dyn Registrar>) -> Self {
@@ -133,9 +164,13 @@ impl HotkeyService {
 
 /// Why the system did not accept a shortcut, for the user. Windows and X11 say
 /// when somebody has it. macOS gives no reason, and mostly not even an error.
-fn refusal(error: &global_hotkey::Error) -> String {
+pub(super) fn refusal(error: &global_hotkey::Error) -> String {
     let why = match error {
         global_hotkey::Error::AlreadyRegistered(_) => "Another app uses it.",
+        // Comes from `linux::shortcut`, with what to do.
+        global_hotkey::Error::FailedToRegister(why) if cfg!(target_os = "linux") => {
+            return why.clone();
+        }
         _ if cfg!(target_os = "macos") => {
             "macOS does not accept it, maybe because another app uses it."
         }
@@ -318,6 +353,7 @@ fn parse_key_token(token: &str) -> Option<Code> {
 }
 
 /// Convenience: returns true if the event is a real press (not a key-up).
+#[allow(dead_code)] // Linux has no such events
 pub fn is_pressed(event: &GlobalHotKeyEvent) -> bool {
     matches!(event.state, HotKeyState::Pressed)
 }

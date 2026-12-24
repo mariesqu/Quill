@@ -12,7 +12,7 @@
 /// past its snapshot and skips the restore, leaving the second paste's
 /// state intact. Before this, both threads would race to set the
 /// clipboard and one might win with stale data.
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
 fn paste_text(text: &str) -> Result<(), String> {
     use std::sync::atomic::Ordering;
     use std::time::Duration;
@@ -66,14 +66,29 @@ fn paste_text(text: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The text may have arrived, or may still arrive, so nothing may be said that
+/// is only true if it has not. In words for the user. Only Linux can tell: there
+/// Quill sees who reads the clipboard.
+#[derive(Debug)]
+#[allow(dead_code)] // the other systems make none
+pub struct Unsure(pub String);
+
+impl std::fmt::Display for Unsure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Unsure {}
+
 /// Time for the target to give the keyboard back to its text field.
 const FOCUS_SETTLE_DELAY: std::time::Duration = std::time::Duration::from_millis(60);
 
 /// Bring back the app the request was made for and paste `text` into it and
 /// no other. Blocks for up to about two seconds; call it on a blocking thread.
 ///
-/// On macOS this fails without a target, or when the target does not come to
-/// the front. Elsewhere it is [`crate::platform::focus::restore`], a short
+/// On macOS and Linux this fails without a target, or when the target does not
+/// come to the front. On Windows it is [`crate::platform::focus::restore`], a short
 /// wait and [`paste_text`], and a failed restore is only logged.
 pub fn restore_and_paste(text: &str, target: Option<FocusSnapshot>) -> anyhow::Result<()> {
     #[cfg(target_os = "macos")]
@@ -90,7 +105,9 @@ pub fn restore_and_paste(text: &str, target: Option<FocusSnapshot>) -> anyhow::R
         std::thread::sleep(FOCUS_SETTLE_DELAY);
         clipboard::paste_text(text, target)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    return crate::platform::linux::clipboard::paste_into(text, target, FOCUS_SETTLE_DELAY);
+    #[cfg(windows)]
     {
         if let Some(target) = target {
             if let Err(e) = crate::platform::focus::restore(target) {
@@ -105,11 +122,14 @@ pub fn restore_and_paste(text: &str, target: Option<FocusSnapshot>) -> anyhow::R
 /// Put the user's clipboard back now instead of half a second after a paste,
 /// and refuse later captures and pastes. Call it on the main thread when the
 /// event loop has ended. When AppKit ends the process instead, the macOS
-/// backend calls it; calling it again is harmless. Does nothing on other
-/// systems.
+/// backend calls it; calling it again is harmless. Does nothing on Windows.
 pub fn flush_clipboard() {
     #[cfg(target_os = "macos")]
-    match crate::platform::macos::clipboard::close() {
+    let closed = crate::platform::macos::clipboard::close();
+    #[cfg(target_os = "linux")]
+    let closed = crate::platform::linux::clipboard::close();
+    #[cfg(not(windows))]
+    match closed {
         Ok(()) => tracing::info!("clipboard closed"),
         Err(e) => tracing::error!("the clipboard was not put back: {e:#}"),
     }

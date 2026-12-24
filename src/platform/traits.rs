@@ -72,8 +72,8 @@ pub trait TextCapture: Send + Sync {
 /// Give the focus back to `target` and paste text there (simulated Ctrl+V).
 #[async_trait]
 pub trait TextReplace: Send + Sync {
-    /// `target` is where the text came from. Without one, macOS refuses; the
-    /// other systems paste into whatever has the focus.
+    /// `target` is where the text came from. Without one, macOS and Linux
+    /// refuse; Windows pastes into whatever has the focus.
     async fn paste(&self, text: &str, target: Option<FocusSnapshot>) -> anyhow::Result<()>;
 }
 

@@ -1,14 +1,14 @@
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
 use std::time::Duration;
 
 use async_trait::async_trait;
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
 use super::input::simulate_copy;
 use super::permission::{page_of, Access, SettingsPage};
 use super::selection::selected_text_and_bounds;
 use super::traits::{CaptureResult, CaptureSource, TextCapture};
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
 use crate::core::clipboard::mute_default;
 
 /// Maximum time to wait for the user's physical hotkey modifiers to be
@@ -31,7 +31,7 @@ const MODIFIER_POLL_INTERVAL: Duration = Duration::from_millis(5);
 ///   2. Try UIA first — zero side-effects, also yields the selection rectangle.
 ///   3. Fall back to the clipboard hack (save → Ctrl+C → read → restore) when
 ///      UIA returns nothing (element doesn't support Text pattern, or focus is
-///      in a non-UIA control).
+///      in a non-UIA control). Linux always does its own version of this.
 ///
 /// A result without text and without a `failure` means that nothing was
 /// selected.
@@ -65,8 +65,10 @@ pub fn capture_selection_blocking() -> CaptureResult {
     }
 
     // Step 3: clipboard fallback.
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
     let captured = clipboard_capture_fallback().map_err(anyhow::Error::msg);
+    #[cfg(target_os = "linux")]
+    let captured = super::linux::clipboard::capture_selection();
     #[cfg(target_os = "macos")]
     let captured = super::macos::clipboard::capture_selection();
     match captured {
@@ -112,7 +114,7 @@ fn failed(why: String, page: Option<SettingsPage>) -> CaptureResult {
 ///
 /// NOTE: `wait_for_hotkey_modifiers_released` is NOT called here; it is called
 /// once at the top of `capture_selection_blocking` before either path runs.
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
 fn clipboard_capture_fallback() -> Result<Option<String>, String> {
     tracing::debug!("clipboard_capture_fallback: starting");
     // Silence the clipboard monitor for the whole capture window.
@@ -190,9 +192,8 @@ fn clipboard_capture_fallback() -> Result<Option<String>, String> {
 ///
 /// On Windows this uses `GetAsyncKeyState`, which reads the real physical
 /// key state — unaffected by synthetic `SendInput` releases from enigo or
-/// other injectors. macOS reads the hardware state the same way. On Linux we
-/// fall back to a fixed short sleep because it doesn't exhibit the same enigo modifier-desync failure
-/// mode (its injection path handles held real-user modifiers differently).
+/// other injectors. macOS reads the hardware state the same way. Linux waits
+/// right before it sends Ctrl+C, which a terminal never gets.
 #[cfg(target_os = "windows")]
 fn wait_for_hotkey_modifiers_released() {
     use std::time::Instant;
@@ -225,14 +226,8 @@ fn wait_for_hotkey_modifiers_released() {
     super::macos::keys::wait_for_modifiers_released();
 }
 
-#[cfg(not(any(target_os = "windows", target_os = "macos")))]
-fn wait_for_hotkey_modifiers_released() {
-    // Give the user a brief window to release the hotkey before we inject.
-    // On Linux the enigo-vs-held-modifier desync hasn't been observed
-    // in practice — the platform injection paths handle it — but a small
-    // pause still helps avoid edge-case key-state flaps.
-    std::thread::sleep(Duration::from_millis(30));
-}
+#[cfg(target_os = "linux")]
+fn wait_for_hotkey_modifiers_released() {}
 
 /// Production implementation of `TextCapture`. Dispatches the synchronous
 /// `capture_selection_blocking` onto a blocking worker thread so the async

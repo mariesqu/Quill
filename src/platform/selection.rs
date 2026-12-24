@@ -1,6 +1,6 @@
 //! Accessibility queries about the focused control: selected text, bounds,
 //! editability. Backed by UI Automation on Windows and the Accessibility API on
-//! macOS; no backend elsewhere yet.
+//! macOS. Nothing on Linux: there `platform::capture` copies the selection.
 //!
 //! All functions are synchronous and may block on another process — call
 //! them from a blocking thread.
@@ -98,12 +98,12 @@ mod imp {
     }
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(target_os = "linux")]
 mod imp {
     use super::*;
 
     pub fn selected_text_and_bounds() -> Result<(Option<String>, Option<ScreenRect>)> {
-        Err(crate::platform::unsupported("reading the selection"))
+        Ok((None, None))
     }
 
     pub fn focused_element_bounds() -> Option<ScreenRect> {

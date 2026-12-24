@@ -1,6 +1,6 @@
 //! Screen geometry.
 //!
-//! [`ScreenRect`] units are physical pixels on Windows. macOS has no global
+//! [`ScreenRect`] units are physical pixels on Windows and Linux. macOS has no global
 //! pixel space, so there they are points times the overlay window's scale.
 //! Convert window sizes with [`units_per_logical_pixel`] and positions with
 //! [`window_position`].
@@ -8,13 +8,13 @@
 use super::traits::ScreenRect;
 
 /// Work area (screen minus taskbar/docks) of the monitor nearest to `rect`.
-/// `None` when this system has no backend for it yet.
+/// `None` when it is not known, as on Wayland.
 pub fn work_area_for_rect(rect: ScreenRect) -> Option<ScreenRect> {
     imp::work_area_for_rect(rect)
 }
 
 /// Work area of the monitor under the foreground window, falling back to the
-/// primary monitor. `None` when this system has no backend for it yet.
+/// primary monitor. `None` when it is not known, as on Wayland.
 pub fn work_area_for_foreground() -> Option<ScreenRect> {
     imp::work_area_for_foreground()
 }
@@ -158,19 +158,5 @@ mod imp {
 #[cfg(target_os = "macos")]
 use crate::platform::macos::screens as imp;
 
-#[cfg(not(any(windows, target_os = "macos")))]
-mod imp {
-    use super::ScreenRect;
-
-    pub fn work_area_for_rect(_rect: ScreenRect) -> Option<ScreenRect> {
-        None
-    }
-
-    pub fn work_area_for_foreground() -> Option<ScreenRect> {
-        None
-    }
-
-    pub fn cursor_position() -> Option<(i32, i32)> {
-        None
-    }
-}
+#[cfg(target_os = "linux")]
+use crate::platform::linux::screens as imp;

@@ -28,7 +28,7 @@ This project follows the [Contributor Covenant Code of Conduct](CODE_OF_CONDUCT.
 - **Feature requests** — open an issue using the feature request template
 - **Code** — fix a bug, implement a feature request, improve tests
 - **Documentation** — fix typos, improve explanations, add examples
-- **Platform support** — Linux needs someone to write its part of `src/platform/`
+- **Platform support** — try Quill on your Linux desktop, or help with Wayland
 
 If you plan a large change, open an issue first to discuss the approach before investing time in a PR.
 
@@ -40,7 +40,7 @@ You need [Rust](https://rustup.rs) 1.95 or later, and:
 
 - **Windows** — Microsoft C++ Build Tools
 - **macOS** — Xcode Command Line Tools (`xcode-select --install`)
-- **Linux** — the packages listed in [`.github/workflows/ci.yml`](.github/workflows/ci.yml). Quill builds there but is not usable yet
+- **Linux** — the packages listed in [`.github/workflows/ci.yml`](.github/workflows/ci.yml). Quill needs an X11 session
 
 ```bash
 git clone https://github.com/YOUR_USERNAME/Quill

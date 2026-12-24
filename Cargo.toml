@@ -1,7 +1,7 @@
 [package]
 name = "quill"
 version = "1.0.0"
-description = "Privacy-first, model-agnostic AI writing assistant for macOS and Windows"
+description = "Privacy-first, model-agnostic AI writing assistant for macOS, Windows and Linux"
 authors = ["Quill Contributors"]
 license = "MIT"
 repository = "https://github.com/mariesqu/Quill"
@@ -29,7 +29,9 @@ raw-window-handle = { version = "0.6", package = "raw-window-handle" }
 
 # Platform integration
 global-hotkey    = "0.5"
-tray-icon        = "0.14"
+# Its default feature, libxdo, is only for "Copy" and "Paste" menu items on
+# Linux, which Quill does not have. It would need another system library.
+tray-icon        = { version = "0.14", default-features = false }
 arboard          = "3"
 
 # Runtime + async
@@ -60,10 +62,23 @@ tracing             = "0.1"
 tracing-subscriber  = { version = "0.3", features = ["env-filter"] }
 tracing-appender    = "0.2"
 
-# Not on macOS: enigo 0.2's backend there is not `Send`, overwrites a buffer in
-# its keycode lookup and calls main-thread-only APIs from other threads.
-[target.'cfg(not(target_os = "macos"))'.dependencies]
+# Only on Windows. enigo 0.2's macOS backend is not `Send`, overwrites a buffer
+# in its keycode lookup and calls main-thread-only APIs from other threads. Its
+# Linux one needs libxdo, and cannot type a "c" on a Russian layout.
+[target.'cfg(windows)'.dependencies]
 enigo            = "0.2"
+
+# Only `src/platform/linux/` may use these crates. All were there before,
+# through others.
+[target.'cfg(target_os = "linux")'.dependencies]
+# The tray icon is one of GTK, which has to be started and given its turns.
+gtk              = "0.18"
+# To see whether the library for the tray icon is there: `tray-icon` ends the
+# process if it is not.
+libloading       = "0.8"
+# To wait for the X server and for work at the same time.
+rustix           = { version = "1", default-features = false, features = ["std", "event"] }
+x11rb            = { version = "0.13", features = ["randr", "res", "xfixes", "xinput", "xkb", "xtest"] }
 
 # Only `src/platform/macos/` may use these crates.
 [target.'cfg(target_os = "macos")'.dependencies]
