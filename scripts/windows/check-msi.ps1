@@ -82,8 +82,10 @@ function Assert-Runs($process) {
     Assert (-not $process.HasExited) 'Quill has ended after its start'
     Assert (Test-Log 'overlay hotkey registered') 'Quill has no shortcut'
     Assert (-not (Test-Log ' ERROR ')) 'Quill has logged an error'
-    # Not from Windows, where another program has installed it.
-    $runtime = @($process.Modules | Where-Object ModuleName -match '^(vcruntime|msvcp)')
+    # Not from Windows, where another program has installed it. `msvcp_win.dll`,
+    # without a number, is a part of Windows.
+    $runtime = @($process.Modules | Where-Object ModuleName -match '^(vcruntime|msvcp)\d')
+    Assert ($runtime.Count -gt 0) 'Quill has loaded no C++ runtime'
     $runtime | Select-Object -ExpandProperty FileName | Out-Host
     Assert (-not ($runtime | Where-Object FileName -notlike "$folder\*")) 'the C++ runtime is not the one of Quill'
     Get-Content $logs | Out-Host
