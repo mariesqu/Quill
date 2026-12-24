@@ -281,16 +281,13 @@ fn get_text_pattern(element: &IUIAutomationElement) -> Result<Option<IUIAutomati
         Err(e) => {
             use windows::Win32::Foundation::E_NOINTERFACE;
             // If the element simply doesn't implement the pattern, return None.
-            // For any other error, propagate it so the caller knows something
-            // unexpected happened.
-            if e.code() == E_NOINTERFACE {
+            // UI Automation says that with success and a null pointer, which
+            // `windows` turns into an error with the code of success.
+            if e.code() == E_NOINTERFACE || e.code().is_ok() {
                 Ok(None)
             } else {
-                // Some hosts return S_OK with a null pointer when the pattern is
-                // unsupported — but GetCurrentPatternAs will fail to from_abi a
-                // null, producing a different HRESULT.  Treat any failure as
-                // "pattern not available" since the UIA spec permits multiple
-                // success/failure paths for absent patterns.
+                // Something unexpected, such as an app that has just ended. There
+                // is no text to work with either way.
                 tracing::debug!("GetCurrentPatternAs failed ({e}); treating as no text pattern");
                 Ok(None)
             }

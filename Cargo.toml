@@ -143,6 +143,14 @@ features = [
     "Win32_UI_HiDpi",
 ]
 
+# For the text fields of the smoke tests.
+[target.'cfg(windows)'.dev-dependencies.windows]
+version = "0.58"
+features = [
+    "Win32_System_ApplicationInstallationAndServicing",
+    "Win32_System_LibraryLoader",
+]
+
 [features]
 default = []
 smoke   = []

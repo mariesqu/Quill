@@ -47,6 +47,10 @@ const ASK: Duration = Duration::from_millis(250);
 /// The same after [`IDLE_AFTER`] without input or event.
 const ASK_IDLE: Duration = Duration::from_secs(2);
 const IDLE_AFTER: Duration = Duration::from_secs(10);
+/// Looks after the last input or event, [`ASK`] apart, so for nearly a second. An
+/// app may show its selection late, as after "Select All" in a long document.
+/// While input goes on, there is still only one look for every question.
+const LOOKS: u8 = 4;
 
 // Have we applied native styles to the pencil window yet? Styles must be applied
 // AFTER the event loop creates the native window (i.e., after the first
@@ -77,9 +81,7 @@ const PENCIL_HEIGHT_PX: i32 = 32;
 struct Watch {
     next: Instant,
     last_look: Option<Instant>,
-    /// Looks to do in any case. After every sign of the user there are two: an
-    /// app may need a moment for a key press, and some tell about a change before
-    /// it can be seen.
+    /// Looks to do in any case. Every sign of the user makes it [`LOOKS`].
     owed: u8,
     is_visible: bool,
     /// See [`caret::last_input`]. Only another value means something.
@@ -94,7 +96,7 @@ impl Watch {
         Self {
             next: now,
             last_look: None,
-            owed: 2,
+            owed: LOOKS,
             is_visible: false,
             input: None,
             last_sign: now,
@@ -102,7 +104,7 @@ impl Watch {
     }
 
     fn on_sign(&mut self, now: Instant) {
-        self.owed = 2;
+        self.owed = LOOKS;
         self.last_sign = now;
     }
 
@@ -499,7 +501,7 @@ mod tests {
         let mut fake = Fake::new();
         assert_eq!(
             fake.wait(SECOND),
-            (4, 2),
+            (4, 4),
             "something may be selected already"
         );
         assert_eq!(fake.wait(8 * SECOND), (32, 0));
@@ -508,15 +510,16 @@ mod tests {
     }
 
     #[test]
-    fn it_looks_twice_after_an_input_and_then_asks_often_again() {
+    fn it_looks_for_a_second_after_an_input_and_then_asks_often_again() {
         let mut fake = Fake::idle();
         fake.input += 1;
-        let (_, looks) = fake.wait(ASK_IDLE + ASK * 2);
-        assert_eq!(looks, 2);
+        let (_, looks) = fake.wait(ASK_IDLE + SECOND);
+        assert_eq!(looks, 4);
         assert_eq!(fake.wait(SECOND), (4, 0));
         fake.input += 1;
-        assert_eq!(fake.wait(ASK).1, 1, "seen within {ASK:?}");
-        assert_eq!(fake.wait(ASK).1, 1);
+        for n in 0..4 {
+            assert_eq!(fake.wait(ASK).1, 1, "{n}: one every {ASK:?}");
+        }
         assert_eq!(fake.wait(SECOND).1, 0);
     }
 
@@ -527,7 +530,7 @@ mod tests {
         fake.wait(SECOND);
         assert_eq!(fake.wait(SECOND).1, 0);
         fake.input = 0;
-        assert_eq!(fake.wait(SECOND).1, 2);
+        assert_eq!(fake.wait(SECOND).1, 4);
         assert_eq!(fake.wait(SECOND).1, 0);
     }
 
@@ -562,7 +565,7 @@ mod tests {
             let mut fake = Fake::idle();
             fake.watch.on_event(event, fake.now);
             assert_eq!(fake.watch.next, fake.now, "{event:?}");
-            assert_eq!(fake.wait(ASK * 2), (2, 2), "{event:?}");
+            assert_eq!(fake.wait(SECOND), (4, 4), "{event:?}");
             assert_eq!(fake.wait(SECOND), (4, 0), "{event:?}");
         }
     }
@@ -681,8 +684,8 @@ mod tests {
         /// The number of looks, once there are no more of them.
         fn looks_at_rest(&self) -> u64 {
             let looks = || self.desktop.looks.load(Ordering::Relaxed);
-            // More than enough for the second look.
-            thread::sleep(ASK * 4);
+            // More than enough for the last look.
+            thread::sleep(ASK * 8);
             let before = looks();
             thread::sleep(ASK * 4);
             assert_eq!(looks(), before, "it looks while nothing happens");
@@ -700,7 +703,7 @@ mod tests {
     fn a_selection_without_an_event_is_seen_and_its_end_is_never_missed() {
         let worker = Worker::start(0);
         assert_eq!(worker.next(), PencilCmd::Hide);
-        assert_eq!(worker.looks_at_rest(), 2);
+        assert_eq!(worker.looks_at_rest(), 4);
 
         worker.focus(control(true, true));
         worker.input();
