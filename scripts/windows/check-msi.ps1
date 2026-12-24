@@ -1,0 +1,112 @@
+# Install, start, update and uninstall Quill with its installer. Only for
+# GitHub's machines, because it changes the installed Quill and its settings.
+#
+#   pwsh scripts/windows/check-msi.ps1 <new.msi> <version> <msi of 1.0.0>
+param(
+    [Parameter(Mandatory)][string]$Msi,
+    [Parameter(Mandatory)][string]$Version,
+    [Parameter(Mandatory)][string]$OldMsi
+)
+$ErrorActionPreference = 'Stop'
+if ($env:CI -ne 'true') { throw "only for GitHub's machines" }
+$Msi = (Resolve-Path $Msi).Path
+$OldMsi = (Resolve-Path $OldMsi).Path
+$folder = "$env:ProgramFiles\Quill"
+$shortcut = "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\Quill\Quill.lnk"
+$logs = "$HOME\.quill\quill.log.*"
+
+function Assert($isTrue, $message) {
+    if ($isTrue) { return }
+    Write-Host "Quill's log:"
+    Get-Content $logs -ErrorAction Ignore | Out-Host
+    throw $message
+}
+
+# $what: /i or /x
+function Invoke-Msi($what, $package) {
+    Write-Host "── msiexec $what $package"
+    $log = Join-Path $env:RUNNER_TEMP 'msi.log'
+    $process = Start-Process msiexec -PassThru `
+        -ArgumentList $what, "`"$package`"", '/qn', '/norestart', '/l*v', "`"$log`""
+    # Without this, PowerShell does not keep the exit code.
+    $null = $process.Handle
+    $ended = $process.WaitForExit(180000)
+    # 3010 would be: done, but Windows has to be restarted.
+    if (-not $ended -or $process.ExitCode -ne 0) {
+        Get-Content $log -Tail 150 -ErrorAction Ignore | Out-Host
+        if (-not $ended) { throw 'the installer did not end within three minutes' }
+        throw "the installer ended with $($process.ExitCode)"
+    }
+}
+
+function Get-Entry {
+    @(Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
+        'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction Ignore |
+        Where-Object { $_.PSObject.Properties['DisplayName'] -and $_.DisplayName -eq 'Quill' })
+}
+
+function Assert-Installed($version) {
+    $entries = Get-Entry
+    Assert ($entries.Count -eq 1) "Windows lists $($entries.Count) versions of Quill"
+    Assert ($entries[0].DisplayVersion -eq $version) "Windows lists Quill $($entries[0].DisplayVersion)"
+    $file = (Get-Item "$folder\quill.exe").VersionInfo.ProductVersion
+    Assert ($file -like "$version*") "quill.exe is $file"
+}
+
+# From the Start menu, as a user does.
+function Start-Quill {
+    Write-Host '── start Quill'
+    Remove-Item $logs -ErrorAction Ignore
+    Start-Process $shortcut
+    for ($waited = 0; $waited -lt 60; $waited++) {
+        $process = Get-Process quill -ErrorAction Ignore
+        if ($process) { return $process }
+        Start-Sleep 1
+    }
+    Assert $false 'Quill did not start'
+}
+
+function Assert-Runs($process) {
+    for ($waited = 0; -not (Select-String -Quiet ' started at_login=' $logs -ErrorAction Ignore); $waited++) {
+        Assert (-not $process.HasExited) 'Quill has ended'
+        Assert ($waited -lt 60) 'Quill did not start within a minute'
+        Start-Sleep 1
+    }
+    Start-Sleep 10
+    Assert (-not $process.HasExited) 'Quill has ended after its start'
+    Assert (Select-String -Quiet 'overlay hotkey registered' $logs) 'Quill has no shortcut'
+    Assert (-not (Select-String -Quiet ' ERROR ' $logs)) 'Quill has logged an error'
+    # Not from Windows, where another program has installed it.
+    $runtime = @($process.Modules | Where-Object ModuleName -match '^(vcruntime|msvcp)')
+    $runtime | Select-Object -ExpandProperty FileName | Out-Host
+    Assert (-not ($runtime | Where-Object FileName -notlike "$folder\*")) 'the C++ runtime is not the one of Quill'
+    Get-Content $logs | Out-Host
+}
+
+function Assert-Uninstalled {
+    Assert (-not (Get-Process quill -ErrorAction Ignore)) 'Quill still runs'
+    Assert (-not (Test-Path $folder)) "$folder is still there"
+    Assert (-not (Test-Path $shortcut)) 'the entry in the Start menu is still there'
+    Assert ((Get-Entry).Count -eq 0) 'Windows still lists Quill'
+}
+
+Write-Host '── a new installation, uninstalled while Quill runs'
+Invoke-Msi /i $Msi
+Assert-Installed $Version
+Assert-Runs (Start-Quill)
+Invoke-Msi /x $Msi
+Assert-Uninstalled
+
+Write-Host '── an update of 1.0.0 while it runs'
+Invoke-Msi /i $OldMsi
+Assert-Installed '1.0.0'
+$old = Start-Quill
+Start-Sleep 5
+Assert (-not $old.HasExited) '1.0.0 has ended'
+Invoke-Msi /i $Msi
+Assert $old.HasExited '1.0.0 still runs'
+Assert-Installed $Version
+Assert-Runs (Start-Quill)
+Invoke-Msi /x $Msi
+Assert-Uninstalled
+Write-Host 'The installer works'

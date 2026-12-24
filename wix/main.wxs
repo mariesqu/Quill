@@ -1,13 +1,12 @@
-<?xml version='1.0' encoding='windows-1252'?>
+<?xml version='1.0' encoding='utf-8'?>
 <!--
   Quill Windows installer (WiX Toolset 3.x source).
 
-  Builds via `cargo wix` after `cargo build` (release profile). Result:
-  `target/wix/quill-<version>-x86_64.msi` — a single-file installer
-  that drops `quill.exe` into Program Files\Quill, creates a Start
-  Menu shortcut, and registers an Add/Remove Programs entry. No
-  ADMIN scripts, no PATH mutation, no system service — just a clean
-  application install.
+  Built by `scripts/windows/msi.ps1`, which also sets the variables. Result:
+  `quill-<version>-x86_64.msi`, a single-file installer that drops
+  `quill.exe` into Program Files\Quill, creates a Start Menu shortcut, and
+  registers an Add/Remove Programs entry. No ADMIN scripts, no PATH
+  mutation, no system service, just a clean application install.
 
   Stable identifiers:
     - UpgradeCode: F960E36B-C868-4FA3-9B8E-32059B212A88 (NEVER change
@@ -75,6 +74,28 @@
                             Source='target\release\quill.exe'
                             KeyPath='yes' />
                     </Component>
+
+                    <!--
+                      The C++ runtime of Microsoft, which Windows does not
+                      have by itself. Next to quill.exe, where only Quill
+                      uses it.
+                    -->
+                    <Component Id='VcRuntime' Guid='*' Win64='yes'>
+                        <File Id='VcRuntimeFile' Source='$(var.VcRuntimeDir)\vcruntime140.dll' KeyPath='yes' />
+                    </Component>
+                    <Component Id='VcRuntime1' Guid='*' Win64='yes'>
+                        <File Id='VcRuntime1File' Source='$(var.VcRuntimeDir)\vcruntime140_1.dll' KeyPath='yes' />
+                    </Component>
+                    <Component Id='VcMsvcp' Guid='*' Win64='yes'>
+                        <File Id='VcMsvcpFile' Source='$(var.VcRuntimeDir)\msvcp140.dll' KeyPath='yes' />
+                    </Component>
+
+                    <Component Id='License' Guid='*' Win64='yes'>
+                        <File Id='LicenseFile' Name='LICENSE.txt' Source='LICENSE' KeyPath='yes' />
+                    </Component>
+                    <Component Id='InterLicense' Guid='*' Win64='yes'>
+                        <File Id='InterLicenseFile' Source='resources\fonts\Inter-LICENSE.txt' KeyPath='yes' />
+                    </Component>
                 </Directory>
             </Directory>
 
@@ -114,7 +135,7 @@
         </Directory>
 
         <!-- ── Feature aggregation ──────────────────────────────────
-             Single feature ('Complete') containing both components. The
+             Single feature ('Complete') containing all components. The
              user doesn't see an MSI feature picker; this just lumps
              them under one install. -->
         <Feature
@@ -126,6 +147,11 @@
             ConfigurableDirectory='APPLICATIONFOLDER'
             AllowAdvertise='no'>
             <ComponentRef Id='QuillExe' />
+            <ComponentRef Id='VcRuntime' />
+            <ComponentRef Id='VcRuntime1' />
+            <ComponentRef Id='VcMsvcp' />
+            <ComponentRef Id='License' />
+            <ComponentRef Id='InterLicense' />
             <ComponentRef Id='QuillStartMenuShortcut' />
         </Feature>
 
@@ -145,11 +171,32 @@
              advertised default path for repair scenarios. -->
         <Property Id='WIXUI_INSTALLDIR' Value='APPLICATIONFOLDER' />
 
-        <!-- ── UI: minimal, license-free silent-friendly ───────────
-             WixUI_Minimal shows a single-page click-through wizard
-             (no license page, no feature picker). End users see one
-             dialog with an Install button. /quiet mode also works
-             for silent installs. -->
+        <!-- ── Close a running Quill ────────────────────────────────
+             Before an update, a repair or an uninstall. Quill has no
+             window that ends it, so Windows would ask the user what to
+             do and then want a restart. This runs before Windows looks
+             for files in use, as the user who installs. It fails if
+             Quill does not run, which is ignored. -->
+        <SetProperty
+            Id='WixQuietExecCmdLine'
+            Value='"[SystemFolder]taskkill.exe" /F /IM quill.exe'
+            Before='CloseQuill'
+            Sequence='execute' />
+        <CustomAction
+            Id='CloseQuill'
+            BinaryKey='WixCA'
+            DllEntry='WixQuietExec'
+            Execute='immediate'
+            Return='ignore' />
+        <InstallExecuteSequence>
+            <Custom Action='CloseQuill' Before='InstallValidate' />
+        </InstallExecuteSequence>
+
+        <!-- ── UI: minimal, silent-friendly ─────────────────────────
+             WixUI_Minimal shows one page with the licence and an Install
+             button. Without the variable, the licence is a sample text of
+             WiX. /quiet mode also works for silent installs. -->
+        <WixVariable Id='WixUILicenseRtf' Value='$(var.LicenseRtf)' />
         <UIRef Id='WixUI_Minimal' />
     </Product>
 </Wix>

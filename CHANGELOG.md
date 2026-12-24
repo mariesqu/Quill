@@ -5,7 +5,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
-## [Unreleased]
+## [1.1.0] — 2026-12-24
 
 ### Security — replace your OpenAI key if you used it with 1.0.0
 
@@ -13,24 +13,36 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
-- **macOS:** selection, replacing, menu bar, permission guidance, and `scripts/macos/bundle.sh` to build `Quill.app`.
-- **Linux with X11:** selection, replacing, tray and shortcut. On Wayland only the window works, and Quill says so.
+- **macOS 12 or later:** selection, replacing, menu bar and permission guidance. The download is one app for Apple chips and Intel.
+- **Linux with X11:** selection, replacing, tray and shortcut, as a `.deb` and a `.tar.gz`. On Wayland only the window works, and Quill says so.
 - **Fix Grammar shows every change.** Each one can be undone before replacing.
 - A new, quieter design in light and dark, with larger and more legible type. The history can be searched, and the voice has its own page.
-- Saved settings count at once, without a restart. Opening Quill again shows its window.
+- Saved settings count at once, without a restart. Opening Quill again shows its window, and never starts a second copy.
+- SHA-256 sums of all downloads.
 
 ### Changed
 
 - The command palette and its shortcut are gone; the card has one list with all actions. `hotkey_palette` in `user.yaml` does nothing any more.
 - Results of the workspace are copied, not pasted.
+- On Windows, Quill sleeps while nothing happens. The hidden pencil woke it about 60 times a second.
+- The Windows installer closes a running Quill, brings the C++ runtime that Quill needs, and shows Quill's licence instead of a sample text.
 
 ### Fixed
 
-- A new request could be cancelled by the one before it, and steps of a chain could mix their texts.
+- A new request could be cancelled by the one before it, and steps of a chain could mix their texts. Stop had no effect until the provider answered.
 - An answer that broke off in the middle was shown as complete.
 - A failed Replace or an unreadable selection was not reported.
+- Replace dropped the spaces around the selected text.
 - Long answers slowed the window down.
-- Chinese and Japanese text was missing in some places.
+- With the Claude CLI, a text that starts with `-` or is very long failed.
+
+## [1.0.0] — 2026-04-17
+
+First stable release of the Slint rewrite. The Tauri + Python-sidecar
+stack is gone; Quill is now a single native `quill.exe` built on Rust +
+Slint with a warm-editorial three-tier window model (Overlay / Palette /
+Workspace). Engine and cancel protocol verified across 15 rounds of
+adversarial judgment-day review on Opus 4.7.
 
 ### Added — Windows installer pipeline
 
@@ -42,14 +54,6 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Fixed — clippy::unnecessary_sort_by on Rust 1.95+
 
 - `core/modes.rs` — replaced `sort_by(|(a,_),(b,_)| a.cmp(b))` with `sort_by_key(|(a,_)| *a)` in `modes_list` and `chains_list`. Surfaced by Rust 1.95's new clippy lint.
-
-## [1.0.0] — 2026-04-17
-
-First stable release of the Slint rewrite. The Tauri + Python-sidecar
-stack is gone; Quill is now a single native `quill.exe` built on Rust +
-Slint with a warm-editorial three-tier window model (Overlay / Palette /
-Workspace). Engine and cancel protocol verified across 15 rounds of
-adversarial judgment-day review on Opus 4.7.
 
 ### Added — Claude Code CLI provider
 
@@ -127,4 +131,6 @@ adversarial judgment-day review on Opus 4.7.
 
 - API errors now surface a human-readable message (bad key, model not found, rate limit, etc.) instead of a raw HTTP status code
 
+[1.1.0]: https://github.com/mariesqu/Quill/releases/tag/v1.1.0
+[1.0.0]: https://github.com/mariesqu/Quill/releases/tag/v1.0.0
 [0.1.0]: https://github.com/mariesqu/Quill/releases/tag/v0.1.0

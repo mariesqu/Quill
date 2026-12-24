@@ -48,12 +48,25 @@ Open Quill again, or choose **Open workspace** in the feather menu, for a full w
 
 | System | State |
 |---|---|
-| **macOS** 12 or later | Works, tried by hand on macOS 27. No download yet: [build it](#build-and-run) |
-| **Windows** 10 and 11 | The [1.0.0 installer](https://github.com/mariesqu/Quill/releases/latest) has the earlier design. The version described here passes the automatic tests, but has not been tried by hand yet: [build it](#build-and-run) |
-| **Linux** with X11 | Works in automatic tests with real editors, but has not been tried by hand on a full desktop yet: [build it](#build-and-run) |
+| **macOS** 12 or later | Works, tried by hand on macOS 27 with an Apple chip |
+| **Windows** 10 and 11 | Passes the automatic tests, but this version has not been tried by hand yet |
+| **Linux** with X11 | Early version. Works in automatic tests with real editors, but has not been tried by hand on a full desktop yet |
 | **Linux** with Wayland | Only the window works: paste a text there and copy the result. The shortcut, reading and pasting need X11 |
 
-**On a Mac,** the first press of the shortcut makes macOS ask for permission, because Quill has to read the selected text and paste the result. Turn on Quill under **System Settings > Privacy & Security > Accessibility**. macOS 27 calls that page **Device Control and Data Access**.
+### Install
+
+Get the file for your system from the [latest release](https://github.com/mariesqu/Quill/releases/latest):
+
+| System | File | Then |
+|---|---|---|
+| macOS | `.dmg` | Drag Quill to Applications and open it. macOS stops it the first time: click **Done**, then **Open Anyway** under **System Settings > Privacy & Security** |
+| Windows | `.msi` | Open it. If Windows warns you, click **More info**, then **Run anyway** |
+| Ubuntu 22.04, Debian 12, or later | `.deb` | `sudo apt install ./quill_*_amd64.deb` in the folder with the download |
+| Other Linux systems | `.tar.gz` | Unpack it and follow its `README.txt` |
+
+The release page has the steps in detail. You can also [build Quill yourself](#build-and-run).
+
+**On a Mac,** the first press of the shortcut makes macOS ask for permission, because Quill has to read the selected text and paste the result. Turn on Quill under **System Settings > Privacy & Security > Accessibility**. macOS 27 calls that page **Device Control and Data Access**. After an update, turn Quill off and on again there.
 
 **On Linux,** Wayland keeps apps from reading and typing in other apps' windows. Ubuntu and Fedora use it by default, and some systems no longer offer X11. Quill tells you when its window opens. On a desktop without a tray, `Ctrl+Q` in a Quill window quits. A terminal inside an editor, such as the one in VS Code, can't be told apart from the editor: the shortcut presses `Ctrl+C` there, which can stop a running program.
 
