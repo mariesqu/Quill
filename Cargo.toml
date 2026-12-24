@@ -67,8 +67,6 @@ tracing-appender    = "0.2"
 # Linux one needs libxdo, and cannot type a "c" on a Russian layout.
 [target.'cfg(windows)'.dependencies]
 enigo            = "0.2"
-# The `implement` macro of `windows` names it. The same version as `windows`.
-windows-core     = "0.58"
 
 # Only `src/platform/linux/` may use these crates. All were there before,
 # through others.
@@ -130,7 +128,6 @@ objc2-core-graphics   = { version = "0.3", default-features = false, features = 
 [target.'cfg(windows)'.dependencies.windows]
 version = "0.58"
 features = [
-    "implement",
     "Win32_Foundation",
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Input_KeyboardAndMouse",

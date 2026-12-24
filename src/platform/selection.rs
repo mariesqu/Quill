@@ -37,34 +37,11 @@ pub fn focused_element_bounds() -> Option<ScreenRect> {
     imp::focused_element_bounds()
 }
 
-/// What the pencil follows: the control with the focus, and what is selected
-/// there.
-#[cfg(windows)]
-pub use super::uia::FocusedText;
-
-/// Only the pencil asks, and it is disabled here. On macOS, following the caret
-/// would mean polling, and Slint's `show()` takes the key focus.
-#[cfg(not(windows))]
-pub struct FocusedText;
-
-#[cfg(not(windows))]
-impl FocusedText {
-    /// `events` gets what [`FocusedText::follow`] is about.
-    pub fn new(_events: std::sync::mpsc::Sender<super::caret::FocusEvent>) -> Self {
-        Self
-    }
-
-    /// Is the focused control editable, and where is its selection? `None`
-    /// means the accessibility service itself is unavailable, so nothing is
-    /// known about the focused control.
-    pub fn look(&mut self) -> Option<CaretQuery> {
-        None
-    }
-
-    /// From now on, be told when the focus changes, and also the selection in
-    /// the control of the last `look`. That may take a while, so use first what
-    /// `look` has said.
-    pub fn follow(&mut self) {}
+/// Combined lookup for the pencil: is the focused control editable, and
+/// where is its selection? `None` means the accessibility service itself is
+/// unavailable, so nothing is known about the focused control.
+pub fn editable_caret_or_element_bounds() -> Option<CaretQuery> {
+    imp::editable_caret_or_element_bounds()
 }
 
 #[cfg(windows)]
@@ -84,6 +61,12 @@ mod imp {
         Uia::with(|uia| uia.element_bounds().ok().flatten())
             .ok()
             .flatten()
+    }
+
+    pub fn editable_caret_or_element_bounds() -> Option<CaretQuery> {
+        // Uia::with lazily initialises COM + IUIAutomation on the calling
+        // thread's first call.
+        Uia::with(|uia| uia.editable_caret_or_element_bounds()).ok()
     }
 }
 
@@ -107,6 +90,12 @@ mod imp {
         let pid = apps::frontmost_other_pid().ok().flatten()?;
         ax::focused_element_bounds(pid).map(screens::to_screen)
     }
+
+    /// Only the pencil asks, and it is disabled on macOS: following the caret
+    /// would mean polling, and Slint's `show()` takes the key focus.
+    pub fn editable_caret_or_element_bounds() -> Option<CaretQuery> {
+        None
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -118,6 +107,10 @@ mod imp {
     }
 
     pub fn focused_element_bounds() -> Option<ScreenRect> {
+        None
+    }
+
+    pub fn editable_caret_or_element_bounds() -> Option<CaretQuery> {
         None
     }
 }
