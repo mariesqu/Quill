@@ -116,3 +116,5 @@ Branch: `feat/cross-platform-performance`. Base: `b1af4fa`.
   7. "No tray" is decided once, 3 s after the start. A slow panel gives a false message at every login. Look again for longer, and take the message back if the icon appears.
   8. GTK is polled 20 times a second for as long as Quill runs, also without a tray.
   9. The drag flag is shared by all windows.
+- **L57** Fourth run (51582094039, `d1f54a0`): 19 of 22 smoke tests; the hanging app and the file dialog pass. The nine points of L56 are fixed, and also a hang of Export (GTK belonged to the main thread, which waits for the dialog). Open: whether Quill is quiet when idle; the fifth run answers it per thread.
+- **L58** Found on the way, for a task of its own: on Windows the hidden pencil wakes Quill about 30 times a second to look at the pointer, and another thread asks about the focused field about 8 times a second.
