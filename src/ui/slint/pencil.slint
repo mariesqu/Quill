@@ -14,6 +14,10 @@ export component PencilWindow inherits Window {
 
     callback clicked();
 
+    // Rust calls this with `true` when the pencil appears and with `false` when
+    // it goes; see `pencil_window::follow_pointer`.
+    callback watch-pointer(bool);
+
     Rectangle {
         width: 100%;
         height: 100%;

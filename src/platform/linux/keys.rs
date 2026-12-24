@@ -9,7 +9,7 @@ use x11rb::protocol::xkb::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::{ConnectionExt as _, ModMask, KEY_PRESS_EVENT, KEY_RELEASE_EVENT};
 use x11rb::protocol::xtest::ConnectionExt as _;
 
-use super::rules::{any_down, find_key, Key};
+use super::rules::{any_down, find_key, press_while_held, Key, KeysFailed};
 use super::session::plain;
 use super::x11::{x11, X11};
 
@@ -123,9 +123,15 @@ pub fn wait_until_released() -> Result<()> {
     Ok(())
 }
 
-/// Send the shortcut to the window that has the keyboard.
-pub fn send(shortcut: Shortcut) -> Result<()> {
-    let x = x11()?;
+/// What to press, and in which layout.
+struct Plan {
+    held: Vec<u8>,
+    letter: u8,
+    /// The layout to change to for this, and the one to change back to.
+    switched: Option<(xkb::Group, xkb::Group)>,
+}
+
+fn plan(x: &X11, shortcut: Shortcut) -> Result<Plan> {
     let keys = read_keys(x)?;
     let (active, locked) = if x.has_xkb {
         let state = x.conn.xkb_get_state(core_keyboard())?.reply()?;
@@ -149,18 +155,32 @@ pub fn send(shortcut: Shortcut) -> Result<()> {
     if shortcut == Shortcut::PasteInTerminal {
         held.push(modifier(SHIFT)?);
     }
-
     // With a Russian layout, for one, no key types a "c". Then the layout is
     // changed for this one key press: its event says which one was active.
-    let switched = layout.zip(locked);
-    if let Some((layout, _)) = switched {
-        lock_layout(x, xkb::Group::from(layout as u8))?;
+    let switched = layout.map(|layout| xkb::Group::from(layout as u8));
+    Ok(Plan {
+        held,
+        letter,
+        switched: switched.zip(locked),
+    })
+}
+
+/// Send the shortcut to the window that has the keyboard.
+pub fn send(shortcut: Shortcut) -> Result<(), KeysFailed<anyhow::Error>> {
+    let x = x11().map_err(KeysFailed::before_any)?;
+    let plan = plan(x, shortcut).map_err(KeysFailed::before_any)?;
+    if let Some((layout, _)) = plan.switched {
+        lock_layout(x, layout).map_err(KeysFailed::before_any)?;
     }
-    let pressed = press_while_held(&held, letter, |code, down| send_event(x, code, down));
-    if let Some((_, before)) = switched {
-        lock_layout(x, before)?;
-    }
-    pressed
+    let pressed = press_while_held(&plan.held, plan.letter, |code, down| {
+        send_event(x, code, down)
+    });
+    let is_back = plan.switched.map_or(Ok(()), |(_, old)| lock_layout(x, old));
+    pressed?;
+    is_back.map_err(|error| KeysFailed {
+        error,
+        any_pressed: true,
+    })
 }
 
 fn lock_layout(x: &X11, layout: xkb::Group) -> Result<()> {
@@ -179,52 +199,4 @@ fn send_event(x: &X11, code: u8, down: bool) -> Result<()> {
     };
     let request = x.conn.xtest_fake_input(kind, code, 0, x.root, 0, 0, 0)?;
     Ok(request.check()?)
-}
-
-/// Press `letter` while `held` are down. They are released even when a key
-/// fails: left held, they would turn everything typed into shortcuts.
-fn press_while_held(
-    held: &[u8],
-    letter: u8,
-    mut send: impl FnMut(u8, bool) -> Result<()>,
-) -> Result<()> {
-    let mut result = Ok(());
-    let mut down = Vec::new();
-    for code in held.iter().chain([&letter]) {
-        result = send(*code, true);
-        if result.is_err() {
-            break;
-        }
-        down.push(*code);
-    }
-    for code in down.into_iter().rev() {
-        result = result.and(send(code, false));
-    }
-    result
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn every_key_that_went_down_comes_up_again() {
-        let run = |failing: Option<u8>| {
-            let mut sent = Vec::new();
-            let result = press_while_held(&[37, 50], 55, |code, down| {
-                if failing == Some(code) && down {
-                    anyhow::bail!("refused");
-                }
-                sent.push((code, down));
-                Ok(())
-            });
-            (sent, result.is_ok())
-        };
-        let (d, u) = (true, false);
-        let all = vec![(37, d), (50, d), (55, d), (55, u), (50, u), (37, u)];
-        assert_eq!(run(None), (all, true));
-        let no_letter = vec![(37, d), (50, d), (50, u), (37, u)];
-        assert_eq!(run(Some(55)), (no_letter, false));
-        assert_eq!(run(Some(37)), (vec![], false));
-    }
 }

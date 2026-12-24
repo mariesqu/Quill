@@ -16,8 +16,9 @@ use windows::Win32::System::Ole::{
     SafeArrayGetVartype, SafeArrayUnaccessData,
 };
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationTextPattern,
-    IUIAutomationTextRange, UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_TextPatternId,
+    CUIAutomation8, IUIAutomation, IUIAutomationElement, IUIAutomationTextPattern,
+    IUIAutomationTextRange, TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start,
+    UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_TextPatternId,
 };
 
 use super::selection::{CaretQuery, FocusedControl};
@@ -53,9 +54,11 @@ impl Uia {
             }
         }
 
+        // Not the older `CUIAutomation`: for the simple text fields of Windows, as
+        // in Notepad, it says that they have no text.
         let automation: IUIAutomation = unsafe {
-            CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
-                .context("CoCreateInstance(CUIAutomation)")?
+            CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)
+                .context("CoCreateInstance(CUIAutomation8)")?
         };
 
         Ok(Self { automation })
@@ -74,6 +77,9 @@ impl Uia {
     /// element doesn't support the Text pattern or nothing is selected.
     pub fn selected_text(&self) -> Result<Option<String>> {
         let element = self.focused_element()?;
+        if is_password(&element) {
+            return Ok(None);
+        }
         let Some(pattern) = get_text_pattern(&element)? else {
             return Ok(None);
         };
@@ -150,8 +156,9 @@ impl Uia {
 
         // Only bother with the caret lookup when the control is actually
         // editable. For non-editable focus events the pencil is hidden
-        // anyway — no point paying the extra COM cost.
-        if editable {
+        // anyway — no point paying the extra COM cost. Some controls have a
+        // rectangle for the caret too, so that is no sign of a selection.
+        if editable && has_selection(&element).unwrap_or(false) {
             if let Ok(Some(caret)) = selection_bounds_for(&element) {
                 return Ok(Some(FocusedControl {
                     rect: caret,
@@ -179,7 +186,7 @@ impl Uia {
     }
 
     /// Return `true` if `element` is an editable text control (Edit or
-    /// Document), is enabled, and supports the UIA Text pattern.
+    /// Document), is enabled, has no password, and supports the UIA Text pattern.
     pub fn is_editable_text(&self, element: &IUIAutomationElement) -> Result<bool> {
         let control_type = unsafe { element.CurrentControlType().context("CurrentControlType")? };
         let is_edit_or_doc =
@@ -207,12 +214,40 @@ impl Uia {
             return Ok(false);
         }
         let enabled: BOOL = unsafe { element.CurrentIsEnabled().context("CurrentIsEnabled")? };
-        if !enabled.as_bool() {
+        if !enabled.as_bool() || is_password(element) {
             return Ok(false);
         }
         let pattern = get_text_pattern(element)?;
         Ok(pattern.is_some())
     }
+}
+
+/// Whether `element` is a field for a password, or nobody knows. Quill never
+/// reads one.
+fn is_password(element: &IUIAutomationElement) -> bool {
+    // SAFETY: an element of UI Automation.
+    unsafe { element.CurrentIsPassword() }.map_or(true, |is_password| is_password.as_bool())
+}
+
+/// Whether anything is selected in `element`. A caret alone is a selection
+/// without a length.
+fn has_selection(element: &IUIAutomationElement) -> Result<bool> {
+    let Some(pattern) = get_text_pattern(element)? else {
+        return Ok(false);
+    };
+    let (start, end) = (TextPatternRangeEndpoint_Start, TextPatternRangeEndpoint_End);
+    // SAFETY: plain calls with objects of UI Automation.
+    unsafe {
+        let ranges = pattern.GetSelection().context("GetSelection")?;
+        for n in 0..ranges.Length().context("ranges.Length")? {
+            let range = ranges.GetElement(n).context("ranges.GetElement")?;
+            let length = range.CompareEndpoints(start, &range, end);
+            if length.context("range.CompareEndpoints")? != 0 {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// Shared implementation for `selection_bounds` / the caret path in
@@ -281,16 +316,13 @@ fn get_text_pattern(element: &IUIAutomationElement) -> Result<Option<IUIAutomati
         Err(e) => {
             use windows::Win32::Foundation::E_NOINTERFACE;
             // If the element simply doesn't implement the pattern, return None.
-            // For any other error, propagate it so the caller knows something
-            // unexpected happened.
-            if e.code() == E_NOINTERFACE {
+            // UI Automation says that with success and a null pointer, which
+            // `windows` turns into an error with the code of success.
+            if e.code() == E_NOINTERFACE || e.code().is_ok() {
                 Ok(None)
             } else {
-                // Some hosts return S_OK with a null pointer when the pattern is
-                // unsupported — but GetCurrentPatternAs will fail to from_abi a
-                // null, producing a different HRESULT.  Treat any failure as
-                // "pattern not available" since the UIA spec permits multiple
-                // success/failure paths for absent patterns.
+                // Something unexpected, such as an app that has just ended. There
+                // is no text to work with either way.
                 tracing::debug!("GetCurrentPatternAs failed ({e}); treating as no text pattern");
                 Ok(None)
             }

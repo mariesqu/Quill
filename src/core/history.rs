@@ -1568,6 +1568,12 @@ mod tests {
         assert_eq!(store.get_all_entries().unwrap().len(), 2);
     }
 
+    fn is_busy(error: &anyhow::Error) -> bool {
+        let error = error.downcast_ref::<rusqlite::Error>();
+        error.and_then(rusqlite::Error::sqlite_error_code)
+            == Some(rusqlite::ErrorCode::DatabaseBusy)
+    }
+
     #[test]
     fn toggle_favorite_loses_no_update_between_processes() {
         const TOGGLES: usize = 300;
@@ -1575,11 +1581,20 @@ mod tests {
         let store = new_store(&dir);
         let id = save(&store, "a");
         // Separate stores have separate connections, like two processes.
+        let started = std::time::Instant::now();
         let run = || {
             let store = Store::new(dir.0.join("history.db"), &USABLE);
-            (0..TOGGLES)
-                .filter(|_| store.toggle_favorite(id).unwrap())
-                .count()
+            // Without a pause between the writes, one side can wait for its turn
+            // longer than `BUSY_TIMEOUT` if the disk is slow. Nothing is written
+            // then, so it may try again.
+            let toggle = |_: &usize| loop {
+                match store.toggle_favorite(id) {
+                    Ok(is_on) => return is_on,
+                    Err(e) if is_busy(&e) && started.elapsed().as_secs() < 120 => {}
+                    Err(e) => panic!("{e:?}"),
+                }
+            };
+            (0..TOGGLES).filter(toggle).count()
         };
         let turned_on = std::thread::scope(|s| {
             let (x, y) = (s.spawn(run), s.spawn(run));

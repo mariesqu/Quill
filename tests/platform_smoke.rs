@@ -102,9 +102,15 @@ fn caret_hook_service_starts_and_stops() {
     }
     println!("smoke: caret hook received {received} event(s) in 200ms");
 
+    // It sleeps until there is an event, and `stop` has to wake it up.
+    let started = std::time::Instant::now();
     service.stop();
-    std::thread::sleep(Duration::from_millis(50));
+    assert!(started.elapsed() < Duration::from_secs(2));
+    service.stop();
 }
+
+#[cfg(windows)]
+mod pencil;
 
 #[cfg(windows)]
 #[test]
@@ -589,7 +595,7 @@ mod linux {
     use x11rb::connection::Connection;
     use x11rb::protocol::xkb::{self, ConnectionExt as _};
     use x11rb::protocol::xproto::{
-        Atom, AtomEnum, ConnectionExt as _, CreateWindowAux, GrabMode, ModMask, Window,
+        Atom, AtomEnum, ConnectionExt as _, CreateWindowAux, GrabMode, MapState, ModMask, Window,
         WindowClass, BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT, KEY_PRESS_EVENT, KEY_RELEASE_EVENT,
         MOTION_NOTIFY_EVENT,
     };
@@ -676,7 +682,7 @@ mod linux {
             active
                 .first()
                 .copied()
-                .filter(|window| self.exists(*window))
+                .filter(|window| self.is_visible(*window))
         }
 
         /// Whether the app of `window` has made `other` as well.
@@ -693,6 +699,14 @@ mod linux {
                 AtomEnum::CARDINAL.into(),
             );
             pid.first().copied()
+        }
+
+        /// A closed window that is still named may have given its number to a
+        /// hidden one of another app.
+        fn is_visible(&self, window: Window) -> bool {
+            let request = self.conn.get_window_attributes(window).unwrap();
+            let attributes = request.reply();
+            attributes.is_ok_and(|a| a.map_state == MapState::VIEWABLE)
         }
 
         fn exists(&self, window: Window) -> bool {
@@ -1067,6 +1081,49 @@ mod linux {
         editor.expect_document("One two");
     }
 
+    /// Openbox still names a window after it was closed, and the X server may have
+    /// given its number to a hidden window of another app by then.
+    #[test]
+    fn a_hidden_window_is_not_the_active_one() {
+        use x11rb::protocol::xproto::PropMode;
+
+        let _editor = Editor::mousepad(&mut Clipboard::new().unwrap());
+        let desktop = desktop();
+        let in_front = desktop.active_window().expect("the editor is in front");
+        let hidden = desktop.conn.generate_id().unwrap();
+        let class = WindowClass::INPUT_OUTPUT;
+        let values = CreateWindowAux::new();
+        let root = desktop.root;
+        let made = desktop
+            .conn
+            .create_window(0, hidden, root, 0, 0, 1, 1, 0, class, 0, &values);
+        made.unwrap().check().unwrap();
+        let name = |window: Window| {
+            let atom = desktop.conn.intern_atom(false, b"_NET_ACTIVE_WINDOW");
+            let atom = atom.unwrap().reply().unwrap().atom;
+            let (kind, data) = (AtomEnum::WINDOW, window.to_ne_bytes());
+            let done =
+                desktop
+                    .conn
+                    .change_property(PropMode::REPLACE, root, atom, kind, 32, 1, &data);
+            done.unwrap().check().unwrap();
+        };
+
+        name(hidden);
+        let (snapshot, app) = (focus::snapshot(), context::get_active_context().app);
+        // For the next test. The window manager does it only when it changes.
+        name(in_front);
+        desktop
+            .conn
+            .destroy_window(hidden)
+            .unwrap()
+            .check()
+            .unwrap();
+        assert!(snapshot.is_none(), "{snapshot:?}");
+        assert_eq!(app, "");
+        assert!(focus::snapshot().is_some(), "the editor is still in front");
+    }
+
     #[test]
     fn nothing_is_pasted_when_the_window_is_gone() {
         let mut clipboard = Clipboard::new().unwrap();
@@ -1195,6 +1252,27 @@ mod linux {
         expect_clipboard(&mut clipboard, "old");
     }
 
+    #[test]
+    fn a_paste_without_a_key_press_gives_the_clipboard_back_at_once() {
+        let mut clipboard = Clipboard::new().unwrap();
+        clipboard.set_text("old").unwrap();
+        let editor = Editor::mousepad(&mut clipboard);
+        let layouts = Layouts::without_control();
+        let started = Instant::now();
+        let error = replace::restore_and_paste("Never pasted", Some(target())).unwrap_err();
+        assert!(!error.is::<Unsure>(), "{error}");
+        assert!(error.to_string().contains("could not press"), "{error}");
+        assert_eq!(clipboard.get_text().unwrap(), "old");
+        // Waiting for the app would take three seconds.
+        assert!(started.elapsed() < Duration::from_secs(2));
+
+        // With the key it works.
+        drop(layouts);
+        replace::restore_and_paste("Pasted by Quill", Some(target())).expect("paste");
+        expect_clipboard(&mut clipboard, "old");
+        editor.expect_document("Pasted by Quill");
+    }
+
     /// Another keyboard layout, back to English when dropped.
     struct Layouts;
 
@@ -1217,6 +1295,16 @@ mod linux {
         fn french() -> Self {
             Self::set("fr");
             Self
+        }
+
+        /// No key is Control any more.
+        fn without_control() -> Self {
+            let layouts = Self;
+            let conn = &desktop().conn;
+            let key = desktop().keycode(CONTROL);
+            let nothing = conn.change_keyboard_mapping(1, key, 1, &[0]).unwrap();
+            nothing.check().unwrap();
+            layouts
         }
     }
 
@@ -1751,6 +1839,38 @@ mod linux {
             desktop().active_pid() == pid
         });
         assert!(!log(&home).contains("overlay hotkey registered"));
+    }
+
+    /// Silent at login, but not when the user opens a window and wonders why the
+    /// shortcut does nothing.
+    #[test]
+    fn a_start_at_login_on_wayland_is_told_when_the_user_opens_a_window() {
+        desktop();
+        let home = quill_home("wayland-login");
+        let mut command = quill(&home);
+        command.env("XDG_SESSION_TYPE", "wayland");
+        command.env("DESKTOP_AUTOSTART_ID", "smoke");
+        let mut quill_app = App::start(&mut command, &home.0);
+        wait_for_log(&mut quill_app, &home, "this desktop has no tray");
+        assert!(log(&home).contains("at_login=true"), "{}", log(&home));
+        assert!(!log(&home).contains("told the user"), "{}", log(&home));
+
+        let open_again = || {
+            let mut second = App::start(&mut quill(&home), &home.0);
+            wait_until("the second copy ends", || {
+                second.0.try_wait().unwrap().is_some()
+            });
+        };
+        open_again();
+        wait_for_log(&mut quill_app, &home, "choose an X11 (Xorg) session");
+        open_again();
+        wait_until("Quill is opened twice", || {
+            log(&home).matches("Quill was started again").count() == 2
+        });
+        // Time for a second message.
+        std::thread::sleep(Duration::from_secs(1));
+        let told = log(&home).matches("told the user").count();
+        assert_eq!(told, 1, "{}", log(&home));
     }
 
     #[test]

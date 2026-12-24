@@ -21,7 +21,7 @@ Branch: `feat/cross-platform-performance`. Base: `b1af4fa`.
 - [x] **T4** (S1, S3) Streaming performance: coalesce chunks into at most one UI update per frame, no full-buffer copy per token. Route: test-first plus measurement. Commit: 827705d
 - [x] **T5** (S1, S3) Storage: reuse the SQLite connection, stable ordering for entries saved in the same second, `user.yaml` never readable by other users while being written. Route: test-first. Commit: 9940cf9
 - [x] **T6** (S2, S3) macOS backend: selection capture, paste-back, focus restore, active app, window placement, permission guidance. Design in L6. Route: writer after T1. Commit: see L39, L49
-- [ ] **T7** (S2, S3) Linux backend: X11 capture, paste and focus, with an explicit, honest fallback on Wayland. Design in L7 and L52. Route: writer, then proof on GitHub's Linux machine with a virtual screen. Commit: -
+- [x] **T7** (S2, S3) Linux backend: X11 capture, paste and focus, with an explicit, honest fallback on Wayland. Design in L7 and L52. Route: writer, then proof on GitHub's Linux machine with a virtual screen. Commit: d023d52 to 5a416d5
 - [ ] **T8** (S2) CI on the three systems, packaging, README and default config text. Route: inline. Done: CI, README, docs, default config text. Left: a macOS download and a new Windows installer (needs a release). Commit: -
 - [x] **T9** (S5, S6) Design proposals: at least three cleaner directions in `design/cleaner-quill/`, each fixing the measured legibility problems. The user picks one. Route: gentle-design. Commit: -
 - [x] **T10** (S5, S6, S7) Implement Quiet card (`design/cleaner-quill/01-quiet-card.html`) in Slint, with the changes view of `03-inline-review.html` for Fix grammar only. Route: writer after T4 and T6, together with T11. Commit: f18de60, 7 workspace commits up to 9acfbf8, fab47c0
@@ -30,6 +30,7 @@ Branch: `feat/cross-platform-performance`. Base: `b1af4fa`.
 - [x] **T13** (S1) Fix the notes of the second review round (L43). Part A, platform and providers: writer now. Part B, keys, settings, history, whitespace: writer after T10 slice 3. Commit: 38e8cc3, 81dc15a, 7ef3809, dd7be96
 - [x] **T14** (S2) An app opened from Finder finds `claude`; the opt-in clipboard monitor no longer reads the clipboard from a background thread on macOS. Route: writer, with T13 A. Commit: 38e8cc3, 81dc15a, 7ef3809, dd7be96
 - [x] **T15** (S1, S3) What the user's live test found: (1) opening Quill while it runs shows nothing; (2) Settings asks for a restart but offers none, and closing the window does not quit; (3) nothing says that Quill is ready and which shortcut to press; (4) macOS 27 calls the Accessibility page "Device Control and Data Access", so the message sent the user to a page that does not exist. Route: one writer, one build. Commit: 2971e7d
+- [ ] **T17** (S1, S3) Quill sleeps when idle on Windows too (L58), and the points of L59. Route: writer. Commit: -
 - [ ] **T16** (S2) Release after T7: version, changelog, Windows installer, macOS download, Linux download. Nothing is published before the user has seen it. Route: inline. Commit: -
 
 ## Log
@@ -118,3 +119,19 @@ Branch: `feat/cross-platform-performance`. Base: `b1af4fa`.
   9. The drag flag is shared by all windows.
 - **L57** Fourth run (51582094039, `d1f54a0`): 19 of 22 smoke tests; the hanging app and the file dialog pass. The nine points of L56 are fixed, and also a hang of Export (GTK belonged to the main thread, which waits for the dialog). Open: whether Quill is quiet when idle; the fifth run answers it per thread.
 - **L58** Found on the way, for a task of its own: on Windows the hidden pencil wakes Quill about 30 times a second to look at the pointer, and another thread asks about the focused field about 8 times a second.
+- **L59** Fifth run (51584701074, `5a416d5`): 22 of 22 smoke tests on Linux, 6 wake-ups in 5 idle seconds. Native reviews approved the fixes (`review-e122c58778a48b5a`) and the tests with CI (`review-ad6745b0e26e5c5e`). Notes to fix after the merge:
+  1. If sending Ctrl+V fails before any key was pressed, nothing can arrive: give the clipboard back at once and tell the real reason. Only a partial send is uncertain.
+  2. Any `@autostart.service` in the cgroup counts as a start at login, so Quill started by hand from an autostarted launcher or terminal stays silent. Only Quill's own unit may count.
+  3. At a start at login on Wayland nobody is told that the shortcut does not work. Stay silent at login, but say it when the user first opens a Quill window.
+- **L61** First run of T17 on real systems (51592592578, `f086be4`). Linux: a closed window still named as active had given its number to a hidden window; only a visible window counts now. Windows: 0 looks while idle, but selecting text in a WinForms text box woke nothing, neither a WinEvent nor a UI Automation event, so the pencil never came. This replaces the design "events only":
+  1. A selection changes only after input of the user. While the pencil is hidden, the worker asks `GetLastInputInfo` every 250 ms and looks at the focused control only if there was input since the last look, and once more after that. Without input for 10 s it asks every 2 s.
+  2. The WinEvents stay (foreground, focus, end of a mouse capture, selection, scrolling): they make the pencil immediate where an app sends them, and end the 2 s wait.
+  3. The event handlers of UI Automation go (`uia_handler.rs`, `follow`, `windows-core`, the `implement` feature): foreign threads and a possible hang when quitting are not worth it.
+  4. Quill's own windows get no pencil, so that quitting never waits for a query into Quill itself.
+  5. While the pencil is visible, everything stays as in `f086be4`.
+  Before this work it was about 60 wake-ups a second with 8 UI Automation queries, always.
+- **L62** Windows, found by the smoke test with real apps (51601863590, `75cfeb9`): two faults older than this work.
+  1. Quill created the older `CUIAutomation` object. It reports the simple text fields of Windows (class `Edit`, as in Notepad) without a text pattern, through a proxy for MSAA; `CUIAutomation8` has the text. So the pencil never came there, and a capture had to use Ctrl+C.
+  2. In a RichEdit the caret has a rectangle too, and Quill took it for a selection, so the pencil came with nothing selected.
+  Both fixed, and Quill never reads a password field now. Measured on real Windows while idle: 12 wake-ups in 3 s, then 5 in 10 s, no question to other apps.
+- **L63** Release trials: macOS and Linux downloads passed (51594577268), the Windows installer passed install, update of 1.0.0 with settings and history, and uninstall (51602835682, `5e083f2`).

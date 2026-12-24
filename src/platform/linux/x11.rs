@@ -99,8 +99,9 @@ impl X11 {
             return Ok(None);
         };
         // Some window managers, such as Openbox, still name the last window
-        // after it was closed. Its number may already belong to a new app.
-        Ok(self.exists(window)?.then_some(window))
+        // after it was closed. Its number may already belong to a hidden
+        // window of a new app, so it is not enough that it exists.
+        Ok(self.is_visible(window)?.then_some(window))
     }
 
     pub fn client_of(&self, window: Window) -> Client {
