@@ -105,3 +105,14 @@ Branch: `feat/cross-platform-performance`. Base: `b1af4fa`.
   9. **Proof:** smoke tests against a real editor under Xvfb with a window manager, on GitHub.
 - **L53** First run on GitHub's Linux (51572447427): 9 of 16 smoke tests passed. Of the 7 failures, 3 were product bugs (clipboard not restored while anything polls it, twice; a console shortcut accepted that never arrives), one showed a product weakness (a closed window still counted as active), the others were test mistakes. Fixed.
 - **L54** This replaces L52 point 1. An app may keep an old PRIMARY: the user selects a word with the mouse, then uses Select All, and PRIMARY still holds the word. Quill would rewrite the word and replace everything, which loses data. So: outside terminals, capture with Ctrl+C and full clipboard custody, and do not use PRIMARY at all, not even when Ctrl+C brings nothing. In terminals, where Ctrl+C stops the running program, use PRIMARY if it belongs to that terminal, and never send Ctrl+C. Known limit: a terminal inside an editor is not recognised.
+- **L55** Runs 51575857107 (16 of 16 smoke tests) and 51577255111 (17 of 17, with L54) passed on Linux. The branch was split for review with an identical end result. Native reviews approved: clipboard, keys and rules (`review-a844a06d453767c7`), wiring, shortcut, tray and start (`review-66a30dc068d0505f`).
+- **L56** Findings of these reviews to fix before the merge:
+  1. An app that hangs for more than 3 s still has Ctrl+V in its queue. Quill gives the old clipboard back after the timeout, so the app later pastes the old content, possibly a password. Once Ctrl+V is sent, the old content may only come back after the target took the text, or once it can no longer paste it. If that is unknown, leave Quill's text on the clipboard and tell the user.
+  2. The same when Quill quits during a paste: refuse one that has not pressed the keys, and give one that has a short, bounded time.
+  3. A paste the target never took is reported as success when another program (a clipboard manager) read the text.
+  4. The clipboard monitor stays muted for more than 10 s after a paste that failed at once.
+  5. A clipboard manager that refuses the content at quitting is logged as having taken it.
+  6. After a keyboard change, a shortcut whose new key is taken is lost, never tried again, and nobody is told.
+  7. "No tray" is decided once, 3 s after the start. A slow panel gives a false message at every login. Look again for longer, and take the message back if the icon appears.
+  8. GTK is polled 20 times a second for as long as Quill runs, also without a tray.
+  9. The drag flag is shared by all windows.
