@@ -37,6 +37,8 @@ pub const ON_WAYLAND: &str = "This is a Wayland session, where Quill cannot see 
 pub const NO_TRAY: &str = "This desktop shows no Quill icon. To see this window again, open \
      Quill again. To quit, press Ctrl+Q here.";
 pub const NO_SHORTCUT: &str = "The shortcut needs an X11 session.";
+pub const KEPT_BY_THE_SERVER: &str =
+    "The system uses it to switch to another screen. Choose another one.";
 pub const NO_READING: &str = "this needs an X11 session. Copy the text and paste it here";
 pub const NO_PASTING: &str = "this needs an X11 session. Press Copy and paste the text yourself";
 
@@ -109,16 +111,19 @@ pub fn paste_result(readers: &[Client], target: &Client, own_pid: u32) -> Paste 
     }
 }
 
-/// Time without a request until the target has all it wants of the pasted
+/// Time without a request of the target until it has all it wants of the pasted
 /// text. Apps ask several times, for several formats.
 pub const PASTE_QUIET: Duration = Duration::from_millis(300);
+/// The old content comes back by then, even if the target keeps asking: some
+/// apps look at the clipboard all the time.
+pub const PASTE_LONGEST: Duration = Duration::from_secs(2);
 
 /// How long to wait until the old content can come back. `None` if it can now.
-pub fn restore_in(since_last_request: Duration, still_sending: bool) -> Option<Duration> {
-    if still_sending {
-        return Some(PASTE_QUIET);
-    }
-    let left = PASTE_QUIET.saturating_sub(since_last_request);
+/// Requests of other apps do not count. A clipboard manager that looks often
+/// would keep the user's content away for good.
+pub fn restore_in(since_target_asked: Duration, since_paste: Duration) -> Option<Duration> {
+    let quiet = PASTE_QUIET.saturating_sub(since_target_asked);
+    let left = quiet.min(PASTE_LONGEST.saturating_sub(since_paste));
     (!left.is_zero()).then_some(left)
 }
 
@@ -299,6 +304,17 @@ pub fn find_key_with(keys: &[Key], symbol: u32) -> Option<u8> {
     })
 }
 
+/// Whether the X server keeps this key press for itself, because `key` switches
+/// to another console with it: on nearly every PC that is Ctrl+Alt with F1 to
+/// F12. No app ever gets such a press, not even one that has reserved it. With
+/// Shift, the key types what it always does.
+pub fn is_kept_by_the_server(key: &Key, control: bool, alt: bool, shift: bool) -> bool {
+    const SWITCH_CONSOLE: std::ops::RangeInclusive<u32> = 0x1008_fe01..=0x1008_fe0c;
+    const END_THE_SERVER: u32 = 0xfed5;
+    let is_command = |symbol: &u32| SWITCH_CONSOLE.contains(symbol) || *symbol == END_THE_SERVER;
+    control && alt && !shift && key.groups.iter().flatten().any(is_command)
+}
+
 /// Whether one of `codes` is down in the bit map of the X server.
 pub fn any_down(keymap: &[u8; 32], codes: impl IntoIterator<Item = u8>) -> bool {
     codes
@@ -426,10 +442,12 @@ mod tests {
     #[test]
     fn the_old_content_waits_until_the_target_asks_no_more() {
         let ms = Duration::from_millis;
-        assert_eq!(restore_in(ms(0), false), Some(PASTE_QUIET));
-        assert_eq!(restore_in(ms(299), false), Some(ms(1)));
-        assert_eq!(restore_in(ms(300), false), None);
-        assert!(restore_in(ms(5000), true).is_some(), "a long text");
+        assert_eq!(restore_in(ms(0), ms(0)), Some(PASTE_QUIET));
+        assert_eq!(restore_in(ms(299), ms(299)), Some(ms(1)));
+        assert_eq!(restore_in(ms(300), ms(300)), None);
+        // It asks again and again.
+        assert_eq!(restore_in(ms(0), ms(1900)), Some(ms(100)));
+        assert_eq!(restore_in(ms(0), PASTE_LONGEST), None);
     }
 
     #[test]
@@ -527,6 +545,20 @@ mod tests {
         let french = [key(10, &[&[0x26, 0x31]])];
         assert_eq!(find_key(&french, 0x31, 0), None);
         assert_eq!(find_key_with(&french, 0x31), Some(10));
+    }
+
+    #[test]
+    fn a_key_that_switches_consoles_is_no_shortcut() {
+        const F10: u32 = 0xffc7;
+        let f10 = key(76, &[&[F10, F10, F10, F10, 0x1008_fe0a]]);
+        assert!(is_kept_by_the_server(&f10, true, true, false));
+        assert!(!is_kept_by_the_server(&f10, true, false, false));
+        assert!(!is_kept_by_the_server(&f10, false, true, false));
+        assert!(!is_kept_by_the_server(&f10, true, true, true));
+        // A keyboard without that, and any other key.
+        let plain = key(76, &[&[F10]]);
+        assert!(!is_kept_by_the_server(&plain, true, true, false));
+        assert!(!is_kept_by_the_server(&key(54, &[&[C]]), true, true, false));
     }
 
     #[test]

@@ -45,6 +45,13 @@ fn hotkey_parser_accepts_canonical_spec() {
     assert!(parse_hotkey_spec("Space").is_ok());
 }
 
+/// On Linux the X server itself takes Ctrl+Alt with F1 to F12.
+const ROUND_TRIP: [&str; 2] = if cfg!(target_os = "linux") {
+    ["Ctrl+Shift+F12", "Ctrl+Shift+F11"]
+} else {
+    ["Ctrl+Alt+F12", "Ctrl+Alt+F11"]
+};
+
 #[test]
 fn hotkey_service_round_trip() {
     // Register → unregister → re-register a different combo.
@@ -52,11 +59,11 @@ fn hotkey_service_round_trip() {
     // a full lifecycle without leaking the combo.
     let mut service = HotkeyService::new().expect("create HotkeyService");
     service
-        .register("Ctrl+Alt+F12")
+        .register(ROUND_TRIP[0])
         .expect("register 1st hotkey");
     service.unregister();
     service
-        .register("Ctrl+Alt+F11")
+        .register(ROUND_TRIP[1])
         .expect("register 2nd hotkey");
     // Drop unregisters implicitly.
 }
@@ -560,11 +567,16 @@ mod macos {
 ///
 /// They need mousepad, featherpad, xterm and setxkbmap. Two editors, because
 /// one with GTK loses its selection when another app takes PRIMARY.
+///
+/// A failure says what was on the screen, on the clipboard and on the keyboard,
+/// and shows the last lines of Quill's log.
 #[cfg(target_os = "linux")]
 mod linux {
+    use std::error::Error;
+    use std::fmt::Write as _;
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command, Stdio};
-    use std::sync::{mpsc, OnceLock};
+    use std::sync::{mpsc, Mutex, OnceLock};
     use std::time::{Duration, Instant};
 
     use arboard::{Clipboard, GetExtLinux, ImageData, LinuxClipboardKind, SetExtLinux};
@@ -574,7 +586,8 @@ mod linux {
     use x11rb::connection::Connection;
     use x11rb::protocol::xkb::{self, ConnectionExt as _};
     use x11rb::protocol::xproto::{
-        Atom, AtomEnum, ConnectionExt as _, ModMask, Window, KEY_PRESS_EVENT, KEY_RELEASE_EVENT,
+        Atom, AtomEnum, ConnectionExt as _, CreateWindowAux, ModMask, Window, WindowClass,
+        KEY_PRESS_EVENT, KEY_RELEASE_EVENT,
     };
     use x11rb::protocol::xtest::ConnectionExt as _;
     use x11rb::rust_connection::RustConnection;
@@ -582,7 +595,6 @@ mod linux {
     const CONTROL: u32 = 0xffe3;
     const SHIFT: u32 = 0xffe1;
     const ALT: u32 = 0xffe9;
-    const F10: u32 = 0xffc7;
     const RIGHT: u32 = 0xff53;
     const SPACE: u32 = 0x20;
 
@@ -623,6 +635,7 @@ mod linux {
     fn desktop() -> &'static Desktop {
         static DESKTOP: OnceLock<Desktop> = OnceLock::new();
         DESKTOP.get_or_init(|| {
+            explain_failures();
             let (conn, screen) = x11rb::connect(None).expect("an X server; see `mod linux`");
             let root = conn.setup().roots[screen].root;
             let desktop = Desktop { conn, root };
@@ -648,10 +661,20 @@ mod linux {
             reply.value32().map(Iterator::collect).unwrap_or_default()
         }
 
+        /// `None` for a window that is gone too: Openbox still names it then.
         fn active_window(&self) -> Option<Window> {
             let window = AtomEnum::WINDOW.into();
             let active = self.numbers(self.root, "_NET_ACTIVE_WINDOW", window);
-            active.first().copied().filter(|window| *window != 0)
+            active
+                .first()
+                .copied()
+                .filter(|window| self.exists(*window))
+        }
+
+        /// Whether the app of `window` has made `other` as well.
+        fn is_same_app(&self, window: Window, other: Window) -> bool {
+            let app = !self.conn.setup().resource_id_mask;
+            window & app == other & app
         }
 
         /// What the app says itself.
@@ -775,20 +798,22 @@ mod linux {
         app: App,
         dir: TempDir,
         window: Window,
+        has_primary: bool,
     }
 
     impl Editor {
-        /// GTK.
+        /// GTK. What is selected is in PRIMARY too.
         fn mousepad(clipboard: &mut Clipboard) -> Self {
-            Self::open("mousepad", "--disable-server", clipboard)
+            Self::open("mousepad", "--disable-server", true, clipboard)
         }
 
-        /// Qt.
+        /// Qt. Its menu item "Select All", and so Ctrl+A, does not put the text
+        /// in PRIMARY. Changes the clipboard.
         fn featherpad(clipboard: &mut Clipboard) -> Self {
-            Self::open("featherpad", "--standalone", clipboard)
+            Self::open("featherpad", "--standalone", false, clipboard)
         }
 
-        fn open(program: &str, alone: &str, clipboard: &mut Clipboard) -> Self {
+        fn open(program: &str, alone: &str, has_primary: bool, clipboard: &mut Clipboard) -> Self {
             let desktop = desktop();
             let dir = TempDir::new(program);
             let document = dir.0.join("smoke.txt");
@@ -801,16 +826,43 @@ mod linux {
                 name.contains(program)
             });
             let window = desktop.active_window().expect("it was there just now");
-            let editor = Self { app, dir, window };
+            let mut editor = Self {
+                app,
+                dir,
+                window,
+                has_primary,
+            };
             editor.select_all(clipboard, TEXT);
+            // The one that has got the keys.
+            editor.window = desktop.active_window().expect("the editor is in front");
             editor
         }
 
+        /// Check it without Quill: in PRIMARY, or by copying it as well. The
+        /// owner matters, because another app may have the same text.
         fn select_all(&self, clipboard: &mut Clipboard, text: &str) {
+            let selection = if self.has_primary {
+                "PRIMARY"
+            } else {
+                "CLIPBOARD"
+            };
             repeat_until(
-                &format!("all of {text:?} is selected"),
-                || desktop().press(&[CONTROL, letter('a')]),
-                || primary(clipboard).as_deref() == Some(text),
+                &format!("all of {text:?} is selected, and in {selection}"),
+                || {
+                    desktop().press(&[CONTROL, letter('a')]);
+                    if !self.has_primary {
+                        desktop().press(&[CONTROL, letter('c')]);
+                    }
+                },
+                || {
+                    let owner = desktop().owner(selection);
+                    let now = if self.has_primary {
+                        primary(clipboard)
+                    } else {
+                        clipboard.get_text().ok()
+                    };
+                    desktop().is_same_app(self.window, owner) && now.as_deref() == Some(text)
+                },
             );
         }
 
@@ -835,7 +887,8 @@ mod linux {
         primary.text().ok()
     }
 
-    /// The old content comes back a moment after a paste.
+    /// The old content comes back a moment after a paste. This looks all the
+    /// time, as some clipboard managers do, which must not keep it away.
     fn expect_clipboard(clipboard: &mut Clipboard, text: &str) {
         let what = format!("{text:?} is on the clipboard");
         wait_until(&what, || clipboard.get_text().ok().as_deref() == Some(text));
@@ -861,8 +914,8 @@ mod linux {
     #[test]
     fn ctrl_c_is_used_when_primary_belongs_to_another_app() {
         let mut clipboard = Clipboard::new().unwrap();
-        clipboard.set_text("old").unwrap();
         let _editor = Editor::featherpad(&mut clipboard);
+        clipboard.set_text("old").unwrap();
         let take_primary = |clipboard: &mut Clipboard| {
             let primary = clipboard.set().clipboard(LinuxClipboardKind::Primary);
             primary.text("of another app").unwrap();
@@ -942,6 +995,9 @@ mod linux {
         let target = target();
         editor.app.end();
         wait_until("the window is gone", || !desktop().exists(editor.window));
+        // Even if the window manager still names it.
+        assert!(focus::snapshot().is_none(), "no window is left");
+        assert_eq!(context::get_active_context().app, "");
         let owner = desktop().owner("CLIPBOARD");
         let error = replace::restore_and_paste("Nowhere", Some(target)).unwrap_err();
         assert!(error.to_string().contains("is closed"), "{error}");
@@ -951,34 +1007,60 @@ mod linux {
         assert_eq!(clipboard.get_text().unwrap(), "old");
     }
 
+    /// A terminal in front that writes every key it gets to `typed`, also
+    /// Ctrl+C.
+    struct Terminal {
+        _app: App,
+        _dir: TempDir,
+        typed: PathBuf,
+    }
+
+    impl Terminal {
+        fn open() -> Self {
+            // A window that is there before the window manager gets no focus.
+            desktop();
+            let dir = TempDir::new("xterm");
+            let (ready, typed) = (dir.0.join("ready"), dir.0.join("typed"));
+            let script = format!(
+                "stty raw -echo; echo > '{}'; exec cat > '{}'",
+                ready.display(),
+                typed.display()
+            );
+            let mut command = Command::new("xterm");
+            command.args(["-e", "sh", "-c", &script]);
+            let mut app = App::start(&mut command, &dir.0);
+            wait_until("the script in xterm runs", || {
+                let ended = app.0.try_wait().unwrap();
+                assert!(ended.is_none(), "xterm has ended: {ended:?}");
+                ready.exists()
+            });
+            wait_until("xterm is in front", || {
+                context::get_active_context().app.contains("xterm")
+            });
+            Self {
+                _app: app,
+                _dir: dir,
+                typed,
+            }
+        }
+    }
+
     /// xterm does not know Ctrl+Shift+V, so it stands for an app that ignores
     /// a paste as well.
     #[test]
     fn a_terminal_never_gets_ctrl_c() {
         let mut clipboard = Clipboard::new().unwrap();
         clipboard.set_text("old").unwrap();
-        let dir = TempDir::new("xterm");
-        let (ready, typed) = (dir.0.join("ready"), dir.0.join("typed"));
-        // Every key arrives as it is, also Ctrl+C.
-        let script = format!(
-            "stty raw -echo; echo > '{}'; exec cat > '{}'",
-            ready.display(),
-            typed.display()
-        );
-        let mut command = Command::new("xterm");
-        command.args(["-e", "sh", "-c", &script]);
-        let _xterm = App::start(&mut command, &dir.0);
-        wait_until("xterm", || {
-            ready.exists() && context::get_active_context().app.contains("xterm")
-        });
+        let terminal = Terminal::open();
+        let typed = &terminal.typed;
         assert_eq!(captured(), "", "nothing is selected");
         // What Quill has pressed would come first.
         repeat_until(
             "a key arrives in xterm",
             || desktop().press(&[letter('q')]),
-            || std::fs::read(&typed).is_ok_and(|typed| !typed.is_empty()),
+            || std::fs::read(typed).is_ok_and(|typed| !typed.is_empty()),
         );
-        assert_eq!(std::fs::read(&typed).unwrap()[0], b'q');
+        assert_eq!(std::fs::read(typed).unwrap()[0], b'q');
 
         let error = replace::restore_and_paste("ignored", Some(target())).unwrap_err();
         assert!(error.to_string().contains("did not take"), "{error}");
@@ -1014,15 +1096,16 @@ mod linux {
     #[test]
     fn copy_and_paste_work_while_the_keyboard_is_russian() {
         let mut clipboard = Clipboard::new().unwrap();
-        clipboard.set_text("old").unwrap();
         let layouts = Layouts::english_and_russian();
         let editor = Editor::featherpad(&mut clipboard);
+        clipboard.set_text("old").unwrap();
         let primary = clipboard.set().clipboard(LinuxClipboardKind::Primary);
         primary.text("of another app").unwrap();
         desktop().lock_layout(1);
         assert_eq!(captured(), TEXT);
         replace::restore_and_paste("Pasted by Quill", Some(target())).expect("paste");
         assert_eq!(desktop().layout(), 1, "it is Russian again");
+        expect_clipboard(&mut clipboard, "old");
         drop(layouts);
         editor.expect_document("Pasted by Quill");
     }
@@ -1032,7 +1115,8 @@ mod linux {
         let mut clipboard = Clipboard::new().unwrap();
         let editor = Editor::mousepad(&mut clipboard);
         let target = target();
-        let _other = Editor::featherpad(&mut clipboard);
+        // Not a second editor: a selection there ends the one in the first.
+        let _other = Terminal::open();
         assert_ne!(desktop().active_window(), Some(editor.window));
         replace::restore_and_paste("Pasted by Quill", Some(target)).expect("paste");
         assert_eq!(desktop().active_window(), Some(editor.window));
@@ -1051,9 +1135,9 @@ mod linux {
             let _ = tx.send(());
         });
         let mut service = HotkeyService::new().unwrap();
-        service.register("Ctrl+Alt+F10").unwrap();
+        service.register("Ctrl+Alt+K").unwrap();
         for n in 1..=3 {
-            desktop().press(&[CONTROL, ALT, F10]);
+            desktop().press(&[CONTROL, ALT, letter('k')]);
             let received = pressed.recv_timeout(LIMIT);
             received.unwrap_or_else(|e| panic!("press {n} was not received: {e}"));
             // As a finger does. Without a pause it is the repeat of a held key.
@@ -1062,10 +1146,196 @@ mod linux {
         assert!(pressed.try_recv().is_err(), "once per press");
 
         let mut other = HotkeyService::new().unwrap();
-        let error = other.register("Ctrl+Alt+F10").unwrap_err();
+        let error = other.register("Ctrl+Alt+K").unwrap_err();
         assert_eq!(error, "Another app uses it. Choose another one.");
         service.unregister();
-        other.register("Ctrl+Alt+F10").expect("it is free again");
+        other.register("Ctrl+Alt+K").expect("it is free again");
+
+        // The X server would switch consoles instead, and tell nobody.
+        let error = other.register("Ctrl+Alt+F10").unwrap_err();
+        assert!(error.contains("switch to another screen"), "{error}");
+        assert_eq!(other.current(), Some("Ctrl+Alt+K"));
+    }
+
+    // ── What a failure tells ────────────────────────────────────────────────
+
+    /// The log of Quill's code in this process.
+    static LOG: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+
+    struct Log;
+
+    impl std::io::Write for Log {
+        fn write(&mut self, line: &[u8]) -> std::io::Result<usize> {
+            LOG.lock().unwrap().extend_from_slice(line);
+            Ok(line.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Before anything is cleaned up, say what the desktop looks like.
+    fn explain_failures() {
+        let log = tracing_subscriber::fmt()
+            .with_env_filter("quill=debug")
+            .with_ansi(false)
+            .with_writer(|| Log);
+        let _ = log.try_init();
+        let usual = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            usual(info);
+            let mut state = String::new();
+            if let Err(e) = describe(&mut state) {
+                let _ = writeln!(state, "(the rest is not known: {e})");
+            }
+            eprintln!("{state}");
+        }));
+    }
+
+    fn last_lines(log: &[u8], count: usize) -> String {
+        let log = String::from_utf8_lossy(log);
+        let lines: Vec<&str> = log.lines().collect();
+        lines[lines.len().saturating_sub(count)..].join("\n")
+    }
+
+    type Described = Result<(), Box<dyn Error>>;
+
+    fn describe(to: &mut String) -> Described {
+        let own_log = LOG.try_lock().map(|log| last_lines(&log, 60));
+        let own_log = own_log.unwrap_or_else(|_| "(in use)".into());
+        writeln!(to, "── Quill's log in this process ──\n{own_log}")?;
+        // Of each Quill that this process has started and not cleaned up yet.
+        let own = format!("-{}", std::process::id());
+        for home in std::fs::read_dir(std::env::temp_dir())?.flatten() {
+            let is_own = home.file_name().to_string_lossy().ends_with(&own);
+            for file in std::fs::read_dir(home.path().join(".quill"))
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter(|_| is_own)
+            {
+                if file.file_name().to_string_lossy().starts_with("quill.log") {
+                    let log = std::fs::read(file.path())?;
+                    writeln!(to, "── {:?} ──\n{}", file.path(), last_lines(&log, 60))?;
+                }
+            }
+        }
+        // A new connection, because the failure may have come from the usual one.
+        let (conn, screen) = x11rb::connect(None)?;
+        let root = conn.setup().roots[screen].root;
+        let desktop = Desktop { conn, root };
+        desktop.describe_windows(to)?;
+        for selection in ["PRIMARY", "CLIPBOARD"] {
+            desktop.describe_selection(to, selection)?;
+        }
+        desktop.describe_keyboard(to)
+    }
+
+    impl Desktop {
+        fn text(&self, window: Window, property: &str) -> Result<String, Box<dyn Error>> {
+            let atom = self.conn.intern_atom(false, property.as_bytes())?;
+            let atom = atom.reply()?.atom;
+            let any = AtomEnum::ANY;
+            let request = self
+                .conn
+                .get_property(false, window, atom, any, 0, 64)?
+                .reply();
+            let value = request.map(|reply| reply.value).unwrap_or_default();
+            Ok(String::from_utf8_lossy(&value).replace('\0', " "))
+        }
+
+        fn describe_window(&self, to: &mut String, name: &str, window: Window) -> Described {
+            let exists = self.conn.get_window_attributes(window)?.reply().is_ok();
+            let class = self.text(window, "WM_CLASS")?;
+            let title = self.text(window, "_NET_WM_NAME")?;
+            writeln!(
+                to,
+                "{name}: {window:#x} exists={exists} class={class:?} title={title:?}"
+            )?;
+            Ok(())
+        }
+
+        fn describe_windows(&self, to: &mut String) -> Described {
+            writeln!(to, "── Windows ──")?;
+            let window = AtomEnum::WINDOW.into();
+            for active in self.numbers(self.root, "_NET_ACTIVE_WINDOW", window) {
+                self.describe_window(to, "active", active)?;
+            }
+            let focus = self.conn.get_input_focus()?.reply()?.focus;
+            self.describe_window(to, "has the keyboard", focus)?;
+            for open in self.numbers(self.root, "_NET_CLIENT_LIST", window) {
+                self.describe_window(to, "open", open)?;
+            }
+            Ok(())
+        }
+
+        /// Only the owner and the formats: the content may be long.
+        fn describe_selection(&self, to: &mut String, name: &str) -> Described {
+            let atom = |name: &str| -> Result<Atom, Box<dyn Error>> {
+                let request = self.conn.intern_atom(false, name.as_bytes())?;
+                Ok(request.reply()?.atom)
+            };
+            let selection = atom(name)?;
+            let owner = self.conn.get_selection_owner(selection)?.reply()?.owner;
+            self.describe_window(to, &format!("owner of {name}"), owner)?;
+            let window = self.conn.generate_id()?;
+            let class = WindowClass::INPUT_ONLY;
+            let values = CreateWindowAux::new();
+            self.conn
+                .create_window(0, window, self.root, 0, 0, 1, 1, 0, class, 0, &values)?;
+            let (targets, property) = (atom("TARGETS")?, atom("QUILL_SMOKE")?);
+            self.conn
+                .convert_selection(window, selection, targets, property, 0u32)?;
+            self.conn.flush()?;
+            let started = Instant::now();
+            while started.elapsed() < Duration::from_secs(1) {
+                let request =
+                    self.conn
+                        .get_property(false, window, property, AtomEnum::ANY, 0, 256)?;
+                let reply = request.reply()?;
+                if let Some(formats) = reply.value32() {
+                    for format in formats {
+                        let format = self.conn.get_atom_name(format)?.reply()?.name;
+                        write!(to, " {}", String::from_utf8_lossy(&format))?;
+                    }
+                    writeln!(to)?;
+                    return Ok(());
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            writeln!(to, " no formats")?;
+            Ok(())
+        }
+
+        fn describe_keyboard(&self, to: &mut String) -> Described {
+            writeln!(to, "── Keyboard ──")?;
+            let keymap = self.conn.query_keymap()?.reply()?.keys;
+            let is_down = |code: &u8| keymap[usize::from(code / 8)] & (1 << (code % 8)) != 0;
+            let down: Vec<u8> = (8..=255).filter(is_down).collect();
+            let state = self.conn.query_pointer(self.root)?.reply()?.mask;
+            let modifiers = self.conn.get_modifier_mapping()?.reply()?;
+            writeln!(to, "keys down: {down:?}, state: {state:?}")?;
+            writeln!(to, "keys of the modifiers: {:?}", modifiers.keycodes)?;
+            for (name, symbol) in [
+                ("Control", CONTROL),
+                ("Alt", ALT),
+                ("a", letter('a')),
+                ("c", letter('c')),
+                ("k", letter('k')),
+                ("v", letter('v')),
+                ("F10", 0xffc7),
+            ] {
+                let setup = self.conn.setup();
+                let (first, last) = (setup.min_keycode, setup.max_keycode);
+                let map = self.conn.get_keyboard_mapping(first, last - first + 1)?;
+                let map = map.reply()?;
+                let keys = map.keysyms.chunks(map.keysyms_per_keycode.into());
+                for (symbols, code) in keys.zip(first..=last).filter(|(s, _)| s.contains(&symbol)) {
+                    writeln!(to, "{name}: key {code} types {symbols:x?}")?;
+                }
+            }
+            Ok(())
+        }
     }
 
     // ── Quill itself ────────────────────────────────────────────────────────

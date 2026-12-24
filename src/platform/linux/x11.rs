@@ -95,7 +95,12 @@ impl X11 {
     pub fn active_window(&self) -> Result<Option<Window>> {
         let property = self.atoms._NET_ACTIVE_WINDOW;
         let active = self.numbers(self.root, property, AtomEnum::WINDOW)?;
-        Ok(active.first().copied().filter(|window| *window != 0))
+        let Some(window) = active.first().copied().filter(|window| *window != 0) else {
+            return Ok(None);
+        };
+        // Some window managers, such as Openbox, still name the last window
+        // after it was closed. Its number may already belong to a new app.
+        Ok(self.exists(window)?.then_some(window))
     }
 
     pub fn client_of(&self, window: Window) -> Client {

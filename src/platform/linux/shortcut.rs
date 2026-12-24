@@ -21,7 +21,9 @@ use x11rb::protocol::{ErrorKind, Event};
 use x11rb::rust_connection::RustConnection;
 
 use super::keys::{read_keys, SHORTCUT_KEY};
-use super::rules::{find_key_with, Session, NO_SHORTCUT};
+use super::rules::{
+    find_key_with, is_kept_by_the_server, Key, Session, KEPT_BY_THE_SERVER, NO_SHORTCUT,
+};
 use super::session;
 use super::x11::x11;
 use crate::platform::hotkey::Registrar;
@@ -111,6 +113,7 @@ impl Registrar for Grabs {
         let mut grabs = self.0.grabs.lock().unwrap();
         let keycode = keycode(hotkey)?;
         self.0.grab(hotkey, keycode)?;
+        tracing::debug!(%hotkey, keycode, "shortcut reserved");
         grabs.push(Grab { hotkey, keycode });
         Ok(())
     }
@@ -138,7 +141,14 @@ fn keycode(hotkey: HotKey) -> global_hotkey::Result<u8> {
     let symbol = symbol(hotkey.key);
     let code = symbol.and_then(|symbol| find_key_with(&keys, symbol));
     let missing = "Your keyboard has no such key. Choose another one.";
-    code.ok_or_else(|| Error::FailedToRegister(missing.into()))
+    let code = code.ok_or_else(|| Error::FailedToRegister(missing.into()))?;
+    let [control, alt, shift] =
+        [Modifiers::CONTROL, Modifiers::ALT, Modifiers::SHIFT].map(|m| hotkey.mods.contains(m));
+    let is_kept = |key: &Key| key.code == code && is_kept_by_the_server(key, control, alt, shift);
+    if keys.iter().any(is_kept) {
+        return Err(Error::FailedToRegister(KEPT_BY_THE_SERVER.into()));
+    }
+    Ok(code)
 }
 
 /// Caps Lock and Num Lock count as modifiers, and must not matter.
@@ -193,9 +203,12 @@ impl Shared {
                     let is_ours = self.grabs.lock().unwrap().iter().any(|grab| {
                         grab.keycode == e.detail && combinations(grab.hotkey).contains(&held)
                     });
-                    if is_ours && !is_repeat(released, (e.detail, e.time)) {
+                    let is_repeat = is_repeat(released, (e.detail, e.time));
+                    if !is_repeat {
+                        tracing::debug!(keycode = e.detail, ?held, is_ours, "shortcut pressed");
+                    }
+                    if is_ours && !is_repeat {
                         SHORTCUT_KEY.store(e.detail, Ordering::Release);
-                        tracing::debug!("shortcut pressed");
                         if let Some(handler) = HANDLER.get() {
                             handler();
                         }

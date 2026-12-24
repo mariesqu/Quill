@@ -143,8 +143,12 @@ struct ExpectedCopy {
 /// Quill's text is on the clipboard instead of the user's content.
 struct Lent {
     content: Content,
-    /// Nobody waits for the target any more, so the content can come back.
-    is_done: bool,
+    target: Client,
+    /// When the target has asked for the text last.
+    asked: Option<Instant>,
+    /// Since when nobody waits for the target any more, so that the content can
+    /// come back.
+    done: Option<Instant>,
 }
 
 enum Answer {
@@ -174,8 +178,7 @@ pub struct Server {
     /// The user has pressed a key or a mouse button.
     user_acted: bool,
     /// Who has read data of the clipboard while it had Quill's text.
-    readers: Vec<Window>,
-    last_request: Instant,
+    readers: Vec<Client>,
 
     serving: Option<Serving>,
     transfers: Vec<Transfer>,
@@ -224,7 +227,6 @@ impl Server {
             last_change: None,
             user_acted: false,
             readers: Vec::new(),
-            last_request: Instant::now(),
             serving: None,
             transfers: Vec::new(),
             expected: None,
@@ -386,12 +388,12 @@ impl Server {
                 self.expect_nothing()?;
             }
         }
-        if let Some(lent) = self.lent.as_ref().filter(|lent| lent.is_done) {
-            let is_sending = self
-                .transfers
-                .iter()
-                .any(|transfer| !Rc::ptr_eq(&transfer.content, &lent.content));
-            match rules::restore_in(now.duration_since(self.last_request), is_sending) {
+        if let Some((asked, done)) = self.lent.as_ref().and_then(|l| Some((l.asked, l.done?))) {
+            let since_done = now.duration_since(done);
+            // It has not asked at all, and nobody waits for it any more.
+            let since_asked = asked.map_or(Duration::MAX, |asked| now.duration_since(asked));
+            // A long text that is still on its way arrives in any case.
+            match rules::restore_in(since_asked, since_done) {
                 Some(wait) => return Ok(Some(now + wait)),
                 None => self.give_back()?,
             }
@@ -471,6 +473,7 @@ impl Server {
     fn put_back(&mut self, content: Content, time: Timestamp) -> Result<bool> {
         let was_empty = content.is_empty();
         let is_back = self.own(content, time)?;
+        tracing::debug!(is_back, was_empty, "the old clipboard content");
         if !is_back {
             tracing::debug!("newer clipboard content stays");
         } else if was_empty {
@@ -740,10 +743,12 @@ impl Server {
                 change.filter(|_| server.changes > seen)
             })?;
             let Some(change) = change else {
+                tracing::debug!("the app has copied nothing");
                 return Ok(None);
             };
             seen = self.changes;
             let owner = x11()?.client_of(change.owner);
+            tracing::debug!(?owner, ?target, user_acted = self.user_acted, "a copy");
             if !owner.is_same(&target) {
                 self.expect_nothing()?;
                 return Err(plain(
@@ -798,7 +803,9 @@ impl Server {
         };
         self.lent = Some(Lent {
             content: saved.content,
-            is_done: false,
+            target,
+            asked: None,
+            done: None,
         });
         // Not endlessly: some managers ask again and again.
         for _ in 0..10 {
@@ -814,20 +821,18 @@ impl Server {
             return Err(e);
         }
 
-        let own_pid = std::process::id();
-        let mut readers: Vec<Client> = Vec::new();
-        let x = x11()?;
-        let result = self.wait_for(PASTE_TIMEOUT, |server| {
-            let new = server.readers.drain(..);
-            readers.extend(new.map(|window| x.client_of(window)));
-            let result = rules::paste_result(&readers, &target, own_pid);
-            (result == Paste::Taken || server.lent.is_none()).then_some(result)
+        let result =
+            |server: &Self| rules::paste_result(&server.readers, &target, std::process::id());
+        self.wait_for(PASTE_TIMEOUT, |server| {
+            let is_over = result(server) == Paste::Taken || server.lent.is_none();
+            is_over.then_some(())
         })?;
-        let result = result.unwrap_or_else(|| rules::paste_result(&readers, &target, own_pid));
+        let result = result(self);
+        tracing::debug!(?result, readers = ?self.readers, "paste");
         let is_lost = self.lent.is_none();
         if let Some(lent) = &mut self.lent {
             // The rest is done by `tend`.
-            lent.is_done = true;
+            lent.done = Some(Instant::now());
         }
         match result {
             Paste::Taken => Ok(()),
@@ -963,11 +968,10 @@ impl Server {
             return Ok(false);
         };
         let format = &serving.content[at];
-        self.last_request = Instant::now();
         if format.data.len() <= self.max_part {
             self.write_data(to, property, format, &format.data)?;
             if target != atoms.PASSWORD_HINT {
-                self.was_read_by(to);
+                self.was_read_by(to)?;
             }
             return Ok(true);
         }
@@ -992,10 +996,19 @@ impl Server {
         Ok(true)
     }
 
-    fn was_read_by(&mut self, window: Window) {
-        if self.lent.is_some() {
-            self.readers.push(window);
+    fn was_read_by(&mut self, window: Window) -> Result<()> {
+        let Some(lent) = &mut self.lent else {
+            return Ok(());
+        };
+        let reader = x11()?.client_of(window);
+        if reader.is_same(&lent.target) {
+            lent.asked = Some(Instant::now());
         }
+        // A manager may ask again and again.
+        if !self.readers.contains(&reader) {
+            self.readers.push(reader);
+        }
+        Ok(())
     }
 
     fn write_data(&self, to: Window, property: Atom, format: &Format, data: &[u8]) -> Result<()> {
@@ -1022,10 +1035,9 @@ impl Server {
         let format = &content[format];
         let end = (sent + self.max_part).min(format.data.len());
         self.write_data(to, property, format, &format.data[sent..end])?;
-        self.last_request = Instant::now();
         if sent == end {
             self.transfers.swap_remove(at);
-            self.was_read_by(to);
+            self.was_read_by(to)?;
         } else {
             self.transfers[at].sent = end;
             self.transfers[at].last = Instant::now();

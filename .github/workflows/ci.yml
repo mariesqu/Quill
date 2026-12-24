@@ -42,7 +42,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get install -y xvfb xauth openbox dbus-daemon dbus-x11 \
-            mousepad featherpad xterm x11-xkb-utils \
+            mousepad featherpad xterm xfonts-base x11-xkb-utils \
             libxkbcommon-x11-0 libx11-xcb1 libxcursor1 libxi6 \
             libegl1 libgl1 libgl1-mesa-dri
 
