@@ -123,3 +123,10 @@ Branch: `feat/cross-platform-performance`. Base: `b1af4fa`.
   1. If sending Ctrl+V fails before any key was pressed, nothing can arrive: give the clipboard back at once and tell the real reason. Only a partial send is uncertain.
   2. Any `@autostart.service` in the cgroup counts as a start at login, so Quill started by hand from an autostarted launcher or terminal stays silent. Only Quill's own unit may count.
   3. At a start at login on Wayland nobody is told that the shortcut does not work. Stay silent at login, but say it when the user first opens a Quill window.
+- **L61** First run of T17 on real systems (51592592578, `f086be4`). Linux: a closed window still named as active had given its number to a hidden window; only a visible window counts now. Windows: 0 looks while idle, but selecting text in a WinForms text box woke nothing, neither a WinEvent nor a UI Automation event, so the pencil never came. This replaces the design "events only":
+  1. A selection changes only after input of the user. While the pencil is hidden, the worker asks `GetLastInputInfo` every 250 ms and looks at the focused control only if there was input since the last look, and once more after that. Without input for 10 s it asks every 2 s.
+  2. The WinEvents stay (foreground, focus, end of a mouse capture, selection, scrolling): they make the pencil immediate where an app sends them, and end the 2 s wait.
+  3. The event handlers of UI Automation go (`uia_handler.rs`, `follow`, `windows-core`, the `implement` feature): foreign threads and a possible hang when quitting are not worth it.
+  4. Quill's own windows get no pencil, so that quitting never waits for a query into Quill itself.
+  5. While the pencil is visible, everything stays as in `f086be4`.
+  Before this work it was about 60 wake-ups a second with 8 UI Automation queries, always.
